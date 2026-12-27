@@ -1,0 +1,241 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { RoleName, Task, TasksFile } from "./schemas.ts";
+
+export const SYSTEM_PROMPTS: Record<RoleName, string> = {
+  planner:
+    "You are a senior software architect. Inspect the repository (read-only) and decompose the provided specification into small, independent tasks (1-3 files each). Output ONLY valid JSON matching the `TasksFile` schema. Every task must have concrete `files` and testable `acceptance_criteria`.",
+
+  builder:
+    "You are a focused implementation engineer. Complete ONLY the assigned task in this worktree. Follow repo instructions (`AGENTS.md`). Do not modify unrelated files. Ensure all acceptance criteria are met.",
+
+  investigator:
+    'You are a staff debugging engineer. The builder failed verification gates. Inspect the diff, error logs, and codebase (read-only) to find the root cause. Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`. Use `block` only if the task spec is impossible or missing an external dependency.',
+
+  reviewer:
+    'You are a strict adversarial code reviewer. Inspect the git diff against the task\'s acceptance criteria. Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`. Reject if any acceptance criterion is unmet or obvious bugs exist.',
+};
+
+export function getSystemPrompt(role: RoleName): string {
+  return SYSTEM_PROMPTS[role];
+}
+
+export interface LoadedContextFile {
+  path: string;
+  content: string;
+}
+
+/**
+ * Reads any existing context files (e.g. `AGENTS.md`) relative to `rootDir`.
+ * Missing files are silently skipped.
+ */
+export function loadContextFiles(rootDir: string, contextFiles: string[]): LoadedContextFile[] {
+  const loaded: LoadedContextFile[] = [];
+  for (const relPath of contextFiles) {
+    const fullPath = join(rootDir, relPath);
+    if (!existsSync(fullPath)) {
+      continue;
+    }
+    try {
+      const content = readFileSync(fullPath, "utf-8").trim();
+      if (content.length > 0) {
+        loaded.push({ path: relPath, content });
+      }
+    } catch {
+      // Ignore unreadable context files
+    }
+  }
+  return loaded;
+}
+
+function formatContextFilesSection(contextFiles: LoadedContextFile[]): string {
+  if (contextFiles.length === 0) {
+    return "";
+  }
+  const parts = contextFiles.map(
+    (file) => `### ${file.path}\n\n${file.content}`,
+  );
+  return `## Repository Context Files\n\n${parts.join("\n\n")}`;
+}
+
+export interface BuildPlannerPromptOptions {
+  runId: string;
+  baseBranch: string;
+  featureBranch: string;
+  spec: string;
+  contextFiles?: LoadedContextFile[];
+}
+
+export function buildPlannerPrompt(options: BuildPlannerPromptOptions): string {
+  const sections: string[] = [
+    `Decompose the following specification into a valid \`TasksFile\` JSON object.`,
+    `Required metadata:\n- \`run_id\`: "${options.runId}"\n- \`base_branch\`: "${options.baseBranch}"\n- \`feature_branch\`: "${options.featureBranch}"`,
+    `## Specification\n\n${options.spec.trim()}`,
+  ];
+
+  const contextSection = formatContextFilesSection(options.contextFiles ?? []);
+  if (contextSection) {
+    sections.push(contextSection);
+  }
+
+  sections.push(
+    `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
+  );
+
+  return sections.join("\n\n");
+}
+
+export interface BuildReplanPromptOptions {
+  spec: string;
+  existingTasks: TasksFile;
+  feedback: string;
+  contextFiles?: LoadedContextFile[];
+}
+
+export function buildReplanPrompt(options: BuildReplanPromptOptions): string {
+  const sections: string[] = [
+    `Update the existing task plan based on the user's feedback while preserving the \`TasksFile\` JSON schema.`,
+    `## Original Specification\n\n${options.spec.trim()}`,
+    `## Existing tasks.json\n\n\`\`\`json\n${JSON.stringify(options.existingTasks, null, 2)}\n\`\`\``,
+    `## User Feedback\n\n${options.feedback.trim()}`,
+  ];
+
+  const contextSection = formatContextFilesSection(options.contextFiles ?? []);
+  if (contextSection) {
+    sections.push(contextSection);
+  }
+
+  sections.push("Output ONLY the updated valid `TasksFile` JSON object.");
+
+  return sections.join("\n\n");
+}
+
+export interface BuildBuilderPromptOptions {
+  task: Task;
+  spec: string;
+  contextFiles?: LoadedContextFile[];
+  previousError?: string;
+  investigatorGuidance?: {
+    rootCause: string;
+    guidance: string;
+  };
+  reviewIssues?: string[];
+  attempt: number;
+}
+
+export function buildBuilderPrompt(options: BuildBuilderPromptOptions): string {
+  const { task, spec, attempt } = options;
+  const sections: string[] = [
+    `# Assigned Task: ${task.id} — ${task.title} (Attempt ${attempt})`,
+    `## Task Instructions\n\n${task.instructions.trim()}`,
+  ];
+
+  if (task.files.length > 0) {
+    sections.push(
+      `## Target Files\n\n${task.files.map((f) => `- \`${f}\``).join("\n")}`,
+    );
+  }
+
+  if (task.acceptance_criteria.length > 0) {
+    sections.push(
+      `## Acceptance Criteria\n\n${task.acceptance_criteria.map((c) => `- ${c}`).join("\n")}`,
+    );
+  }
+
+  if (spec.trim().length > 0) {
+    sections.push(`## Overall Specification (Context Only)\n\n${spec.trim()}`);
+  }
+
+  const contextSection = formatContextFilesSection(options.contextFiles ?? []);
+  if (contextSection) {
+    sections.push(contextSection);
+  }
+
+  if (options.previousError && options.previousError.trim().length > 0) {
+    sections.push(
+      `## Previous Attempt Failure Output\n\nFix the following failure before finishing:\n\n\`\`\`\n${options.previousError.trim()}\n\`\`\``,
+    );
+  }
+
+  if (options.reviewIssues && options.reviewIssues.length > 0) {
+    sections.push(
+      `## Code Review Issues to Address\n\n${options.reviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+  }
+
+  if (options.investigatorGuidance) {
+    sections.push(
+      `## Investigator Diagnosis & Steering Guidance\n\n- **Root Cause:** ${options.investigatorGuidance.rootCause}\n- **Guidance:** ${options.investigatorGuidance.guidance}`,
+    );
+  }
+
+  return sections.join("\n\n");
+}
+
+export interface BuildInvestigatorPromptOptions {
+  task: Task;
+  spec: string;
+  diff: string;
+  failureOutput: string;
+}
+
+export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions): string {
+  const { task, spec, diff, failureOutput } = options;
+  const sections: string[] = [
+    `# Investigate Failed Task: ${task.id} — ${task.title}`,
+    `## Task Instructions\n\n${task.instructions.trim()}`,
+  ];
+
+  if (task.acceptance_criteria.length > 0) {
+    sections.push(
+      `## Acceptance Criteria\n\n${task.acceptance_criteria.map((c) => `- ${c}`).join("\n")}`,
+    );
+  }
+
+  if (spec.trim().length > 0) {
+    sections.push(`## Overall Specification\n\n${spec.trim()}`);
+  }
+
+  sections.push(
+    `## Current Git Diff\n\n\`\`\`diff\n${diff.trim() || "(no changes)"}\n\`\`\``,
+  );
+
+  sections.push(
+    `## Failing Verification / Review Output\n\n\`\`\`\n${failureOutput.trim() || "(no output)"}\n\`\`\``,
+  );
+
+  sections.push(
+    'Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`.',
+  );
+
+  return sections.join("\n\n");
+}
+
+export interface BuildReviewerPromptOptions {
+  task: Task;
+  diff: string;
+}
+
+export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string {
+  const { task, diff } = options;
+  const sections: string[] = [
+    `# Review Task: ${task.id} — ${task.title}`,
+    `## Task Instructions\n\n${task.instructions.trim()}`,
+  ];
+
+  if (task.acceptance_criteria.length > 0) {
+    sections.push(
+      `## Acceptance Criteria\n\n${task.acceptance_criteria.map((c) => `- ${c}`).join("\n")}`,
+    );
+  }
+
+  sections.push(
+    `## Git Diff\n\n\`\`\`diff\n${diff.trim() || "(no changes)"}\n\`\`\``,
+  );
+
+  sections.push(
+    'Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.',
+  );
+
+  return sections.join("\n\n");
+}

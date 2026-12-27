@@ -1,0 +1,778 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AdapterRegistry,
+  PiAdapter,
+  StructuredOutputError,
+  buildPiArgs,
+  createDefaultAdapterRegistry,
+  extractAssistantTextFromPiJsonl,
+  parseStructuredOutput,
+  type AgentAdapter,
+  type AgentRunOptions,
+  type AgentRunResult,
+} from "../src/engine/adapters/index.ts";
+import { runGit } from "../src/engine/git.ts";
+import {
+  Semaphore,
+  readStateFile,
+  runOrchestrator,
+  writeStateAtomic,
+} from "../src/engine/runner.ts";
+import {
+  InvestigatorOutputSchema,
+  ReviewerOutputSchema,
+  type LoomConfig,
+  type TasksFile,
+} from "../src/schemas.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function initTempRepo(): Promise<{
+  base: string;
+  repoRoot: string;
+  worktreeRoot: string;
+  runDir: string;
+}> {
+  const base = makeTempDir("loom-runner-test-");
+  const repoRoot = join(base, "repo");
+  const worktreeRoot = join(base, "worktrees");
+  const runDir = join(repoRoot, ".loom", "runs", "20261227-120000-test");
+  mkdirSync(repoRoot, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+
+  await runGit(["init", "-b", "main"], repoRoot);
+  await runGit(["config", "user.name", "Loom Test"], repoRoot);
+  await runGit(["config", "user.email", "loom@example.com"], repoRoot);
+
+  writeFileSync(join(repoRoot, "README.md"), "# Loom Runner Test\n", "utf-8");
+  writeFileSync(join(repoRoot, "AGENTS.md"), "Always write clean code.\n", "utf-8");
+  writeFileSync(join(repoRoot, ".gitignore"), ".loom/\n", "utf-8");
+  await runGit(["add", "-A"], repoRoot);
+  await runGit(["commit", "-m", "initial commit"], repoRoot);
+
+  return { base, repoRoot, worktreeRoot, runDir };
+}
+
+function makeTestConfig(
+  worktreeRoot: string,
+  overrides?: {
+    maxAgents?: number;
+    maxGates?: number;
+    builderMaxRetries?: number;
+    maxSteeredAttempts?: number;
+    gates?: Record<string, string[]>;
+    e2eGates?: string[];
+  },
+): LoomConfig {
+  return {
+    engine: {
+      max_concurrent_agents: overrides?.maxAgents ?? 4,
+      max_concurrent_gates: overrides?.maxGates ?? 2,
+      worktree_root: worktreeRoot,
+    },
+    defaults: {
+      harness: "mock",
+      max_turns: 10,
+      idle_timeout_sec: 30,
+      context_files: ["AGENTS.md"],
+    },
+    roles: {
+      planner: {
+        harness: "mock",
+        model: "mock/planner",
+        tools: ["read", "grep", "find"],
+        max_turns: 10,
+        idle_timeout_sec: 30,
+      },
+      builder: {
+        harness: "mock",
+        model: "mock/builder",
+        tools: ["read", "write", "edit", "bash"],
+        max_turns: 10,
+        idle_timeout_sec: 30,
+        max_retries: overrides?.builderMaxRetries ?? 1,
+      },
+      investigator: {
+        harness: "mock",
+        model: "mock/investigator",
+        tools: ["read", "grep", "find"],
+        max_turns: 10,
+        idle_timeout_sec: 30,
+        max_steered_attempts: overrides?.maxSteeredAttempts ?? 1,
+      },
+      reviewer: {
+        harness: "mock",
+        model: "mock/reviewer",
+        tools: ["read", "grep"],
+        max_turns: 10,
+        idle_timeout_sec: 30,
+      },
+    },
+    worktree_setup: [],
+    gates: overrides?.gates ?? {},
+    e2e_gates: overrides?.e2eGates ?? [],
+  };
+}
+
+function writeRunFiles(runDir: string, tasksFile: TasksFile, spec = "# Spec\nBuild features.\n") {
+  writeFileSync(join(runDir, "spec.md"), spec, "utf-8");
+  writeFileSync(join(runDir, "tasks.json"), JSON.stringify(tasksFile, null, 2), "utf-8");
+}
+
+function detectRoleFromLogPath(logPath: string): {
+  taskId: string;
+  role: "builder" | "investigator" | "reviewer";
+  attempt: number;
+} {
+  const filename = logPath.split("/").pop() ?? "";
+  const match = filename.match(/^(.+)\.(builder|investigator|reviewer)\.(\d+)\.jsonl$/);
+  if (!match) {
+    throw new Error(`Unexpected logPath format: ${logPath}`);
+  }
+  return {
+    taskId: match[1]!,
+    role: match[2] as "builder" | "investigator" | "reviewer",
+    attempt: Number(match[3]),
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("parseStructuredOutput & AdapterRegistry", () => {
+  test("extracts plain JSON, fenced ```json blocks, and prose-embedded JSON", () => {
+    const plain = parseStructuredOutput(
+      '{"approved": true, "issues": []}',
+      ReviewerOutputSchema,
+    );
+    expect(plain).toEqual({ approved: true, issues: [] });
+
+    const fenced = parseStructuredOutput(
+      'Here is my diagnosis:\n```json\n{"action": "steer", "root_cause": "missing export", "guidance": "export foo"}\n```\nDone.',
+      InvestigatorOutputSchema,
+    );
+    expect(fenced).toEqual({
+      action: "steer",
+      root_cause: "missing export",
+      guidance: "export foo",
+    });
+
+    const embedded = parseStructuredOutput(
+      'After checking the diff: {"approved": false, "issues": ["Missing edge case"]} thanks!',
+      ReviewerOutputSchema,
+    );
+    expect(embedded).toEqual({
+      approved: false,
+      issues: ["Missing edge case"],
+    });
+  });
+
+  test("throws StructuredOutputError when JSON is missing or invalid for schema", () => {
+    expect(() =>
+      parseStructuredOutput("No json here at all", ReviewerOutputSchema),
+    ).toThrow(StructuredOutputError);
+
+    expect(() =>
+      parseStructuredOutput('{"action": "invalid_action"}', InvestigatorOutputSchema),
+    ).toThrow(StructuredOutputError);
+  });
+
+  test("AdapterRegistry resolves registered adapters and rejects unknown names", () => {
+    const registry = createDefaultAdapterRegistry();
+    expect(registry.has("pi")).toBe(true);
+    expect(registry.get("pi").name).toBe("pi");
+    expect(() => registry.get("nonexistent")).toThrow(/Unknown agent adapter harness/);
+  });
+});
+
+describe("PiAdapter", () => {
+  test("builds headless pi CLI args with tools, model, system prompt, and -- separator", () => {
+    const args = buildPiArgs({
+      cwd: "/tmp",
+      model: "openrouter/anthropic/claude-sonnet-4",
+      tools: ["read", "grep"],
+      systemPrompt: "Be strict.",
+      prompt: "- Check this",
+      maxTurns: 10,
+      idleTimeoutSec: 30,
+      logPath: "/tmp/out.jsonl",
+    });
+
+    expect(args).toEqual([
+      "-p",
+      "--mode",
+      "json",
+      "--no-session",
+      "--model",
+      "openrouter/anthropic/claude-sonnet-4",
+      "--tools",
+      "read,grep",
+      "--system-prompt",
+      "Be strict.",
+      "--",
+      "- Check this",
+    ]);
+  });
+
+  test("extracts assistant text from Pi JSONL event stream and writes JSONL log file", async () => {
+    const dir = makeTempDir("loom-pi-adapter-");
+    const logPath = join(dir, "logs", "t1.reviewer.1.jsonl");
+    const event = JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: '```json\n{"approved": true, "issues": []}\n```',
+          },
+        ],
+      },
+    });
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      buildArgs: () => ["-c", `printf '%s\\n' '${event}'`],
+    });
+
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: ["read"],
+      systemPrompt: "review",
+      prompt: "diff",
+      maxTurns: 5,
+      idleTimeoutSec: 10,
+      logPath,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(existsSync(logPath)).toBe(true);
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"message_end"');
+
+    const parsed = parseStructuredOutput(result.rawOutput, ReviewerOutputSchema);
+    expect(parsed).toEqual({ approved: true, issues: [] });
+  });
+
+  test("enforces idleTimeoutSec by terminating idle child process and logging timeout", async () => {
+    const dir = makeTempDir("loom-pi-timeout-");
+    const logPath = join(dir, "logs", "timeout.jsonl");
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      hardKillGraceMs: 100,
+      buildArgs: () => ["-c", "sleep 10"],
+    });
+
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "hang",
+      maxTurns: 5,
+      idleTimeoutSec: 0.15,
+      logPath,
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_idle_timeout"');
+  });
+
+  test("extractAssistantTextFromPiJsonl handles agent_end and text_delta fallback", () => {
+    const deltaStream = [
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: '{"approved":' },
+      }),
+      JSON.stringify({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: ' true, "issues": []}' },
+      }),
+    ].join("\n");
+
+    expect(extractAssistantTextFromPiJsonl(deltaStream)).toBe(
+      '{"approved": true, "issues": []}',
+    );
+  });
+});
+
+describe("Semaphore & atomic state persistence", () => {
+  test("Semaphore enforces maxPermits concurrency cap", async () => {
+    const sem = new Semaphore(2);
+    let active = 0;
+    let maxActive = 0;
+
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        sem.runExclusive(async () => {
+          active++;
+          maxActive = Math.max(maxActive, active);
+          await Bun.sleep(20);
+          active--;
+        }),
+      ),
+    );
+
+    expect(maxActive).toBe(2);
+  });
+
+  test("writeStateAtomic writes valid state.json without leaving .tmp files", () => {
+    const dir = makeTempDir("loom-state-");
+    const statePath = join(dir, "state.json");
+    const now = new Date().toISOString();
+
+    writeStateAtomic(statePath, {
+      run_id: "20261227-120000-test",
+      status: "running",
+      pid: 12345,
+      started_at: now,
+      updated_at: now,
+      tasks: {},
+    });
+
+    const loaded = readStateFile(statePath);
+    expect(loaded.run_id).toBe("20261227-120000-test");
+    expect(loaded.pid).toBe(12345);
+    expect(existsSync(`${statePath}.tmp`)).toBe(false);
+  });
+});
+
+describe("runOrchestrator integration", () => {
+  test("happy path: parallel independent tasks + dependent task merge linearly and run e2e_gates", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      tasks: [
+        {
+          id: "t1",
+          title: "Add module A",
+          depends_on: [],
+          files: ["src/a.txt"],
+          instructions: "Create src/a.txt with A=1",
+          acceptance_criteria: ["src/a.txt exists with A=1"],
+        },
+        {
+          id: "t2",
+          title: "Add module B",
+          depends_on: [],
+          files: ["src/b.txt"],
+          instructions: "Create src/b.txt with B=2",
+          acceptance_criteria: ["src/b.txt exists with B=2"],
+        },
+        {
+          id: "t3",
+          title: "Combine A and B",
+          depends_on: ["t1", "t2"],
+          files: ["src/c.txt"],
+          instructions: "Create src/c.txt combining A and B",
+          acceptance_criteria: ["src/c.txt references both A and B"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    let activeAgents = 0;
+    let maxObservedAgents = 0;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        activeAgents++;
+        maxObservedAgents = Math.max(maxObservedAgents, activeAgents);
+        try {
+          const { taskId, role } = detectRoleFromLogPath(opts.logPath);
+          await Bun.sleep(25);
+
+          if (role === "builder") {
+            expect(opts.prompt).toContain("Always write clean code.");
+            mkdirSync(join(opts.cwd, "src"), { recursive: true });
+            if (taskId === "t1") {
+              writeFileSync(join(opts.cwd, "src/a.txt"), "A=1\n", "utf-8");
+            } else if (taskId === "t2") {
+              writeFileSync(join(opts.cwd, "src/b.txt"), "B=2\n", "utf-8");
+            } else if (taskId === "t3") {
+              // Verify t3 worktree already has t1 and t2 merged!
+              const a = readFileSync(join(opts.cwd, "src/a.txt"), "utf-8").trim();
+              const b = readFileSync(join(opts.cwd, "src/b.txt"), "utf-8").trim();
+              writeFileSync(join(opts.cwd, "src/c.txt"), `${a}+${b}\n`, "utf-8");
+            }
+            return { rawOutput: "implemented", exitCode: 0, timedOut: false };
+          }
+
+          if (role === "reviewer") {
+            return {
+              rawOutput: JSON.stringify({ approved: true, issues: [] }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+
+          throw new Error(`Unexpected role ${role}`);
+        } finally {
+          activeAgents--;
+        }
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      maxAgents: 2,
+      gates: {
+        "src/**": ["test -d src"],
+      },
+      e2eGates: ['grep -q "A=1+B=2" src/c.txt'],
+    });
+
+    const registry = new AdapterRegistry([mockAdapter]);
+    const { state, e2eResult } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: registry,
+    });
+
+    expect(state.status).toBe("completed");
+    expect(state.pid).toBeNull();
+    expect(maxObservedAgents).toBeLessThanOrEqual(2);
+    expect(e2eResult?.passed).toBe(true);
+
+    for (const id of ["t1", "t2", "t3"]) {
+      expect(state.tasks[id]?.status).toBe("merged");
+      expect(state.tasks[id]?.commit_sha).toBeTruthy();
+      expect(state.tasks[id]?.worktree).toBeNull();
+      expect(state.tasks[id]?.attempts).toBe(1);
+    }
+
+    // Verify files exist on feat/<run-id>
+    const showC = await runGit(["show", `${tasksFile.feature_branch}:src/c.txt`], repoRoot);
+    expect(showC.exitCode).toBe(0);
+    expect(showC.stdout.trim()).toBe("A=1+B=2");
+
+    // Verify state.json on disk matches returned state
+    const persisted = readStateFile(join(runDir, "state.json"));
+    expect(persisted.status).toBe("completed");
+    expect(persisted.pid).toBeNull();
+  });
+
+  test("gate retry -> Investigator steer -> builder fixes with guidance -> merge", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write valid token file",
+          depends_on: [],
+          files: ["backend/token.txt"],
+          instructions: "Create backend/token.txt containing VALID_TOKEN",
+          acceptance_criteria: ["backend/token.txt contains VALID_TOKEN"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const builderPrompts: string[] = [];
+    let investigatorCalled = false;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+
+        if (role === "builder") {
+          builderPrompts.push(opts.prompt);
+          mkdirSync(join(opts.cwd, "backend"), { recursive: true });
+
+          if (attempt <= 2) {
+            // Fail the gate on attempt 1 (initial) and attempt 2 (retry 1)
+            writeFileSync(join(opts.cwd, "backend/token.txt"), "BROKEN_TOKEN\n", "utf-8");
+          } else {
+            // Attempt 3 is the investigator-steered attempt
+            expect(opts.prompt).toContain("Write VALID_TOKEN exactly");
+            writeFileSync(join(opts.cwd, "backend/token.txt"), "VALID_TOKEN\n", "utf-8");
+          }
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+
+        if (role === "investigator") {
+          investigatorCalled = true;
+          expect(opts.prompt).toContain("BROKEN_TOKEN");
+          return {
+            rawOutput:
+              '```json\n{"action": "steer", "root_cause": "Wrong token string", "guidance": "Write VALID_TOKEN exactly"}\n```',
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+
+        if (role === "reviewer") {
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      builderMaxRetries: 1, // 1 initial + 1 retry = 2 normal attempts, then investigator
+      maxSteeredAttempts: 1,
+      gates: {
+        "backend/**": ['grep -q "^VALID_TOKEN$" backend/token.txt'],
+      },
+    });
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(investigatorCalled).toBe(true);
+    expect(builderPrompts).toHaveLength(3);
+    // Attempt 2 should have received previous gate failure output
+    expect(builderPrompts[1]).toContain("Previous Attempt Failure Output");
+    // Attempt 3 should have received investigator steering guidance
+    expect(builderPrompts[2]).toContain("Investigator Diagnosis & Steering Guidance");
+
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.attempts).toBe(3);
+    expect(state.tasks.t1?.investigated).toBe(true);
+    expect(state.tasks.t1?.worktree).toBeNull();
+  });
+
+  test("Investigator block -> task stays blocked with worktree intact, downstream blocked, independent task merges", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      tasks: [
+        {
+          id: "t1",
+          title: "Impossible backend task",
+          depends_on: [],
+          files: ["backend/fail.txt"],
+          instructions: "Requires missing external SDK",
+          acceptance_criteria: ["Passes gate"],
+        },
+        {
+          id: "t2",
+          title: "Depends on t1",
+          depends_on: ["t1"],
+          files: ["backend/downstream.txt"],
+          instructions: "Use t1 output",
+          acceptance_criteria: ["Works"],
+        },
+        {
+          id: "t3",
+          title: "Transitive dependent of t1",
+          depends_on: ["t2"],
+          files: ["backend/transitive.txt"],
+          instructions: "Use t2 output",
+          acceptance_criteria: ["Works"],
+        },
+        {
+          id: "t4",
+          title: "Independent frontend task",
+          depends_on: [],
+          files: ["frontend/ok.txt"],
+          instructions: "Create frontend/ok.txt",
+          acceptance_criteria: ["frontend/ok.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const ranTasks = new Set<string>();
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { taskId, role } = detectRoleFromLogPath(opts.logPath);
+        ranTasks.add(taskId);
+
+        if (role === "builder") {
+          if (taskId === "t1") {
+            mkdirSync(join(opts.cwd, "backend"), { recursive: true });
+            writeFileSync(join(opts.cwd, "backend/fail.txt"), "nope\n", "utf-8");
+            return { rawOutput: "tried", exitCode: 0, timedOut: false };
+          }
+          if (taskId === "t4") {
+            mkdirSync(join(opts.cwd, "frontend"), { recursive: true });
+            writeFileSync(join(opts.cwd, "frontend/ok.txt"), "OK\n", "utf-8");
+            return { rawOutput: "ok", exitCode: 0, timedOut: false };
+          }
+        }
+
+        if (role === "investigator") {
+          return {
+            rawOutput: JSON.stringify({
+              action: "block",
+              root_cause: "Missing external SDK dependency",
+              guidance: "Install proprietary SDK manually",
+            }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+
+        if (role === "reviewer") {
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+
+        throw new Error(`Unexpected call: ${taskId} ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      builderMaxRetries: 0, // immediate escalation to investigator after attempt 1 fails gate
+      gates: {
+        "backend/**": ["exit 1"],
+        "frontend/**": ['grep -q "^OK$" frontend/ok.txt'],
+      },
+    });
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.status).toBe("partial_failure");
+    expect(state.pid).toBeNull();
+
+    // t1 blocked with worktree kept intact for manual inspection
+    expect(state.tasks.t1?.status).toBe("blocked");
+    expect(state.tasks.t1?.investigated).toBe(true);
+    expect(state.tasks.t1?.last_error).toContain("Missing external SDK dependency");
+    expect(state.tasks.t1?.worktree).toBeTruthy();
+    expect(existsSync(state.tasks.t1!.worktree!)).toBe(true);
+
+    // Downstream tasks t2 and t3 propagated as blocked without ever running
+    expect(state.tasks.t2?.status).toBe("blocked");
+    expect(state.tasks.t2?.last_error).toContain('Blocked by upstream task "t1"');
+    expect(state.tasks.t3?.status).toBe("blocked");
+    expect(ranTasks.has("t2")).toBe(false);
+    expect(ranTasks.has("t3")).toBe(false);
+
+    // Independent task t4 succeeded and merged!
+    expect(state.tasks.t4?.status).toBe("merged");
+    expect(state.tasks.t4?.worktree).toBeNull();
+    const showOk = await runGit(["show", `${tasksFile.feature_branch}:frontend/ok.txt`], repoRoot);
+    expect(showOk.stdout.trim()).toBe("OK");
+  });
+
+  test("Reviewer rejection feeds issues back to builder on retry and merges after approval", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting with exclamation mark",
+          acceptance_criteria: ["Includes exclamation mark"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    let reviewCalls = 0;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+
+        if (role === "builder") {
+          if (attempt === 1) {
+            writeFileSync(join(opts.cwd, "greet.txt"), "hello\n", "utf-8");
+          } else {
+            expect(opts.prompt).toContain("Code Review Issues to Address");
+            expect(opts.prompt).toContain("Missing exclamation mark");
+            writeFileSync(join(opts.cwd, "greet.txt"), "hello!\n", "utf-8");
+          }
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+
+        if (role === "reviewer") {
+          reviewCalls++;
+          if (reviewCalls === 1) {
+            return {
+              rawOutput: JSON.stringify({
+                approved: false,
+                issues: ["Missing exclamation mark"],
+              }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 1 });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.attempts).toBe(2);
+    expect(state.tasks.t1?.investigated).toBe(false);
+    expect(reviewCalls).toBe(2);
+
+    const showGreet = await runGit(["show", `${tasksFile.feature_branch}:greet.txt`], repoRoot);
+    expect(showGreet.stdout.trim()).toBe("hello!");
+  });
+});
