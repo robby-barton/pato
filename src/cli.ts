@@ -41,6 +41,7 @@ import {
 import {
   PlannerOutputSchema,
   TasksFileSchema,
+  type RunStatus,
   type StateFile,
   type TaskStatus,
   type TasksFile,
@@ -218,6 +219,99 @@ export function findMostRecentRunId(repoRoot: string): string | null {
   return entries[0]!.name;
 }
 
+export interface RunSummary {
+  run_id: string;
+  status: RunStatus;
+  started_at: string;
+}
+
+export function listRuns(repoRoot: string): RunSummary[] {
+  const runsRoot = getRunsRoot(repoRoot);
+  if (!existsSync(runsRoot)) {
+    return [];
+  }
+
+  const runs: RunSummary[] = [];
+  for (const entry of readdirSync(runsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const statePath = join(runsRoot, entry.name, "state.json");
+    if (!existsSync(statePath)) {
+      continue;
+    }
+    try {
+      const state = readStateFile(statePath);
+      runs.push({
+        run_id: state.run_id,
+        status: state.status,
+        started_at: state.started_at,
+      });
+    } catch {
+      // Skip corrupt or malformed state.json files
+    }
+  }
+
+  runs.sort((a, b) => {
+    const aTime = Date.parse(a.started_at);
+    const bTime = Date.parse(b.started_at);
+    const aValid = Number.isFinite(aTime);
+    const bValid = Number.isFinite(bTime);
+    if (aValid && bValid && aTime !== bTime) {
+      return bTime - aTime;
+    }
+    if (aValid && !bValid) {
+      return -1;
+    }
+    if (!aValid && bValid) {
+      return 1;
+    }
+    const byStarted = b.started_at.localeCompare(a.started_at);
+    if (byStarted !== 0) {
+      return byStarted;
+    }
+    return b.run_id.localeCompare(a.run_id);
+  });
+
+  return runs;
+}
+
+export function formatRunsTable(runs: RunSummary[]): string {
+  if (runs.length === 0) {
+    return "No loom runs found.\n";
+  }
+
+  const headers = {
+    run_id: "RUN ID",
+    status: "STATUS",
+    started_at: "STARTED",
+  };
+
+  const wRunId = Math.max(headers.run_id.length, ...runs.map((r) => r.run_id.length));
+  const wStatus = Math.max(headers.status.length, ...runs.map((r) => r.status.length));
+  const wStarted = Math.max(
+    headers.started_at.length,
+    ...runs.map((r) => r.started_at.length),
+  );
+
+  const formatRow = (r: typeof headers) =>
+    `${r.run_id.padEnd(wRunId)}  ${r.status.padEnd(wStatus)}  ${r.started_at.padEnd(wStarted)}`.trimEnd();
+
+  const lines: string[] = [];
+  lines.push(formatRow(headers));
+  lines.push(
+    formatRow({
+      run_id: "-".repeat(wRunId),
+      status: "-".repeat(wStatus),
+      started_at: "-".repeat(wStarted),
+    }),
+  );
+  for (const run of runs) {
+    lines.push(formatRow(run));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function isPidAlive(pid: number | null): boolean {
   if (pid === null || !Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -313,6 +407,7 @@ export function getUsageText(): string {
     '  plan "<prompt>" [--spec <file>] [--base <branch>]   Generate a task DAG and plan.md',
     '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
     "  approve <run-id> [--foreground]                     Approve plan and start daemon",
+    "  list [--json]                                       List all runs (newest first)",
     "  status [<run-id>] [--json]                          Show run & task statuses",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
@@ -697,6 +792,19 @@ async function handleApprove(
   return 0;
 }
 
+function handleList(
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout">>,
+): number {
+  const runs = listRuns(deps.cwd);
+  if (flags.get("--json") === true) {
+    deps.stdout(`${JSON.stringify(runs, null, 2)}\n`);
+    return 0;
+  }
+  deps.stdout(formatRunsTable(runs));
+  return 0;
+}
+
 function handleStatus(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -976,6 +1084,8 @@ export async function runCli(
         return await handleReplan(restArgs, parsed.cliOverrides, deps);
       case "approve":
         return await handleApprove(restArgs, parsed.flags, parsed.cliOverrides, deps);
+      case "list":
+        return handleList(parsed.flags, deps);
       case "status":
         return handleStatus(restArgs, parsed.flags, deps);
       case "resume":

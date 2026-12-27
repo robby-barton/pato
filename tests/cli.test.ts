@@ -678,11 +678,15 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
       { value: "resume", label: "resume" },
     ]);
     expect(registeredOpts!.getArgumentCompletions?.("plan ")).toBeNull();
+    expect(registeredOpts!.getArgumentCompletions?.("li")).toEqual([
+      { value: "list", label: "list" },
+    ]);
     expect(LOOM_SUBCOMMANDS).toEqual([
       "plan",
       "replan",
       "approve",
       "status",
+      "list",
       "resume",
       "abort",
     ]);

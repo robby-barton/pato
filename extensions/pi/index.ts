@@ -5,6 +5,7 @@ export const LOOM_SUBCOMMANDS = [
   "replan",
   "approve",
   "status",
+  "list",
   "resume",
   "abort",
 ] as const;
@@ -208,6 +209,7 @@ function getSlashCommandUsage(): string {
     '  /loom replan <run-id> "Split t1 into two tasks"',
     "  /loom approve <run-id>",
     "  /loom status [<run-id>]",
+    "  /loom list",
     "  /loom resume <run-id>",
     "  /loom abort <run-id>",
   ].join("\n");
@@ -241,7 +243,7 @@ function emitOutput(
 export default function loomExtension(pi: PiExtensionAPI): void {
   pi.registerCommand("loom", {
     description:
-      "Run Loom multi-agent orchestrator commands (plan, replan, approve, status, resume, abort)",
+      "Run Loom multi-agent orchestrator commands (plan, replan, approve, status, list, resume, abort)",
     getArgumentCompletions: (prefix: string): PiAutocompleteItem[] | null => {
       const trimmed = prefix.trimStart();
       if (trimmed.includes(" ")) {
