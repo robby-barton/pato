@@ -23,12 +23,21 @@ export function buildPiArgs(opts: AgentRunOptions): string[] {
     "--mode",
     "json",
     "--no-session",
+    "--no-extensions",
+    "--no-skills",
+    "--no-context-files",
     "--model",
     opts.model,
   ];
 
-  if (opts.tools.length > 0) {
-    args.push("--tools", opts.tools.join(","));
+  const mcpTools = opts.mcpTools ?? [];
+  if (mcpTools.length === 0) {
+    args.push("--no-mcp");
+  }
+
+  const allTools = [...opts.tools, ...mcpTools];
+  if (allTools.length > 0) {
+    args.push("--tools", allTools.join(","));
   } else {
     args.push("--no-tools");
   }
@@ -39,6 +48,13 @@ export function buildPiArgs(opts: AgentRunOptions): string[] {
 
   args.push("--", opts.prompt);
   return args;
+}
+
+/**
+ * Returns true if a parsed Pi `--mode json` JSONL event represents a completed assistant turn.
+ */
+export function isAssistantTurnEvent(event: Record<string, unknown>): boolean {
+  return event.type === "turn_end";
 }
 
 function extractTextFromMessageContent(content: unknown): string {
@@ -169,6 +185,9 @@ export class PiAdapter implements AgentAdapter {
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let timedOut = false;
+      let maxTurnsReached = false;
+      let assistantTurns = 0;
+      let stdoutLineBuffer = "";
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let hardKillTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -199,8 +218,19 @@ export class PiAdapter implements AgentAdapter {
         }
       };
 
+      const terminateChild = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
+        }
+        killTree("SIGTERM");
+        hardKillTimer = setTimeout(() => {
+          killTree("SIGKILL");
+        }, this.hardKillGraceMs);
+      };
+
       const resetIdleTimer = () => {
-        if (idleTimeoutMs <= 0 || timedOut) {
+        if (idleTimeoutMs <= 0 || timedOut || maxTurnsReached) {
           return;
         }
         if (idleTimer) {
@@ -215,11 +245,43 @@ export class PiAdapter implements AgentAdapter {
               timestamp: new Date().toISOString(),
             })}\n`,
           );
-          killTree("SIGTERM");
-          hardKillTimer = setTimeout(() => {
-            killTree("SIGKILL");
-          }, this.hardKillGraceMs);
+          terminateChild();
         }, idleTimeoutMs);
+      };
+
+      const processJsonlLine = (line: string) => {
+        if (maxTurnsReached || timedOut || opts.maxTurns <= 0) {
+          return;
+        }
+        if (!line.startsWith("{")) {
+          return;
+        }
+        let event: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            return;
+          }
+          event = parsed as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (isAssistantTurnEvent(event)) {
+          assistantTurns++;
+          if (assistantTurns >= opts.maxTurns) {
+            maxTurnsReached = true;
+            logStream.write(
+              `${JSON.stringify({
+                type: "loom_max_turns_exceeded",
+                maxTurns: opts.maxTurns,
+                turns: assistantTurns,
+                timestamp: new Date().toISOString(),
+              })}\n`,
+            );
+            terminateChild();
+          }
+        }
       };
 
       resetIdleTimer();
@@ -228,6 +290,16 @@ export class PiAdapter implements AgentAdapter {
         resetIdleTimer();
         stdoutChunks.push(chunk);
         logStream.write(chunk);
+
+        stdoutLineBuffer += chunk.toString("utf-8");
+        let newlineIdx: number;
+        while ((newlineIdx = stdoutLineBuffer.indexOf("\n")) !== -1) {
+          const line = stdoutLineBuffer.slice(0, newlineIdx).trim();
+          stdoutLineBuffer = stdoutLineBuffer.slice(newlineIdx + 1);
+          if (line.length > 0) {
+            processJsonlLine(line);
+          }
+        }
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
@@ -252,7 +324,11 @@ export class PiAdapter implements AgentAdapter {
         const stderr = Buffer.concat(stderrChunks).toString("utf-8");
         const extracted = extractAssistantTextFromPiJsonl(stdout);
         const rawOutput = extracted ?? (stdout.length > 0 ? stdout : stderr);
-        const exitCode = timedOut ? (code ?? 124) : (code ?? 1);
+        const exitCode = timedOut
+          ? (code ?? 124)
+          : maxTurnsReached
+            ? (code && code !== 0 ? code : 1)
+            : (code ?? 1);
 
         closeLogAnd(() => {
           resolve({

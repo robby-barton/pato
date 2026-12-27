@@ -25,6 +25,7 @@ export const BaseRoleConfigSchema = z.object({
   harness: z.string().min(1),
   model: z.string().min(1),
   tools: z.array(z.string()),
+  mcp_tools: z.array(z.string()).default([]),
   max_turns: z.number().int().positive(),
   idle_timeout_sec: z.number().int().positive(),
 });

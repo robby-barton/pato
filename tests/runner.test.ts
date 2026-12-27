@@ -97,6 +97,7 @@ function makeTestConfig(
         harness: "mock",
         model: "mock/planner",
         tools: ["read", "grep", "find"],
+        mcp_tools: [],
         max_turns: 10,
         idle_timeout_sec: 30,
       },
@@ -104,6 +105,7 @@ function makeTestConfig(
         harness: "mock",
         model: "mock/builder",
         tools: ["read", "write", "edit", "bash"],
+        mcp_tools: [],
         max_turns: 10,
         idle_timeout_sec: 30,
         max_retries: overrides?.builderMaxRetries ?? 1,
@@ -112,6 +114,7 @@ function makeTestConfig(
         harness: "mock",
         model: "mock/investigator",
         tools: ["read", "grep", "find"],
+        mcp_tools: [],
         max_turns: 10,
         idle_timeout_sec: 30,
         max_steered_attempts: overrides?.maxSteeredAttempts ?? 1,
@@ -120,6 +123,7 @@ function makeTestConfig(
         harness: "mock",
         model: "mock/reviewer",
         tools: ["read", "grep"],
+        mcp_tools: [],
         max_turns: 10,
         idle_timeout_sec: 30,
       },
@@ -206,7 +210,7 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
 });
 
 describe("PiAdapter", () => {
-  test("builds headless pi CLI args with tools, model, system prompt, and -- separator", () => {
+  test("builds headless pi CLI args with isolation flags, --no-mcp by default, tools, model, system prompt, and -- separator", () => {
     const args = buildPiArgs({
       cwd: "/tmp",
       model: "openrouter/anthropic/claude-sonnet-4",
@@ -223,8 +227,12 @@ describe("PiAdapter", () => {
       "--mode",
       "json",
       "--no-session",
+      "--no-extensions",
+      "--no-skills",
+      "--no-context-files",
       "--model",
       "openrouter/anthropic/claude-sonnet-4",
+      "--no-mcp",
       "--tools",
       "read,grep",
       "--system-prompt",
@@ -232,6 +240,185 @@ describe("PiAdapter", () => {
       "--",
       "- Check this",
     ]);
+  });
+
+  test("passes --no-mcp and --no-tools when both tools and mcpTools are empty", () => {
+    const args = buildPiArgs({
+      cwd: "/tmp",
+      model: "test-model",
+      tools: [],
+      mcpTools: [],
+      systemPrompt: "",
+      prompt: "hello",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath: "/tmp/out.jsonl",
+    });
+
+    expect(args).toContain("--no-extensions");
+    expect(args).toContain("--no-skills");
+    expect(args).toContain("--no-context-files");
+    expect(args).toContain("--no-mcp");
+    expect(args).toContain("--no-tools");
+    expect(args).not.toContain("--tools");
+  });
+
+  test("omits --no-mcp and appends mcpTools to --tools when mcpTools is non-empty", () => {
+    const args = buildPiArgs({
+      cwd: "/tmp",
+      model: "test-model",
+      tools: ["read", "grep"],
+      mcpTools: ["mcp__linear__list_issues", "mcp__github__get_pr"],
+      systemPrompt: "Review PRs.",
+      prompt: "check",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath: "/tmp/out.jsonl",
+    });
+
+    expect(args).toContain("--no-extensions");
+    expect(args).toContain("--no-skills");
+    expect(args).toContain("--no-context-files");
+    expect(args).not.toContain("--no-mcp");
+    expect(args).not.toContain("--no-tools");
+
+    const toolsIdx = args.indexOf("--tools");
+    expect(toolsIdx).toBeGreaterThan(-1);
+    expect(args[toolsIdx + 1]).toBe(
+      "read,grep,mcp__linear__list_issues,mcp__github__get_pr",
+    );
+  });
+
+  test("uses --tools with only mcpTools when built-in tools is empty", () => {
+    const args = buildPiArgs({
+      cwd: "/tmp",
+      model: "test-model",
+      tools: [],
+      mcpTools: ["mcp__docs__search"],
+      systemPrompt: "",
+      prompt: "search",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath: "/tmp/out.jsonl",
+    });
+
+    expect(args).not.toContain("--no-mcp");
+    expect(args).not.toContain("--no-tools");
+    const toolsIdx = args.indexOf("--tools");
+    expect(toolsIdx).toBeGreaterThan(-1);
+    expect(args[toolsIdx + 1]).toBe("mcp__docs__search");
+  });
+
+  test("enforces maxTurns by terminating child process when assistant turn_end events reach limit", async () => {
+    const dir = makeTempDir("loom-pi-max-turns-");
+    const logPath = join(dir, "logs", "max-turns.jsonl");
+    const turnEvent = JSON.stringify({
+      type: "turn_end",
+      message: { role: "assistant", content: [{ type: "text", text: "step" }] },
+      toolResults: [],
+    });
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      hardKillGraceMs: 200,
+      buildArgs: () => [
+        "-c",
+        `printf '%s\\n' '${turnEvent}'; printf '%s\\n' '${turnEvent}'; sleep 10`,
+      ],
+    });
+
+    const startedAt = Date.now();
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: ["read"],
+      systemPrompt: "",
+      prompt: "loop",
+      maxTurns: 2,
+      idleTimeoutSec: 10,
+      logPath,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).not.toBe(0);
+    const logContents = readFileSync(logPath, "utf-8");
+    expect(logContents).toContain('"type":"loom_max_turns_exceeded"');
+    expect(logContents).toContain('"maxTurns":2');
+    expect(logContents).toContain('"turns":2');
+  });
+
+  test("escalates to SIGKILL when child ignores SIGTERM after reaching maxTurns", async () => {
+    const dir = makeTempDir("loom-pi-max-turns-sigkill-");
+    const logPath = join(dir, "logs", "max-turns-sigkill.jsonl");
+    const turnEvent = JSON.stringify({
+      type: "turn_end",
+      message: { role: "assistant", content: [{ type: "text", text: "step" }] },
+      toolResults: [],
+    });
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      hardKillGraceMs: 120,
+      buildArgs: () => [
+        "-c",
+        `trap '' TERM; printf '%s\\n' '${turnEvent}'; sleep 10`,
+      ],
+    });
+
+    const startedAt = Date.now();
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "stubborn",
+      maxTurns: 1,
+      idleTimeoutSec: 10,
+      logPath,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeGreaterThanOrEqual(100);
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).not.toBe(0);
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_max_turns_exceeded"');
+  });
+
+  test("does not terminate when assistant turn events stay below maxTurns", async () => {
+    const dir = makeTempDir("loom-pi-under-max-turns-");
+    const logPath = join(dir, "logs", "under-max-turns.jsonl");
+    const turnEvent = JSON.stringify({
+      type: "turn_end",
+      message: { role: "assistant", content: [{ type: "text", text: "done" }] },
+      toolResults: [],
+    });
+    const msgEvent = JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: '{"approved": true, "issues": []}' }] },
+    });
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      buildArgs: () => ["-c", `printf '%s\\n%s\\n' '${msgEvent}' '${turnEvent}'`],
+    });
+
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: ["read"],
+      systemPrompt: "",
+      prompt: "quick",
+      maxTurns: 2,
+      idleTimeoutSec: 10,
+      logPath,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(readFileSync(logPath, "utf-8")).not.toContain('"type":"loom_max_turns_exceeded"');
   });
 
   test("extracts assistant text from Pi JSONL event stream and writes JSONL log file", async () => {

@@ -4,6 +4,7 @@ export interface AgentRunOptions {
   cwd: string;
   model: string;
   tools: string[];
+  mcpTools?: string[];
   systemPrompt: string;
   prompt: string;
   maxTurns: number;

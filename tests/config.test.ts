@@ -220,4 +220,31 @@ engine:
       }),
     ).toThrow(/Invalid global config/);
   });
+
+  test("defaults per-role mcp_tools to [] and preserves configured allowlists", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+roles:
+  planner:
+    mcp_tools:
+      - "mcp__linear__list_issues"
+  reviewer:
+    mcp_tools:
+      - "mcp__github__get_pr"
+`,
+      "utf-8",
+    );
+
+    const config = loadConfig({
+      globalConfigPath,
+      repoRoot,
+      warn: () => {},
+    });
+
+    expect(config.roles.planner.mcp_tools).toEqual(["mcp__linear__list_issues"]);
+    expect(config.roles.reviewer.mcp_tools).toEqual(["mcp__github__get_pr"]);
+    expect(config.roles.builder.mcp_tools).toEqual([]);
+    expect(config.roles.investigator.mcp_tools).toEqual([]);
+  });
 });
