@@ -202,7 +202,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
         return { rawOutput: "done", exitCode: 0, timedOut: false };
       }
 
-      if (opts.systemPrompt.includes("adversarial code reviewer")) {
+      if (opts.systemPrompt.includes("code reviewer")) {
         return {
           rawOutput: JSON.stringify({ approved: true, issues: [] }),
           exitCode: 0,

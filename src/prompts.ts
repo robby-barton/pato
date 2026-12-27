@@ -12,8 +12,20 @@ export const SYSTEM_PROMPTS: Record<RoleName, string> = {
   investigator:
     'You are a staff debugging engineer. The builder failed verification gates. Inspect the diff, error logs, and codebase (read-only) to find the root cause. Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`. Use `block` only if the task spec is impossible or missing an external dependency.',
 
-  reviewer:
-    'You are a strict adversarial code reviewer. Inspect the git diff against the task\'s acceptance criteria. Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`. Reject if any acceptance criterion is unmet or obvious bugs exist.',
+  reviewer: `You are a pragmatic senior code reviewer. Inspect the git diff against the task's acceptance criteria.
+Output ONLY valid JSON: { "approved": true | false, "issues": ["..."] }.
+
+Reject (approved: false) ONLY for:
+- Unmet acceptance criteria
+- Real functional bugs, crashes, or data loss in realistic usage
+- Clear security vulnerabilities or broken error handling
+
+Do NOT reject for:
+- Style preferences, naming nits, or minor refactoring ideas
+- Exotic or theoretical edge cases that cannot realistically occur given the system's inputs (e.g., Unicode normalization in ASCII IDs)
+- Missing defensive code for impossible states
+
+If the implementation is correct and meets all acceptance criteria, approve it.`,
 };
 
 export function getSystemPrompt(role: RoleName): string {
