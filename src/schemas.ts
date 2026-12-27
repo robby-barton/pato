@@ -145,6 +145,33 @@ export const RunStatusSchema = z.enum([
   "aborted",
 ]);
 
+export const RunStageSchema = z.enum([
+  "planning",
+  "awaiting_approval",
+  "executing",
+  "e2e_gates",
+  "done",
+]);
+
+export const E2eGateStatusSchema = z.enum([
+  "pending",
+  "running",
+  "passed",
+  "failed",
+  "skipped",
+]);
+
+export const E2eGateResultSchema = z.object({
+  command: z.string(),
+  exit_code: z.number().int(),
+  output: z.string(),
+});
+
+export const E2eGatesStateSchema = z.object({
+  status: E2eGateStatusSchema,
+  results: z.array(E2eGateResultSchema),
+});
+
 export const TaskStatusSchema = z.enum([
   "pending",
   "running",
@@ -167,16 +194,30 @@ export const TaskStateSchema = z.object({
 export const StateFileSchema = z.object({
   run_id: z.string().min(1),
   status: RunStatusSchema,
+  stage: RunStageSchema.default("awaiting_approval"),
+  error: z.string().nullable().default(null),
+  e2e_gates: E2eGatesStateSchema.default(() => ({
+    status: "pending" as const,
+    results: [],
+  })),
   pid: z.number().int().positive().nullable(),
   started_at: z.string(),
   updated_at: z.string(),
   tasks: z.record(z.string(), TaskStateSchema),
 });
 
+export const RunStateSchema = StateFileSchema;
+
 export type RunStatus = z.infer<typeof RunStatusSchema>;
+export type RunStage = z.infer<typeof RunStageSchema>;
+export type E2eGateStatus = z.infer<typeof E2eGateStatusSchema>;
+export type E2eGateResult = z.infer<typeof E2eGateResultSchema>;
+export type E2eGatesState = z.infer<typeof E2eGatesStateSchema>;
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 export type TaskState = z.infer<typeof TaskStateSchema>;
 export type StateFile = z.infer<typeof StateFileSchema>;
+export type StateFileInput = z.input<typeof StateFileSchema>;
+export type RunState = StateFile;
 
 // ============================================================================
 // Structured Agent Output Schemas

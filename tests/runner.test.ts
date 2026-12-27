@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
   PiAdapter,
@@ -542,7 +543,34 @@ describe("Semaphore & atomic state persistence", () => {
     const loaded = readStateFile(statePath);
     expect(loaded.run_id).toBe("20261227-120000-test");
     expect(loaded.pid).toBe(12345);
+    expect(loaded.stage).toBe("awaiting_approval");
+    expect(loaded.error).toBeNull();
+    expect(loaded.e2e_gates).toEqual({ status: "pending", results: [] });
     expect(existsSync(`${statePath}.tmp`)).toBe(false);
+  });
+
+  test("readStateFile remains backwards compatible with legacy state.json lacking stage, error, and e2e_gates", () => {
+    const dir = makeTempDir("loom-legacy-state-");
+    const statePath = join(dir, "state.json");
+    const now = new Date().toISOString();
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        run_id: "20261227-120000-legacy",
+        status: "completed",
+        pid: null,
+        started_at: now,
+        updated_at: now,
+        tasks: {},
+      }),
+      "utf-8",
+    );
+
+    const loaded = readStateFile(statePath);
+    expect(loaded.run_id).toBe("20261227-120000-legacy");
+    expect(loaded.stage).toBe("awaiting_approval");
+    expect(loaded.error).toBeNull();
+    expect(loaded.e2e_gates).toEqual({ status: "pending", results: [] });
   });
 });
 
@@ -642,6 +670,11 @@ describe("runOrchestrator integration", () => {
     });
 
     expect(state.status).toBe("completed");
+    expect(state.stage).toBe("done");
+    expect(state.error).toBeNull();
+    expect(state.e2e_gates.status).toBe("passed");
+    expect(state.e2e_gates.results).toHaveLength(1);
+    expect(state.e2e_gates.results[0]?.exit_code).toBe(0);
     expect(state.pid).toBeNull();
     expect(maxObservedAgents).toBeLessThanOrEqual(2);
     expect(e2eResult?.passed).toBe(true);
@@ -961,5 +994,185 @@ describe("runOrchestrator integration", () => {
 
     const showGreet = await runGit(["show", `${tasksFile.feature_branch}:greet.txt`], repoRoot);
     expect(showGreet.stdout.trim()).toBe("hello!");
+  });
+
+  test("e2e_gates failure sets stage, e2e_gates, and state.error in state.json and surfaces in loom status", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      tasks: [
+        {
+          id: "t1",
+          title: "Create app file",
+          depends_on: [],
+          files: ["src/app.txt"],
+          instructions: "Write src/app.txt",
+          acceptance_criteria: ["src/app.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          mkdirSync(join(opts.cwd, "src"), { recursive: true });
+          writeFileSync(join(opts.cwd, "src/app.txt"), "ok\n", "utf-8");
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const failingCmd = 'echo "e2e assertion boom" >&2; exit 2';
+    const passingCmd = 'echo "smoke ok"';
+    const config = makeTestConfig(worktreeRoot, {
+      e2eGates: [passingCmd, failingCmd],
+    });
+
+    const { state, e2eResult } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(e2eResult?.passed).toBe(false);
+    expect(state.status).toBe("partial_failure");
+    expect(state.stage).toBe("done");
+    expect(state.pid).toBeNull();
+    expect(state.e2e_gates.status).toBe("failed");
+    expect(state.e2e_gates.results).toHaveLength(2);
+    expect(state.e2e_gates.results[0]).toEqual({
+      command: passingCmd,
+      exit_code: 0,
+      output: "smoke ok",
+    });
+    expect(state.e2e_gates.results[1]).toEqual({
+      command: failingCmd,
+      exit_code: 2,
+      output: "e2e assertion boom",
+    });
+    expect(state.error).toContain(failingCmd);
+    expect(state.error).toContain("e2e assertion boom");
+
+    // Verify persisted state.json on disk
+    const persisted = readStateFile(join(runDir, "state.json"));
+    expect(persisted.status).toBe("partial_failure");
+    expect(persisted.stage).toBe("done");
+    expect(persisted.e2e_gates.status).toBe("failed");
+    expect(persisted.e2e_gates.results).toHaveLength(2);
+    expect(persisted.error).toContain(failingCmd);
+    expect(persisted.error).toContain("e2e assertion boom");
+
+    // Verify `loom status` prints stage, e2e_gates.status, and full Errors block
+    let statusOut = "";
+    const statusCode = await runCli(["status", runId], {
+      cwd: repoRoot,
+      stdout: (text) => {
+        statusOut += text;
+      },
+      stderr: () => {},
+    });
+    expect(statusCode).toBe(0);
+    expect(statusOut).toContain("Stage:     done");
+    expect(statusOut).toContain("E2E Gates: failed");
+    expect(statusOut).toContain("Errors:");
+    expect(statusOut).toContain("[run]");
+    expect(statusOut).toContain(failingCmd);
+    expect(statusOut).toContain("e2e assertion boom");
+
+    // Verify `loom status --json` includes all new fields
+    let statusJsonOut = "";
+    const statusJsonCode = await runCli(["status", runId, "--json"], {
+      cwd: repoRoot,
+      stdout: (text) => {
+        statusJsonOut += text;
+      },
+      stderr: () => {},
+    });
+    expect(statusJsonCode).toBe(0);
+    const jsonPayload = JSON.parse(statusJsonOut);
+    expect(jsonPayload.stage).toBe("done");
+    expect(jsonPayload.e2e_gates.status).toBe("failed");
+    expect(jsonPayload.e2e_gates.results).toHaveLength(2);
+    expect(jsonPayload.error).toContain("e2e assertion boom");
+  });
+
+  test("_daemon top-level try/catch persists state.error and status on uncaught exception and surfaces in loom status", async () => {
+    const { repoRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const now = new Date().toISOString();
+
+    // Write valid state.json, but corrupt tasks.json so _daemon throws an uncaught error
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      status: "running",
+      stage: "executing",
+      error: null,
+      e2e_gates: { status: "pending", results: [] },
+      pid: process.pid,
+      started_at: now,
+      updated_at: now,
+      tasks: {
+        t1: {
+          status: "blocked",
+          attempts: 1,
+          investigated: false,
+          worktree: null,
+          commit_sha: null,
+          last_error:
+            "Long untruncated task failure message that exceeds eighty characters in length and spans\nmultiple lines for full visibility.",
+        },
+      },
+    });
+    writeFileSync(join(runDir, "tasks.json"), "{ invalid json", "utf-8");
+
+    let daemonErr = "";
+    const daemonCode = await runCli(["_daemon", runId], {
+      cwd: repoRoot,
+      stdout: () => {},
+      stderr: (text) => {
+        daemonErr += text;
+      },
+    });
+
+    expect(daemonCode).toBe(1);
+    expect(daemonErr).toContain("Daemon failed:");
+
+    const persisted = readStateFile(join(runDir, "state.json"));
+    expect(persisted.status).toBe("partial_failure");
+    expect(persisted.stage).toBe("done");
+    expect(persisted.pid).toBeNull();
+    expect(persisted.error).toBeTruthy();
+
+    let statusOut = "";
+    const statusCode = await runCli(["status", runId], {
+      cwd: repoRoot,
+      stdout: (text) => {
+        statusOut += text;
+      },
+      stderr: () => {},
+    });
+    expect(statusCode).toBe(0);
+    expect(statusOut).toContain("Errors:");
+    expect(statusOut).toContain("[run]");
+    expect(statusOut).toContain(persisted.error!);
+    expect(statusOut).toContain("[t1]");
+    expect(statusOut).toContain(
+      "Long untruncated task failure message that exceeds eighty characters in length and spans\nmultiple lines for full visibility.",
+    );
   });
 });

@@ -341,59 +341,77 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
         : `exited (stale pid ${state.pid})`;
 
   const lines: string[] = [
-    `Run:     ${state.run_id}`,
-    `Status:  ${state.status}`,
-    `Daemon:  ${daemonLabel}`,
-    `Started: ${state.started_at}`,
-    `Updated: ${state.updated_at}`,
+    `Run:       ${state.run_id}`,
+    `Status:    ${state.status}`,
+    `Stage:     ${state.stage}`,
+    `E2E Gates: ${state.e2e_gates.status}`,
+    `Daemon:    ${daemonLabel}`,
+    `Started:   ${state.started_at}`,
+    `Updated:   ${state.updated_at}`,
     "",
   ];
 
   const entries = Object.entries(state.tasks);
   if (entries.length === 0) {
     lines.push("(no tasks)");
-    return `${lines.join("\n")}\n`;
+  } else {
+    const rows = entries.map(([id, taskState]) => ({
+      id,
+      status: taskState.status,
+      attempts: String(taskState.attempts),
+      commit: taskState.commit_sha ? taskState.commit_sha.slice(0, 7) : "-",
+      info: taskState.last_error
+        ? taskState.last_error.replace(/\s+/g, " ").slice(0, 80)
+        : (titleById.get(id) ?? ""),
+    }));
+
+    const headers = {
+      id: "TASK",
+      status: "STATUS",
+      attempts: "ATTEMPTS",
+      commit: "COMMIT",
+      info: "TITLE / ERROR",
+    };
+
+    const wId = Math.max(headers.id.length, ...rows.map((r) => r.id.length));
+    const wStatus = Math.max(headers.status.length, ...rows.map((r) => r.status.length));
+    const wAttempts = Math.max(headers.attempts.length, ...rows.map((r) => r.attempts.length));
+    const wCommit = Math.max(headers.commit.length, ...rows.map((r) => r.commit.length));
+
+    const formatRow = (r: typeof headers) =>
+      `${r.id.padEnd(wId)}  ${r.status.padEnd(wStatus)}  ${r.attempts.padEnd(wAttempts)}  ${r.commit.padEnd(wCommit)}  ${r.info}`.trimEnd();
+
+    lines.push(formatRow(headers));
+    lines.push(
+      formatRow({
+        id: "-".repeat(wId),
+        status: "-".repeat(wStatus),
+        attempts: "-".repeat(wAttempts),
+        commit: "-".repeat(wCommit),
+        info: "-".repeat(13),
+      }),
+    );
+
+    for (const row of rows) {
+      lines.push(formatRow(row));
+    }
   }
 
-  const rows = entries.map(([id, taskState]) => ({
-    id,
-    status: taskState.status,
-    attempts: String(taskState.attempts),
-    commit: taskState.commit_sha ? taskState.commit_sha.slice(0, 7) : "-",
-    info: taskState.last_error
-      ? taskState.last_error.replace(/\s+/g, " ").slice(0, 80)
-      : (titleById.get(id) ?? ""),
-  }));
+  const taskErrors = entries
+    .filter(([, taskState]) => taskState.last_error !== null && taskState.last_error.length > 0)
+    .map(([id, taskState]) => ({ id, error: taskState.last_error! }));
 
-  const headers = {
-    id: "TASK",
-    status: "STATUS",
-    attempts: "ATTEMPTS",
-    commit: "COMMIT",
-    info: "TITLE / ERROR",
-  };
-
-  const wId = Math.max(headers.id.length, ...rows.map((r) => r.id.length));
-  const wStatus = Math.max(headers.status.length, ...rows.map((r) => r.status.length));
-  const wAttempts = Math.max(headers.attempts.length, ...rows.map((r) => r.attempts.length));
-  const wCommit = Math.max(headers.commit.length, ...rows.map((r) => r.commit.length));
-
-  const formatRow = (r: typeof headers) =>
-    `${r.id.padEnd(wId)}  ${r.status.padEnd(wStatus)}  ${r.attempts.padEnd(wAttempts)}  ${r.commit.padEnd(wCommit)}  ${r.info}`.trimEnd();
-
-  lines.push(formatRow(headers));
-  lines.push(
-    formatRow({
-      id: "-".repeat(wId),
-      status: "-".repeat(wStatus),
-      attempts: "-".repeat(wAttempts),
-      commit: "-".repeat(wCommit),
-      info: "-".repeat(13),
-    }),
-  );
-
-  for (const row of rows) {
-    lines.push(formatRow(row));
+  if (state.error || taskErrors.length > 0) {
+    lines.push("");
+    lines.push("Errors:");
+    const errorBlocks: string[] = [];
+    if (state.error) {
+      errorBlocks.push(`[run]\n${state.error}`);
+    }
+    for (const { id, error } of taskErrors) {
+      errorBlocks.push(`[${id}]\n${error}`);
+    }
+    lines.push(errorBlocks.join("\n\n"));
   }
 
   return `${lines.join("\n")}\n`;
@@ -746,6 +764,8 @@ async function handleApprove(
     writeStateAtomic(paths.statePath, {
       ...state,
       status: "running",
+      stage: "executing",
+      error: null,
       pid: process.pid,
     });
 
@@ -782,6 +802,8 @@ async function handleApprove(
   writeStateAtomic(paths.statePath, {
     ...state,
     status: "running",
+    stage: "executing",
+    error: null,
     pid,
   });
 
@@ -891,6 +913,9 @@ async function handleResume(
     writeStateAtomic(paths.statePath, {
       ...state,
       status: "running",
+      stage: "executing",
+      error: null,
+      e2e_gates: { status: "pending", results: [] },
       pid: process.pid,
     });
 
@@ -927,6 +952,9 @@ async function handleResume(
   writeStateAtomic(paths.statePath, {
     ...state,
     status: "running",
+    stage: "executing",
+    error: null,
+    e2e_gates: { status: "pending", results: [] },
     pid,
   });
 
@@ -985,6 +1013,7 @@ async function handleAbort(
   }
 
   state.status = "aborted";
+  state.stage = "done";
   state.pid = null;
   writeStateAtomic(paths.statePath, state);
 
@@ -1035,11 +1064,11 @@ async function handleDaemon(
     deps.stderr(`[${new Date().toISOString()}] [error] Daemon failed: ${message}\n`);
     try {
       const state = readStateFile(paths.statePath);
-      if (state.status === "running") {
-        state.status = "partial_failure";
-        state.pid = null;
-        writeStateAtomic(paths.statePath, state);
-      }
+      state.status = "partial_failure";
+      state.stage = "done";
+      state.error = message;
+      state.pid = null;
+      writeStateAtomic(paths.statePath, state);
     } catch {
       // Best-effort state cleanup
     }

@@ -14,7 +14,7 @@ import {
   type RunSummary,
 } from "../src/cli.ts";
 import { writeStateAtomic } from "../src/engine/runner.ts";
-import type { RunStatus, StateFile } from "../src/schemas.ts";
+import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 
@@ -52,7 +52,7 @@ function writeRunState(
 ): string {
   const runDir = join(repoRoot, ".loom", "runs", dirName);
   mkdirSync(runDir, { recursive: true });
-  const state: StateFile = {
+  const state: StateFileInput = {
     run_id: opts.runId ?? dirName,
     status: opts.status,
     pid: null,

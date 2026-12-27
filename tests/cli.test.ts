@@ -36,7 +36,7 @@ import {
   runGit,
 } from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
-import type { StateFile, TasksFile } from "../src/schemas.ts";
+import type { StateFile, StateFileInput, TasksFile } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 
@@ -325,7 +325,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       feature_branch: `feat/${runId}`,
       tasks: [],
     };
-    const initialState: StateFile = {
+    const initialState: StateFileInput = {
       run_id: runId,
       status: "awaiting_approval",
       pid: null,
@@ -378,7 +378,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     const livePid = sleeper.pid!;
 
     try {
-      const state: StateFile = {
+      const state: StateFileInput = {
         run_id: runId,
         status: "running",
         pid: livePid,
@@ -457,7 +457,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       ],
     };
 
-    const crashedState: StateFile = {
+    const crashedState: StateFileInput = {
       run_id: runId,
       status: "running",
       pid: 999999, // non-existent PID
@@ -548,7 +548,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     const livePid = sleeper.pid!;
 
     try {
-      const state: StateFile = {
+      const state: StateFileInput = {
         run_id: runId,
         status: "running",
         pid: livePid,

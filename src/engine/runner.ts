@@ -19,8 +19,10 @@ import {
   StateFileSchema,
   TasksFileSchema,
   type LoomConfig,
+  type RunStage,
   type RunStatus,
   type StateFile,
+  type StateFileInput,
   type Task,
   type TaskState,
   type TasksFile,
@@ -110,7 +112,7 @@ let atomicWriteCounter = 0;
 /**
  * Atomically writes `state.json` via a temporary file in the same directory followed by `rename`.
  */
-export function writeStateAtomic(statePath: string, state: StateFile): void {
+export function writeStateAtomic(statePath: string, state: StateFileInput): void {
   const validated = StateFileSchema.parse({
     ...state,
     updated_at: new Date().toISOString(),
@@ -147,9 +149,21 @@ export function createInitialState(
   for (const task of tasksFile.tasks) {
     tasks[task.id] = createInitialTaskState();
   }
+  const stage: RunStage =
+    status === "awaiting_approval"
+      ? "awaiting_approval"
+      : status === "running"
+        ? "executing"
+        : "done";
   return {
     run_id: tasksFile.run_id,
     status,
+    stage,
+    error: null,
+    e2e_gates: {
+      status: "pending",
+      results: [],
+    },
     pid,
     started_at: now,
     updated_at: now,
@@ -252,15 +266,28 @@ export async function runOrchestrator(
     }
   };
 
-  // Ensure feature branch exists before launching any worktrees
-  await ensureFeatureBranch(repoRoot, tasksFile.feature_branch, tasksFile.base_branch);
-
   state.status = "running";
+  state.stage = "executing";
+  state.error = null;
+  state.e2e_gates = { status: "pending", results: [] };
   state.pid = options.pid ?? process.pid;
   if (!state.started_at) {
     state.started_at = new Date().toISOString();
   }
   persistState();
+
+  // Ensure feature branch exists before launching any worktrees
+  try {
+    await ensureFeatureBranch(repoRoot, tasksFile.feature_branch, tasksFile.base_branch);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    state.status = "partial_failure";
+    state.stage = "done";
+    state.error = truncateText(`Git setup failed: ${msg}`);
+    state.pid = null;
+    persistState();
+    throw err;
+  }
 
   // Propagate any pre-existing blocked tasks (e.g. after resume)
   for (const task of tasksFile.tasks) {
@@ -653,6 +680,13 @@ export async function runOrchestrator(
   let finalStatus: RunStatus = allMerged ? "completed" : "partial_failure";
 
   if (allMerged && config.e2e_gates.length > 0) {
+    state.stage = "e2e_gates";
+    state.e2e_gates = {
+      status: "running",
+      results: [],
+    };
+    persistState();
+
     log(`Running ${config.e2e_gates.length} e2e gate(s) on ${tasksFile.feature_branch}`);
     e2eResult = await runE2eGates({
       repoRoot,
@@ -662,12 +696,55 @@ export async function runOrchestrator(
       worktreeSetup: config.worktree_setup,
       e2eGates: config.e2e_gates,
     });
-    if (!e2eResult.passed) {
+
+    const recordedResults = e2eResult.results.map((r) => {
+      const combinedOutput = [r.stdout.trim(), r.stderr.trim()]
+        .filter((part) => part.length > 0)
+        .join("\n");
+      const output = r.timedOut
+        ? truncateText(
+            combinedOutput ? `${combinedOutput}\n[timed out]` : "[timed out]",
+          )
+        : truncateText(combinedOutput);
+      return {
+        command: r.command,
+        exit_code: r.exitCode,
+        output,
+      };
+    });
+
+    if (e2eResult.passed) {
+      state.e2e_gates = {
+        status: "passed",
+        results: recordedResults,
+      };
+    } else {
+      state.e2e_gates = {
+        status: "failed",
+        results: recordedResults,
+      };
+      const failedSummary = formatGateFailures(e2eResult);
+      state.error =
+        failedSummary ||
+        recordedResults
+          .filter((r) => r.exit_code !== 0)
+          .map(
+            (r) =>
+              `E2E gate failed (exit ${r.exit_code}): ${r.command}${r.output ? `\n${r.output}` : ""}`,
+          )
+          .join("\n\n") ||
+        "E2E gates failed";
       finalStatus = "partial_failure";
     }
+  } else {
+    state.e2e_gates = {
+      status: "skipped",
+      results: [],
+    };
   }
 
   state.status = finalStatus;
+  state.stage = "done";
   state.pid = null;
   persistState();
 
