@@ -1,0 +1,254 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import {
+  GlobalConfigInputSchema,
+  RepoGatesConfigSchema,
+  ResolvedConfigSchema,
+  type DefaultsConfig,
+  type EngineConfig,
+  type GlobalConfigInput,
+  type LoomConfig,
+  type RepoGatesConfig,
+} from "./schemas.ts";
+
+export interface CliConfigOverrides {
+  maxAgents?: number;
+  maxGates?: number;
+}
+
+export interface LoadConfigOptions {
+  /** Override path to global config YAML (defaults to ~/.config/loom/config.yaml) */
+  globalConfigPath?: string;
+  /** Repository root directory used to locate .loom/gates.yaml (defaults to process.cwd()) */
+  repoRoot?: string;
+  /** Override path to repo-local gates YAML (defaults to <repoRoot>/.loom/gates.yaml) */
+  gatesConfigPath?: string;
+  /** CLI flag overrides (--max-agents, --max-gates) */
+  cliOverrides?: CliConfigOverrides;
+  /** Logger for non-fatal warnings such as missing .loom/gates.yaml */
+  warn?: (message: string) => void;
+}
+
+export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
+  max_concurrent_agents: 10,
+  max_concurrent_gates: 4,
+  worktree_root: "/tmp/loom-worktrees",
+};
+
+export const DEFAULT_DEFAULTS_CONFIG: DefaultsConfig = {
+  harness: "pi",
+  max_turns: 25,
+  idle_timeout_sec: 180,
+  context_files: ["AGENTS.md"],
+};
+
+const DEFAULT_ROLE_INPUTS = {
+  planner: {
+    model: "openrouter/anthropic/claude-sonnet-4",
+    tools: ["read", "grep", "find"],
+    max_turns: 20,
+  },
+  builder: {
+    model: "openrouter/openai/gpt-4.1-mini",
+    tools: ["read", "write", "edit", "bash"],
+    max_retries: 2,
+  },
+  investigator: {
+    model: "openrouter/anthropic/claude-sonnet-4",
+    tools: ["read", "grep", "find"],
+    max_turns: 15,
+    max_steered_attempts: 1,
+  },
+  reviewer: {
+    model: "openrouter/anthropic/claude-sonnet-4",
+    tools: ["read", "grep"],
+    max_turns: 10,
+  },
+} as const;
+
+export function getDefaultGlobalConfigPath(): string {
+  return join(homedir(), ".config", "loom", "config.yaml");
+}
+
+export function getDefaultGatesConfigPath(repoRoot: string): string {
+  return join(repoRoot, ".loom", "gates.yaml");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Deep merges `override` into `base`.
+ * - Plain objects are recursively merged.
+ * - Arrays and primitives in `override` replace those in `base`.
+ * - `undefined` keys in `override` are ignored.
+ */
+export function deepMerge<T extends Record<string, unknown>>(
+  base: T,
+  override?: Record<string, unknown>,
+): T {
+  const result: Record<string, unknown> = { ...base };
+  if (!override) {
+    return result as T;
+  }
+
+  for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) {
+      continue;
+    }
+    const existing = result[key];
+    if (isPlainObject(existing) && isPlainObject(value)) {
+      result[key] = deepMerge(existing, value);
+    } else if (Array.isArray(value)) {
+      result[key] = [...value];
+    } else {
+      result[key] = value;
+    }
+  }
+
+  return result as T;
+}
+
+function readYamlFile(filePath: string): unknown {
+  const raw = readFileSync(filePath, "utf-8");
+  const parsed: unknown = parseYaml(raw);
+  return parsed ?? {};
+}
+
+function loadGlobalConfigFile(filePath: string): GlobalConfigInput {
+  if (!existsSync(filePath)) {
+    return {};
+  }
+  const parsed = readYamlFile(filePath);
+  const result = GlobalConfigInputSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new Error(
+      `Invalid global config at ${filePath}: ${result.error.issues
+        .map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
+        .join("; ")}`,
+    );
+  }
+  return result.data;
+}
+
+function loadRepoGatesFile(
+  filePath: string,
+  warn: (message: string) => void,
+): RepoGatesConfig {
+  if (!existsSync(filePath)) {
+    warn(`Repo gates config not found at ${filePath}; defaulting to empty gates.`);
+    return {};
+  }
+  const parsed = readYamlFile(filePath);
+  const result = RepoGatesConfigSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new Error(
+      `Invalid repo gates config at ${filePath}: ${result.error.issues
+        .map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
+        .join("; ")}`,
+    );
+  }
+  return result.data;
+}
+
+/**
+ * Loads and merges Loom configuration with precedence:
+ * Built-in defaults -> Global (~/.config/loom/config.yaml) -> Repo-local (.loom/gates.yaml) -> CLI overrides.
+ * Resolves per-role `harness`, `max_turns`, and `idle_timeout_sec` fallbacks from `defaults`.
+ */
+export function loadConfig(options: LoadConfigOptions = {}): LoomConfig {
+  const repoRoot = options.repoRoot ?? process.cwd();
+  const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
+  const gatesConfigPath = options.gatesConfigPath ?? getDefaultGatesConfigPath(repoRoot);
+  const warn = options.warn ?? ((msg: string) => console.warn(msg));
+
+  const globalInput = loadGlobalConfigFile(globalConfigPath);
+  const repoInput = loadRepoGatesFile(gatesConfigPath, warn);
+
+  // Merge engine: defaults -> global -> repo-local -> CLI flags
+  let engine = deepMerge(
+    { ...DEFAULT_ENGINE_CONFIG },
+    globalInput.engine as Record<string, unknown> | undefined,
+  );
+  engine = deepMerge(engine, repoInput.engine as Record<string, unknown> | undefined);
+
+  if (options.cliOverrides?.maxAgents !== undefined) {
+    engine.max_concurrent_agents = options.cliOverrides.maxAgents;
+  }
+  if (options.cliOverrides?.maxGates !== undefined) {
+    engine.max_concurrent_gates = options.cliOverrides.maxGates;
+  }
+
+  // Merge defaults: built-in -> global -> repo-local
+  let defaults = deepMerge(
+    { ...DEFAULT_DEFAULTS_CONFIG, context_files: [...DEFAULT_DEFAULTS_CONFIG.context_files] },
+    globalInput.defaults as Record<string, unknown> | undefined,
+  );
+  defaults = deepMerge(defaults, repoInput.defaults as Record<string, unknown> | undefined);
+
+  // Merge roles: built-in -> global -> repo-local, then apply defaults fallback
+  const mergedPlanner = deepMerge(
+    deepMerge(
+      { ...DEFAULT_ROLE_INPUTS.planner, tools: [...DEFAULT_ROLE_INPUTS.planner.tools] },
+      globalInput.roles?.planner as Record<string, unknown> | undefined,
+    ),
+    repoInput.roles?.planner as Record<string, unknown> | undefined,
+  ) as Record<string, unknown>;
+
+  const mergedBuilder = deepMerge(
+    deepMerge(
+      { ...DEFAULT_ROLE_INPUTS.builder, tools: [...DEFAULT_ROLE_INPUTS.builder.tools] },
+      globalInput.roles?.builder as Record<string, unknown> | undefined,
+    ),
+    repoInput.roles?.builder as Record<string, unknown> | undefined,
+  ) as Record<string, unknown>;
+
+  const mergedInvestigator = deepMerge(
+    deepMerge(
+      {
+        ...DEFAULT_ROLE_INPUTS.investigator,
+        tools: [...DEFAULT_ROLE_INPUTS.investigator.tools],
+      },
+      globalInput.roles?.investigator as Record<string, unknown> | undefined,
+    ),
+    repoInput.roles?.investigator as Record<string, unknown> | undefined,
+  ) as Record<string, unknown>;
+
+  const mergedReviewer = deepMerge(
+    deepMerge(
+      { ...DEFAULT_ROLE_INPUTS.reviewer, tools: [...DEFAULT_ROLE_INPUTS.reviewer.tools] },
+      globalInput.roles?.reviewer as Record<string, unknown> | undefined,
+    ),
+    repoInput.roles?.reviewer as Record<string, unknown> | undefined,
+  ) as Record<string, unknown>;
+
+  const withRoleFallbacks = (role: Record<string, unknown>) => ({
+    ...role,
+    harness: role.harness ?? defaults.harness,
+    max_turns: role.max_turns ?? defaults.max_turns,
+    idle_timeout_sec: role.idle_timeout_sec ?? defaults.idle_timeout_sec,
+  });
+
+  const candidate = {
+    engine,
+    defaults,
+    roles: {
+      planner: withRoleFallbacks(mergedPlanner),
+      builder: withRoleFallbacks(mergedBuilder),
+      investigator: withRoleFallbacks(mergedInvestigator),
+      reviewer: withRoleFallbacks(mergedReviewer),
+    },
+    worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
+    gates: repoInput.gates
+      ? Object.fromEntries(
+          Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]),
+        )
+      : {},
+    e2e_gates: repoInput.e2e_gates ? [...repoInput.e2e_gates] : [],
+  };
+
+  return ResolvedConfigSchema.parse(candidate);
+}

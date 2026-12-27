@@ -1,0 +1,199 @@
+import { z } from "zod";
+
+// ============================================================================
+// Global Config Schemas (~/.config/loom/config.yaml)
+// ============================================================================
+
+export const EngineConfigSchema = z.object({
+  max_concurrent_agents: z.number().int().positive(),
+  max_concurrent_gates: z.number().int().positive(),
+  worktree_root: z.string().min(1),
+});
+
+export const PartialEngineConfigSchema = EngineConfigSchema.partial();
+
+export const DefaultsConfigSchema = z.object({
+  harness: z.string().min(1),
+  max_turns: z.number().int().positive(),
+  idle_timeout_sec: z.number().int().positive(),
+  context_files: z.array(z.string()),
+});
+
+export const PartialDefaultsConfigSchema = DefaultsConfigSchema.partial();
+
+export const BaseRoleConfigSchema = z.object({
+  harness: z.string().min(1),
+  model: z.string().min(1),
+  tools: z.array(z.string()),
+  max_turns: z.number().int().positive(),
+  idle_timeout_sec: z.number().int().positive(),
+});
+
+export const PartialBaseRoleConfigSchema = BaseRoleConfigSchema.partial();
+
+export const PlannerRoleConfigSchema = BaseRoleConfigSchema;
+export const PartialPlannerRoleConfigSchema = PartialBaseRoleConfigSchema;
+
+export const BuilderRoleConfigSchema = BaseRoleConfigSchema.extend({
+  max_retries: z.number().int().nonnegative(),
+});
+export const PartialBuilderRoleConfigSchema = PartialBaseRoleConfigSchema.extend({
+  max_retries: z.number().int().nonnegative().optional(),
+});
+
+export const InvestigatorRoleConfigSchema = BaseRoleConfigSchema.extend({
+  max_steered_attempts: z.number().int().nonnegative(),
+});
+export const PartialInvestigatorRoleConfigSchema = PartialBaseRoleConfigSchema.extend({
+  max_steered_attempts: z.number().int().nonnegative().optional(),
+});
+
+export const ReviewerRoleConfigSchema = BaseRoleConfigSchema;
+export const PartialReviewerRoleConfigSchema = PartialBaseRoleConfigSchema;
+
+export const RolesConfigSchema = z.object({
+  planner: PlannerRoleConfigSchema,
+  builder: BuilderRoleConfigSchema,
+  investigator: InvestigatorRoleConfigSchema,
+  reviewer: ReviewerRoleConfigSchema,
+});
+
+export const PartialRolesConfigSchema = z
+  .object({
+    planner: PartialPlannerRoleConfigSchema.optional(),
+    builder: PartialBuilderRoleConfigSchema.optional(),
+    investigator: PartialInvestigatorRoleConfigSchema.optional(),
+    reviewer: PartialReviewerRoleConfigSchema.optional(),
+  })
+  .partial();
+
+export const GlobalConfigInputSchema = z.object({
+  engine: PartialEngineConfigSchema.optional(),
+  defaults: PartialDefaultsConfigSchema.optional(),
+  roles: PartialRolesConfigSchema.optional(),
+});
+
+// ============================================================================
+// Repo-Local Config Schema (<repo>/.loom/gates.yaml)
+// ============================================================================
+
+export const RepoGatesConfigSchema = z.object({
+  worktree_setup: z.array(z.string()).optional(),
+  gates: z.record(z.string(), z.array(z.string())).optional(),
+  e2e_gates: z.array(z.string()).optional(),
+  // Optional repo-local overrides (Global -> Repo-local -> CLI flags)
+  engine: PartialEngineConfigSchema.optional(),
+  defaults: PartialDefaultsConfigSchema.optional(),
+  roles: PartialRolesConfigSchema.optional(),
+});
+
+export const ResolvedConfigSchema = z.object({
+  engine: EngineConfigSchema,
+  defaults: DefaultsConfigSchema,
+  roles: RolesConfigSchema,
+  worktree_setup: z.array(z.string()),
+  gates: z.record(z.string(), z.array(z.string())),
+  e2e_gates: z.array(z.string()),
+});
+
+export type EngineConfig = z.infer<typeof EngineConfigSchema>;
+export type DefaultsConfig = z.infer<typeof DefaultsConfigSchema>;
+export type BaseRoleConfig = z.infer<typeof BaseRoleConfigSchema>;
+export type PlannerRoleConfig = z.infer<typeof PlannerRoleConfigSchema>;
+export type BuilderRoleConfig = z.infer<typeof BuilderRoleConfigSchema>;
+export type InvestigatorRoleConfig = z.infer<typeof InvestigatorRoleConfigSchema>;
+export type ReviewerRoleConfig = z.infer<typeof ReviewerRoleConfigSchema>;
+export type RolesConfig = z.infer<typeof RolesConfigSchema>;
+export type RoleName = keyof RolesConfig;
+export type GlobalConfigInput = z.infer<typeof GlobalConfigInputSchema>;
+export type RepoGatesConfig = z.infer<typeof RepoGatesConfigSchema>;
+export type LoomConfig = z.infer<typeof ResolvedConfigSchema>;
+
+// ============================================================================
+// Task & DAG Schemas (tasks.json)
+// ============================================================================
+
+export const TaskSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  depends_on: z.array(z.string()).default([]),
+  files: z.array(z.string()).default([]),
+  instructions: z.string().min(1),
+  acceptance_criteria: z.array(z.string()).default([]),
+});
+
+export const TasksFileSchema = z.object({
+  run_id: z.string().min(1),
+  base_branch: z.string().min(1),
+  feature_branch: z.string().min(1),
+  tasks: z.array(TaskSchema),
+});
+
+export type Task = z.infer<typeof TaskSchema>;
+export type TasksFile = z.infer<typeof TasksFileSchema>;
+
+// ============================================================================
+// Run & Task State Schemas (state.json)
+// ============================================================================
+
+export const RunStatusSchema = z.enum([
+  "awaiting_approval",
+  "running",
+  "completed",
+  "partial_failure",
+  "aborted",
+]);
+
+export const TaskStatusSchema = z.enum([
+  "pending",
+  "running",
+  "verifying",
+  "investigating",
+  "reviewing",
+  "merged",
+  "blocked",
+]);
+
+export const TaskStateSchema = z.object({
+  status: TaskStatusSchema,
+  attempts: z.number().int().nonnegative(),
+  investigated: z.boolean(),
+  worktree: z.string().nullable(),
+  commit_sha: z.string().nullable(),
+  last_error: z.string().nullable(),
+});
+
+export const StateFileSchema = z.object({
+  run_id: z.string().min(1),
+  status: RunStatusSchema,
+  pid: z.number().int().positive().nullable(),
+  started_at: z.string(),
+  updated_at: z.string(),
+  tasks: z.record(z.string(), TaskStateSchema),
+});
+
+export type RunStatus = z.infer<typeof RunStatusSchema>;
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+export type TaskState = z.infer<typeof TaskStateSchema>;
+export type StateFile = z.infer<typeof StateFileSchema>;
+
+// ============================================================================
+// Structured Agent Output Schemas
+// ============================================================================
+
+export const PlannerOutputSchema = TasksFileSchema;
+
+export const InvestigatorOutputSchema = z.object({
+  action: z.enum(["steer", "block"]),
+  root_cause: z.string(),
+  guidance: z.string(),
+});
+
+export const ReviewerOutputSchema = z.object({
+  approved: z.boolean(),
+  issues: z.array(z.string()),
+});
+
+export type PlannerOutput = z.infer<typeof PlannerOutputSchema>;
+export type InvestigatorOutput = z.infer<typeof InvestigatorOutputSchema>;
+export type ReviewerOutput = z.infer<typeof ReviewerOutputSchema>;
