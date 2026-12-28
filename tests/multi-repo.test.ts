@@ -20,7 +20,9 @@ import {
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
 import { runGit } from "../src/engine/git.ts";
+import { computeRunHash } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
+import { formatLocalTimestamp } from "../src/engine/time.ts";
 import type {
   ReposMap,
   StateFileInput,
@@ -942,16 +944,18 @@ describe("single-repo backwards compatibility", () => {
     expect(listCode).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
     expect(splitTableRow(listLines[0]!)).toEqual([
+      "ID",
       "RUN ID",
       "REPO",
       "STATUS",
       "STARTED",
     ]);
     expect(splitTableRow(listLines[2]!)).toEqual([
+      computeRunHash(runId).slice(0, 7),
       runId,
       basename(repoRoot),
       "awaiting_approval",
-      state.started_at,
+      formatLocalTimestamp(state.started_at),
     ]);
 
     const listJsonIo = createIoCapture();
@@ -966,6 +970,7 @@ describe("single-repo backwards compatibility", () => {
     expect(listed).toHaveLength(1);
     expect(listed[0]).toEqual({
       run_id: runId,
+      short_id: computeRunHash(runId).slice(0, 7),
       repo: basename(repoRoot),
       status: "awaiting_approval",
       started_at: state.started_at,
@@ -1066,16 +1071,18 @@ describe("single-repo backwards compatibility", () => {
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
     expect(splitTableRow(listLines[0]!)).toEqual([
+      "ID",
       "RUN ID",
       "REPO",
       "STATUS",
       "STARTED",
     ]);
     expect(splitTableRow(listLines[2]!)).toEqual([
+      computeRunHash(runId).slice(0, 7),
       runId,
       basename(repoCurrent),
       "completed",
-      startedAt,
+      formatLocalTimestamp(startedAt),
     ]);
 
     const listJsonIo = createIoCapture();
@@ -1090,6 +1097,7 @@ describe("single-repo backwards compatibility", () => {
     expect(listed).toHaveLength(1);
     expect(listed[0]).toEqual({
       run_id: runId,
+      short_id: computeRunHash(runId).slice(0, 7),
       repo: basename(repoCurrent),
       status: "completed",
       started_at: startedAt,
@@ -1224,16 +1232,18 @@ describe("multi-repo loom list and loom status", () => {
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
     expect(splitTableRow(listLines[0]!)).toEqual([
+      "ID",
       "RUN ID",
       "REPO",
       "STATUS",
       "STARTED",
     ]);
     expect(splitTableRow(listLines[2]!)).toEqual([
+      computeRunHash(runId).slice(0, 7),
       runId,
       "api,web",
       "awaiting_approval",
-      startedAt,
+      formatLocalTimestamp(startedAt),
     ]);
 
     const listJsonIo = createIoCapture();
@@ -1248,6 +1258,7 @@ describe("multi-repo loom list and loom status", () => {
     expect(listed).toHaveLength(1);
     expect(listed[0]).toEqual({
       run_id: runId,
+      short_id: computeRunHash(runId).slice(0, 7),
       repo: "api,web",
       status: "awaiting_approval",
       started_at: startedAt,

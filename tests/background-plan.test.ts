@@ -1204,6 +1204,7 @@ describe("loom list planning states", () => {
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
     expect(splitTableRow(listLines[0]!)).toEqual([
+      "ID",
       "RUN ID",
       "REPO",
       "STATUS",
@@ -1212,33 +1213,37 @@ describe("loom list planning states", () => {
     const rows = new Map<string, string[]>();
     for (const line of listLines.slice(2)) {
       const cells = splitTableRow(line);
-      expect(cells).toHaveLength(4);
-      rows.set(cells[0]!, cells);
+      expect(cells).toHaveLength(5);
+      rows.set(cells[1]!, cells);
     }
     expect(rows.size).toBe(5);
     expect(rows.get(planningSingleId)).toEqual([
+      computeRunHash(planningSingleId).slice(0, 7),
       planningSingleId,
       basename(repoA),
       "planning",
-      t1,
+      formatLocalTimestamp(t1),
     ]);
     expect(rows.get(planningMultiId)).toEqual([
+      computeRunHash(planningMultiId).slice(0, 7),
       planningMultiId,
       "api,web",
       "planning",
-      t2,
+      formatLocalTimestamp(t2),
     ]);
     expect(rows.get(failedSingleId)).toEqual([
+      computeRunHash(failedSingleId).slice(0, 7),
       failedSingleId,
       basename(repoA),
       "planning_failed",
-      t3,
+      formatLocalTimestamp(t3),
     ]);
     expect(rows.get(failedMultiId)).toEqual([
+      computeRunHash(failedMultiId).slice(0, 7),
       failedMultiId,
       "api,web",
       "planning_failed",
-      t4,
+      formatLocalTimestamp(t4),
     ]);
 
     // --here for the single-repo repository
@@ -1289,6 +1294,7 @@ describe("loom list planning states", () => {
     const byRunId = new Map(listed.map((run) => [run.run_id, run]));
     expect(byRunId.get(planningSingleId)).toEqual({
       run_id: planningSingleId,
+      short_id: computeRunHash(planningSingleId).slice(0, 7),
       repo: basename(repoA),
       status: "planning",
       started_at: t1,
@@ -1297,6 +1303,7 @@ describe("loom list planning states", () => {
     });
     expect(byRunId.get(planningMultiId)).toEqual({
       run_id: planningMultiId,
+      short_id: computeRunHash(planningMultiId).slice(0, 7),
       repo: "api,web",
       status: "planning",
       started_at: t2,

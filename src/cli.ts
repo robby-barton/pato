@@ -515,6 +515,7 @@ export function findMostRecentRunId(runsRoot: string): string | null {
 
 export interface RunSummary {
   run_id: string;
+  short_id?: string;
   repo: string;
   status: RunStatus;
   started_at: string;
@@ -623,8 +624,12 @@ export function listRuns(
   options: { repoRoot?: string } = {},
 ): RunSummary[] {
   const filterRepoRoot = options.repoRoot ? canonicalizePath(options.repoRoot) : undefined;
+  // Short IDs are computed across every stored run (before any repo filtering) so an ID
+  // shown for a filtered view such as `--here` is still unambiguous across all runs.
+  const allStored = [...readStoredRuns(runsRoot)];
+  const shortIds = formatShortIds(allStored.map(({ state }) => state.run_id));
   const runs: RunSummary[] = [];
-  for (const { dirName, state } of readStoredRuns(runsRoot)) {
+  for (const { dirName, state } of allStored) {
     const { repoRoot, repos } = readRunRepoMetadata(join(runsRoot, dirName), state);
     if (filterRepoRoot !== undefined) {
       const candidatePaths: string[] = [];
@@ -659,6 +664,10 @@ export function listRuns(
       status: state.status,
       started_at: state.started_at,
     };
+    const shortId = shortIds.get(state.run_id);
+    if (shortId !== undefined) {
+      summary.short_id = shortId;
+    }
     if (state.merged_at !== null) {
       summary.merged_at = state.merged_at;
     }
@@ -674,12 +683,24 @@ export function listRuns(
   return runs.sort(compareRunStarts);
 }
 
-export function formatRunsTable(runs: RunSummary[]): string {
+export interface FormatRunsTableOptions {
+  /** Short IDs keyed by canonical run ID; takes precedence over `RunSummary.short_id`. */
+  shortIds?: ReadonlyMap<string, string>;
+  /** IANA time zone used to render STARTED. Default: system local zone. */
+  timeZone?: string;
+}
+
+export function formatRunsTable(
+  runs: RunSummary[],
+  options?: FormatRunsTableOptions,
+): string {
   if (runs.length === 0) {
     return "No loom runs found.\n";
   }
 
+  const computedShortIds = formatShortIds(runs.map((r) => r.run_id));
   const headers = {
+    short_id: "ID",
     run_id: "RUN ID",
     repo: "REPO",
     status: "STATUS",
@@ -687,31 +708,41 @@ export function formatRunsTable(runs: RunSummary[]): string {
   };
 
   const rows = runs.map((run) => ({
+    short_id:
+      options?.shortIds?.get(run.run_id) ??
+      run.short_id ??
+      computedShortIds.get(run.run_id) ??
+      computeRunHash(run.run_id).slice(0, 7),
     run_id: run.run_id,
     repo: run.repo,
     status: formatRunStatus(run),
-    started_at: run.started_at,
+    started_at: formatLocalTimestamp(run.started_at, options?.timeZone),
   }));
-  const wRunId = Math.max(headers.run_id.length, ...rows.map((r) => r.run_id.length));
-  const wRepo = Math.max(headers.repo.length, ...rows.map((r) => r.repo.length));
-  const wStatus = Math.max(headers.status.length, ...rows.map((r) => r.status.length));
-  const wStarted = Math.max(
-    headers.started_at.length,
-    ...rows.map((r) => r.started_at.length),
-  );
 
-  const formatRow = (r: { run_id: string; repo: string; status: string; started_at: string }) =>
-    `${r.run_id.padEnd(wRunId)}  ${r.repo.padEnd(wRepo)}  ${r.status.padEnd(wStatus)}  ${r.started_at.padEnd(wStarted)}`.trimEnd();
+  type Column = keyof typeof headers;
+  const columns: Column[] = ["short_id", "run_id", "repo", "status", "started_at"];
+  const widths = new Map<Column, number>();
+  for (const column of columns) {
+    widths.set(
+      column,
+      Math.max(headers[column].length, ...rows.map((row) => row[column].length)),
+    );
+  }
+
+  const formatRow = (row: Record<Column, string>) =>
+    columns
+      .map((column) => row[column].padEnd(widths.get(column) ?? 0))
+      .join("  ")
+      .trimEnd();
 
   const lines: string[] = [];
   lines.push(formatRow(headers));
   lines.push(
-    formatRow({
-      run_id: "-".repeat(wRunId),
-      repo: "-".repeat(wRepo),
-      status: "-".repeat(wStatus),
-      started_at: "-".repeat(wStarted),
-    }),
+    formatRow(
+      Object.fromEntries(
+        columns.map((column) => [column, "-".repeat(widths.get(column) ?? 0)]),
+      ) as Record<Column, string>,
+    ),
   );
   for (const row of rows) {
     lines.push(formatRow(row));
