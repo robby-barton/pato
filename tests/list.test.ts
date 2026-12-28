@@ -464,6 +464,8 @@ describe("listRuns", () => {
 
 describe("loom status without a run ID", () => {
   test("matches loom list start-time ordering with run ID as the tiebreaker", async () => {
+    // All runs are inactive so the fallback to the most recent run exercises the ordering.
+    // `--all` keeps the view independent of the git repo the test runner happens to run in.
     writeRunState(runsDir, "run-z", {
       status: "completed",
       startedAt: "2026-12-26T13:00:00.000Z",
@@ -473,7 +475,7 @@ describe("loom status without a run ID", () => {
       startedAt: "2026-12-27T13:00:00.000Z",
     });
     writeRunState(runsDir, "run-b", {
-      status: "running",
+      status: "completed",
       startedAt: "2026-12-27T10:00:00.000-03:00", // Same instant as run-a.
     });
 
@@ -482,9 +484,165 @@ describe("loom status without a run ID", () => {
     const listedRuns = JSON.parse(list.getOut()) as RunSummary[];
 
     const status = createIoCapture();
-    expect(await runCli(["status", "--json"], status)).toBe(0);
+    expect(await runCli(["status", "--all", "--json"], status)).toBe(0);
     expect(JSON.parse(status.getOut()).run_id).toBe("run-b");
     expect(listedRuns.map((run) => run.run_id)).toEqual(["run-b", "run-a", "run-z"]);
+  });
+});
+
+describe("loom status bare invocation: active runs and repo scoping", () => {
+  function runStatus(args: string[], cwd: string): { code: Promise<number>; io: ReturnType<typeof createIoCapture> } {
+    const io = createIoCapture();
+    return { code: runCli(args, { cwd, stdout: io.stdout, stderr: io.stderr }), io };
+  }
+
+  async function capture(args: string[], cwd: string): Promise<string> {
+    const { code, io } = runStatus(args, cwd);
+    expect(await code).toBe(0);
+    return io.getOut();
+  }
+
+  function shortIdByRunId(): Map<string, string> {
+    return new Map(listRuns(runsDir).map((run) => [run.run_id, run.short_id ?? ""]));
+  }
+
+  test("prints 'No runs found.' (or [] with --json) when no runs exist", async () => {
+    const cwd = createTempDir("loom-status-empty-");
+    expect(await capture(["status"], cwd)).toBe("No runs found.\n");
+    expect(await capture(["status", "--json"], cwd)).toBe("[]\n");
+  });
+
+  test("falls back to the most recent run in scope when no run is active", async () => {
+    const repo = await initTempRepo("fallback-repo");
+    writeRunState(runsDir, "older-done", {
+      status: "completed",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRunState(runsDir, "newer-aborted", {
+      status: "aborted",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    // A more recent run in another repo must not leak into this repo's view.
+    const otherRepo = await initTempRepo("fallback-other");
+    writeRunState(runsDir, "other-running", {
+      status: "running",
+      startedAt: "2026-12-28T10:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+
+    const explicit = await capture(["status", "newer-aborted"], repo);
+    const bare = await capture(["status"], repo);
+    expect(bare).toBe(`No active runs — showing most recent\n\n${explicit}`);
+
+    const json = JSON.parse(await capture(["status", "--json"], repo));
+    expect(json.run_id).toBe("newer-aborted");
+  });
+
+  test("renders the identical detailed view for a single active run even if a newer run is inactive", async () => {
+    const repo = await initTempRepo("single-active-repo");
+    writeRunState(runsDir, "active-run", {
+      status: "running",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRunState(runsDir, "newer-merged", {
+      status: "completed",
+      startedAt: "2026-12-28T10:00:00.000Z",
+      repoRoot: repo,
+      mergedAt: "2026-12-28T11:00:00.000Z",
+    });
+
+    expect(await capture(["status"], repo)).toBe(await capture(["status", "active-run"], repo));
+    expect(await capture(["status", "--json"], repo)).toBe(
+      await capture(["status", "active-run", "--json"], repo),
+    );
+  });
+
+  test("renders a multi-run dashboard with short IDs, statuses, progress, and hint for 2+ active runs in scope", async () => {
+    const repo = await initTempRepo("dashboard-repo");
+    const otherRepo = await initTempRepo("dashboard-other");
+    writeRunState(runsDir, "run-planning", {
+      status: "planning",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRunState(runsDir, "run-running", {
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRunState(runsDir, "run-completed", {
+      status: "completed",
+      startedAt: "2026-12-28T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRunState(runsDir, "run-other-repo", {
+      status: "running",
+      startedAt: "2026-12-28T11:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+
+    const ids = shortIdByRunId();
+    const human = await capture(["status"], repo);
+    expect(human).toContain(ids.get("run-running")!);
+    expect(human).toContain(ids.get("run-planning")!);
+    expect(human).not.toContain(ids.get("run-completed")!);
+    expect(human).not.toContain(ids.get("run-other-repo")!);
+    expect(human).toContain("planning");
+    expect(human).toContain("running");
+    expect(human).toContain('Run "loom status <id>" for details.');
+    expect(ids.get("run-running")).toHaveLength(7);
+
+    const json = JSON.parse(await capture(["status", "--json"], repo)) as Array<
+      Record<string, unknown>
+    >;
+    expect(json.map((run) => run.run_id)).toEqual(["run-running", "run-planning"]);
+    expect(json[0]).toMatchObject({
+      run_id: "run-running",
+      short_id: ids.get("run-running"),
+      status: "running",
+      display_status: "running",
+      pid_alive: false,
+      tasks: {},
+    });
+    expect(json[0]).toHaveProperty("stage");
+    expect(json[0]).toHaveProperty("progress");
+    expect(json[0]).toHaveProperty("goal");
+    expect(json[0]).toHaveProperty("started_at");
+    expect(json[0]).toHaveProperty("updated_at");
+  });
+
+  test("--all and running outside any git repo include active runs from every repo", async () => {
+    const repo = await initTempRepo("all-repo");
+    const otherRepo = await initTempRepo("all-other");
+    writeRunState(runsDir, "all-here", {
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRunState(runsDir, "all-elsewhere", {
+      status: "awaiting_approval",
+      startedAt: "2026-12-27T11:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+    const ids = shortIdByRunId();
+
+    const scoped = await capture(["status", "--json"], repo);
+    expect(JSON.parse(scoped).run_id).toBe("all-here");
+
+    for (const cwd of [repo, createTempDir("loom-status-nongit-")]) {
+      const all = JSON.parse(await capture(["status", "--all", "--json"], cwd)) as Array<{
+        run_id: string;
+      }>;
+      expect(all.map((run) => run.run_id)).toEqual(["all-elsewhere", "all-here"]);
+    }
+
+    const nonGit = createTempDir("loom-status-nongit-");
+    const human = await capture(["status"], nonGit);
+    expect(human).toContain(ids.get("all-here")!);
+    expect(human).toContain(ids.get("all-elsewhere")!);
   });
 });
 

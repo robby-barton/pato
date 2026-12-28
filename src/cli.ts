@@ -155,6 +155,7 @@ const BOOLEAN_FLAGS = new Set([
   "--foreground",
   "--skip-review",
   "--here",
+  "--all",
   "--json",
   "--squash",
   "--keep-branch",
@@ -635,11 +636,58 @@ export function canonicalizePath(p: string): string {
   }
 }
 
+export const ACTIVE_RUN_STATUSES: ReadonlySet<RunStatus> = new Set([
+  "planning",
+  "awaiting_approval",
+  "running",
+  "partial_failure",
+]);
+
+/** True for run statuses that still need attention or are in progress. */
+export function isActiveRunStatus(status: RunStatus): boolean {
+  return ACTIVE_RUN_STATUSES.has(status);
+}
+
 const TasksRepoMetadataSchema = TasksFileBaseSchema.pick({ repo_root: true, repos: true });
 
 interface RunRepoMetadata {
   repoRoot?: string;
   repos?: ReposMap;
+}
+
+/**
+ * True when the run's recorded repo root, or any repo target path, resolves to
+ * `canonicalRepoRoot`. `canonicalRepoRoot` must already be canonicalized.
+ */
+function runMatchesRepoRoot(metadata: RunRepoMetadata, canonicalRepoRoot: string): boolean {
+  const candidatePaths: string[] = [];
+  if (metadata.repoRoot !== undefined) {
+    candidatePaths.push(metadata.repoRoot);
+  }
+  if (metadata.repos !== undefined) {
+    for (const target of Object.values(metadata.repos)) {
+      candidatePaths.push(target.path);
+    }
+  }
+  return candidatePaths.some((p) => canonicalizePath(p) === canonicalRepoRoot);
+}
+
+/**
+ * Human-readable repo label for a run: the repo aliases when the run spans several repos (or
+ * a single non-default alias), otherwise the basename of the primary repo path, or `-`.
+ */
+function formatRunRepoLabel(metadata: RunRepoMetadata): string {
+  const { repoRoot, repos } = metadata;
+  const repoAliases = repos ? Object.keys(repos) : [];
+  const useAliasList =
+    repos !== undefined &&
+    (repoAliases.length > 1 || (repoAliases.length === 1 && repoAliases[0] !== "default"));
+  const fallbackRepoPath = repoRoot ?? repos?.default?.path;
+  return useAliasList
+    ? repoAliases.join(",")
+    : fallbackRepoPath
+      ? basename(fallbackRepoPath)
+      : "-";
 }
 
 function readRunRepoMetadata(
@@ -681,37 +729,15 @@ export function listRuns(
   const shortIds = formatShortIds(allStored.map(({ state }) => state.run_id));
   const runs: RunSummary[] = [];
   for (const { dirName, state } of allStored) {
-    const { repoRoot, repos } = readRunRepoMetadata(join(runsRoot, dirName), state);
-    if (filterRepoRoot !== undefined) {
-      const candidatePaths: string[] = [];
-      if (repoRoot !== undefined) {
-        candidatePaths.push(repoRoot);
-      }
-      if (repos !== undefined) {
-        for (const target of Object.values(repos)) {
-          candidatePaths.push(target.path);
-        }
-      }
-      if (!candidatePaths.some((p) => canonicalizePath(p) === filterRepoRoot)) {
-        continue;
-      }
+    const metadata = readRunRepoMetadata(join(runsRoot, dirName), state);
+    const { repoRoot, repos } = metadata;
+    if (filterRepoRoot !== undefined && !runMatchesRepoRoot(metadata, filterRepoRoot)) {
+      continue;
     }
-
-    const repoAliases = repos ? Object.keys(repos) : [];
-    const useAliasList =
-      repos !== undefined &&
-      (repoAliases.length > 1 ||
-        (repoAliases.length === 1 && repoAliases[0] !== "default"));
-    const fallbackRepoPath = repoRoot ?? repos?.default?.path;
-    const repo = useAliasList
-      ? repoAliases.join(",")
-      : fallbackRepoPath
-        ? basename(fallbackRepoPath)
-        : "-";
 
     const summary: RunSummary = {
       run_id: state.run_id,
-      repo,
+      repo: formatRunRepoLabel(metadata),
       status: state.status,
       started_at: state.started_at,
     };
@@ -799,6 +825,136 @@ export function formatRunsTable(
     lines.push(formatRow(row));
   }
   return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Progress label for a run: `planning` while planning, `<merged>/<total> merged` once tasks
+ * exist, and the display status otherwise.
+ */
+export function formatRunProgress(
+  state: Pick<StateFile, "status" | "merged_at" | "tasks">,
+): string {
+  if (state.status === "planning") {
+    return "planning";
+  }
+  const tasks = Object.values(state.tasks);
+  if (tasks.length > 0) {
+    const merged = tasks.filter((task) => task.status === "merged").length;
+    return `${merged}/${tasks.length} merged`;
+  }
+  return formatRunStatus(state);
+}
+
+/**
+ * First meaningful line of a run's `spec.md` for compact display: markdown heading markers are
+ * stripped, whitespace is collapsed, and the result is truncated to at most `maxLength`
+ * characters (ending in `...`). Returns `-` when the spec is missing, empty, or unreadable.
+ */
+export function readRunGoal(runDir: string, maxLength = 50): string {
+  const specPath = join(runDir, "spec.md");
+  if (!existsSync(specPath)) {
+    return "-";
+  }
+  let content: string;
+  try {
+    content = readFileSync(specPath, "utf-8");
+  } catch {
+    return "-";
+  }
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trim().replace(/^#+\s*/, "").replace(/\s+/g, " ").trim();
+    if (line.length === 0) {
+      continue;
+    }
+    if (line.length <= maxLength) {
+      return line;
+    }
+    if (maxLength <= 3) {
+      return "...".slice(0, Math.max(0, maxLength));
+    }
+    return `${line.slice(0, maxLength - 3).trimEnd()}...`;
+  }
+  return "-";
+}
+
+export interface ActiveRunDashboardEntry {
+  run_id: string;
+  short_id?: string;
+  status: RunStatus;
+  merged_at?: string | null;
+  progress: string;
+  started_at: string;
+  repo: string;
+  goal: string;
+}
+
+export interface FormatActiveRunsDashboardOptions {
+  /** Short IDs keyed by canonical run ID; takes precedence over `entry.short_id`. */
+  shortIds?: ReadonlyMap<string, string>;
+  /** IANA time zone used to render STARTED. Default: system local zone. */
+  timeZone?: string;
+}
+
+/**
+ * Compact multi-run dashboard for active runs: an aligned table followed by a hint for drilling
+ * into a single run.
+ */
+export function formatActiveRunsDashboard(
+  entries: ActiveRunDashboardEntry[],
+  options?: FormatActiveRunsDashboardOptions,
+): string {
+  const computedShortIds = formatShortIds(entries.map((entry) => entry.run_id));
+  const headers = {
+    short_id: "ID",
+    status: "STATUS",
+    progress: "PROGRESS",
+    started_at: "STARTED",
+    repo: "REPO",
+    goal: "GOAL",
+  };
+
+  const rows = entries.map((entry) => ({
+    short_id:
+      options?.shortIds?.get(entry.run_id) ??
+      entry.short_id ??
+      computedShortIds.get(entry.run_id) ??
+      computeRunHash(entry.run_id).slice(0, 7),
+    status: formatRunStatus(entry),
+    progress: entry.progress,
+    started_at: formatLocalTimestamp(entry.started_at, options?.timeZone),
+    repo: entry.repo,
+    goal: entry.goal,
+  }));
+
+  type Column = keyof typeof headers;
+  const columns: Column[] = ["short_id", "status", "progress", "started_at", "repo", "goal"];
+  const widths = new Map<Column, number>();
+  for (const column of columns) {
+    widths.set(
+      column,
+      Math.max(headers[column].length, ...rows.map((row) => row[column].length)),
+    );
+  }
+
+  const formatRow = (row: Record<Column, string>) =>
+    columns
+      .map((column) => row[column].padEnd(widths.get(column) ?? 0))
+      .join("  ")
+      .trimEnd();
+
+  const lines: string[] = [];
+  lines.push(formatRow(headers));
+  lines.push(
+    formatRow(
+      Object.fromEntries(
+        columns.map((column) => [column, "-".repeat(widths.get(column) ?? 0)]),
+      ) as Record<Column, string>,
+    ),
+  );
+  for (const row of rows) {
+    lines.push(formatRow(row));
+  }
+  return `${lines.join("\n")}\n\nRun "loom status <id>" for details.\n`;
 }
 
 export function isPidAlive(pid: number | null): boolean {
@@ -1063,7 +1219,9 @@ export function getUsageText(): string {
     '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
     "  approve <run-id> [--foreground]                     Approve plan and start daemon",
     "  list [--here] [--json]                              List all runs (newest first)",
-    "  status [<run-id>] [--json]                          Show run & task statuses",
+    "  status [<run-id>] [--all] [--json]                  Show run & task statuses",
+    "                                                      Bare: details of the one active run in this repo, a dashboard of",
+    "                                                      several, else the most recent run. --all includes runs from every repo.",
     "  show <run-id>                                       Print the generated plan.md for a run",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
@@ -1954,31 +2112,32 @@ async function handleList(
   return 0;
 }
 
-function handleStatus(
-  args: string[],
-  flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "stdout">> &
-    Pick<CliDependencies, "cwd" | "globalConfigPath" | "runsDir">,
-): number {
-  const { runsRoot, runId, paths, state } = loadRunByInput(args[0], {
-    ...deps,
-    fallbackToLatest: true,
-  });
+/**
+ * Renders one run's detailed status: the `formatStatusTable` view, or the single-run JSON payload
+ * (`{ ...state, repo_root?, repos?, pid_alive, short_id }`) when `json` is set. Shared by the
+ * explicit `loom status <run-id>` path and the bare `loom status` single-run views so both print
+ * identical output. `dirName` is the run directory name under `runsRoot`.
+ */
+function renderSingleRunStatus(
+  runsRoot: string,
+  dirName: string,
+  state: StateFile,
+  json: boolean,
+): string {
   const pidAlive = isPidAlive(state.pid);
-  const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
+  const shortId = computeShortIdForRun(runsRoot, state.run_id, dirName);
+  const tasksPath = join(getRunDir(runsRoot, dirName), "tasks.json");
 
   let tasksFile: TasksFile | undefined;
-  if (existsSync(paths.tasksPath)) {
+  if (existsSync(tasksPath)) {
     try {
-      tasksFile = TasksFileSchema.parse(
-        JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-      );
+      tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(tasksPath, "utf-8")));
     } catch {
       // Ignore malformed tasks.json during status display
     }
   }
 
-  if (flags.get("--json") === true) {
+  if (json) {
     const repoRoot = state.repo_root ?? tasksFile?.repo_root;
     const repos = state.repos ?? tasksFile?.repos;
     const payload = {
@@ -1988,11 +2147,116 @@ function handleStatus(
       pid_alive: pidAlive,
       short_id: shortId,
     };
-    deps.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+    return `${JSON.stringify(payload, null, 2)}\n`;
+  }
+
+  return formatStatusTable(state, pidAlive, tasksFile, { shortId });
+}
+
+/**
+ * `loom status [<run-id>] [--all] [--json]`.
+ *
+ * With `<run-id>`, shows that run (resolved across all stored runs). Without it, runs are scoped to
+ * the current git repo (all repos with `--all` or outside a repo) and shows:
+ * - one active run: its detailed view (same as `loom status <run-id>`);
+ * - several active runs: a compact dashboard (or a JSON array with `--json`);
+ * - no active runs: the most recent run in scope, with a note in human mode;
+ * - no runs in scope: `No runs found.` (or `[]` with `--json`).
+ */
+async function handleStatus(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+): Promise<number> {
+  const rawRunId = args[0];
+  const json = flags.get("--json") === true;
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+
+  if (rawRunId !== undefined) {
+    const { runId, state } = loadRunByInput(rawRunId, {
+      globalConfigPath: deps.globalConfigPath,
+      runsDir: deps.runsDir,
+    });
+    deps.stdout(renderSingleRunStatus(runsRoot, runId, state, json));
     return 0;
   }
 
-  deps.stdout(formatStatusTable(state, pidAlive, tasksFile, { shortId }));
+  const currentRepoRoot = flags.get("--all") === true ? null : await getRepoRoot(deps.cwd);
+  const canonicalRepoRoot =
+    currentRepoRoot === null ? undefined : canonicalizePath(currentRepoRoot);
+
+  // Short IDs span every stored run (before repo scoping) so displayed IDs stay unambiguous.
+  const allStored = [...readStoredRuns(runsRoot)];
+  const shortIds = formatShortIds(allStored.map(({ state }) => state.run_id));
+
+  const scopedRuns = allStored
+    .map((stored) => ({
+      ...stored,
+      metadata: readRunRepoMetadata(getRunDir(runsRoot, stored.dirName), stored.state),
+    }))
+    .filter(
+      (run) =>
+        canonicalRepoRoot === undefined || runMatchesRepoRoot(run.metadata, canonicalRepoRoot),
+    )
+    .sort((a, b) => compareRunStarts(a.state, b.state));
+
+  if (scopedRuns.length === 0) {
+    deps.stdout(json ? "[]\n" : "No runs found.\n");
+    return 0;
+  }
+
+  const activeRuns = scopedRuns.filter((run) => isActiveRunStatus(run.state.status));
+
+  if (activeRuns.length === 1) {
+    const [active] = activeRuns;
+    deps.stdout(renderSingleRunStatus(runsRoot, active!.dirName, active!.state, json));
+    return 0;
+  }
+
+  if (activeRuns.length > 1) {
+    if (json) {
+      const payload = activeRuns.map(({ dirName, state, metadata }) => ({
+        run_id: state.run_id,
+        short_id: shortIds.get(state.run_id) ?? computeRunHash(state.run_id).slice(0, 7),
+        repo: formatRunRepoLabel(metadata),
+        status: state.status,
+        display_status: formatRunStatus(state),
+        stage: state.stage,
+        progress: formatRunProgress(state),
+        started_at: state.started_at,
+        updated_at: state.updated_at,
+        goal: readRunGoal(getRunDir(runsRoot, dirName)),
+        pid: state.pid,
+        pid_alive: isPidAlive(state.pid),
+        ...(metadata.repoRoot !== undefined ? { repo_root: metadata.repoRoot } : {}),
+        ...(metadata.repos !== undefined ? { repos: metadata.repos } : {}),
+        tasks: state.tasks,
+      }));
+      deps.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+      return 0;
+    }
+
+    const entries: ActiveRunDashboardEntry[] = activeRuns.map(({ dirName, state, metadata }) => ({
+      run_id: state.run_id,
+      status: state.status,
+      merged_at: state.merged_at,
+      progress: formatRunProgress(state),
+      started_at: state.started_at,
+      repo: formatRunRepoLabel(metadata),
+      goal: readRunGoal(getRunDir(runsRoot, dirName)),
+    }));
+    deps.stdout(formatActiveRunsDashboard(entries, { shortIds }));
+    return 0;
+  }
+
+  // No active runs in scope: fall back to the most recent run in scope.
+  const latest = scopedRuns[0]!;
+  const view = renderSingleRunStatus(runsRoot, latest.dirName, latest.state, json);
+  deps.stdout(json ? view : `No active runs — showing most recent\n\n${view}`);
   return 0;
 }
 
@@ -3639,7 +3903,7 @@ export async function runCli(
       case "list":
         return await handleList(parsed.flags, deps);
       case "status":
-        return handleStatus(restArgs, parsed.flags, deps);
+        return await handleStatus(restArgs, parsed.flags, deps);
       case "show":
         return handleShow(restArgs, deps);
       case "resume":
