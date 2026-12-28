@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -30,10 +31,13 @@ import {
   validateDag,
 } from "./engine/dag.ts";
 import {
+  branchExists,
   ensureFeatureBranch,
   getCurrentBranch,
   getRepoRoot,
   getTaskBranchName,
+  isWorkingTreeClean,
+  mergeFeatureBranch,
   removeWorktree,
 } from "./engine/git.ts";
 import {
@@ -97,6 +101,7 @@ const VALUE_FLAGS = new Set([
   "--base",
   "--max-agents",
   "--max-gates",
+  "--message",
 ]);
 
 const BOOLEAN_FLAGS = new Set([
@@ -104,9 +109,23 @@ const BOOLEAN_FLAGS = new Set([
   "--skip-review",
   "--here",
   "--json",
+  "--squash",
+  "--keep-branch",
   "--help",
   "-h",
 ]);
+
+function isRecognizedOptionToken(token: string): boolean {
+  if (BOOLEAN_FLAGS.has(token) || VALUE_FLAGS.has(token)) {
+    return true;
+  }
+  const eqIndex = token.indexOf("=");
+  if (eqIndex > 0) {
+    const key = token.slice(0, eqIndex);
+    return VALUE_FLAGS.has(key) || BOOLEAN_FLAGS.has(key);
+  }
+  return false;
+}
 
 export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
   const positionals: string[] = [];
@@ -126,7 +145,9 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
 
     if (VALUE_FLAGS.has(token)) {
       const next = argv[i + 1];
-      if (next === undefined) {
+      // A recognized option following a value flag means the value was omitted.
+      // Callers can still pass literal option-like values via `--flag=value`.
+      if (next === undefined || isRecognizedOptionToken(next)) {
         throw new Error(`Missing value for flag ${token}`);
       }
       flags.set(token, next);
@@ -427,10 +448,17 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
         : `exited (stale pid ${state.pid})`;
 
   const repoRoot = state.repo_root ?? tasksFile?.repo_root;
+  const isMerged = state.merged_at !== null || state.merge_commit !== null;
+  const mergedLine = isMerged
+    ? `Merged:    ${state.merged_at ?? "unknown"}${state.merge_commit !== null ? ` (${state.merge_commit.slice(0, 7)})` : ""}`
+    : state.status === "completed"
+      ? "Merged:    no"
+      : null;
   const lines: string[] = [
     `Run:       ${state.run_id}`,
     ...(repoRoot !== undefined ? [`Repo:      ${repoRoot}`] : []),
     `Status:    ${state.status}`,
+    ...(mergedLine !== null ? [mergedLine] : []),
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
     `Daemon:    ${daemonLabel}`,
@@ -505,6 +533,34 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
   return `${lines.join("\n")}\n`;
 }
 
+export function buildDefaultMergeMessage(
+  runId: string,
+  featureBranch: string,
+  specContent: string | null,
+  tasksFile: TasksFile,
+): string {
+  const goalFromSpec =
+    specContent === null
+      ? ""
+      : (specContent
+          .split(/\r?\n/)
+          .map((line) => line.trim().replace(/^#+\s*/, "").trim())
+          .find((line) => line.length > 0) ?? "");
+
+  let goal = goalFromSpec;
+  if (goal.length === 0 && tasksFile.tasks.length === 1) {
+    const title = tasksFile.tasks[0]!.title.split(/\r?\n/)[0]!.trim();
+    if (title.length > 0) {
+      goal = title;
+    }
+  }
+  if (goal.length === 0) {
+    goal = runId;
+  }
+
+  return `Merge ${featureBranch}: ${goal}`;
+}
+
 export function getUsageText(): string {
   return [
     "Usage: loom <command> [options]",
@@ -517,6 +573,7 @@ export function getUsageText(): string {
     "  status [<run-id>] [--json]                          Show run & task statuses",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
+    "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
     "",
     "Global Options:",
@@ -1403,6 +1460,251 @@ async function handleRetry(
   return 0;
 }
 
+interface PendingMergeMetadata {
+  run_id?: string;
+  merged_at: string;
+  merge_commit: string;
+}
+
+function getPendingMergePath(runDir: string): string {
+  return join(runDir, "merge-pending.json");
+}
+
+function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata | null {
+  const pendingPath = getPendingMergePath(runDir);
+  if (!existsSync(pendingPath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(pendingPath, "utf-8")) as {
+      run_id?: unknown;
+      merged_at?: unknown;
+      merge_commit?: unknown;
+    };
+    if (
+      typeof parsed.run_id === "string" &&
+      parsed.run_id.length > 0 &&
+      parsed.run_id !== runId
+    ) {
+      // Recovery metadata must belong to this run.
+      return null;
+    }
+    if (
+      typeof parsed.merged_at === "string" &&
+      parsed.merged_at.length > 0 &&
+      typeof parsed.merge_commit === "string" &&
+      parsed.merge_commit.length > 0
+    ) {
+      return {
+        ...(typeof parsed.run_id === "string" ? { run_id: parsed.run_id } : {}),
+        merged_at: parsed.merged_at,
+        merge_commit: parsed.merge_commit,
+      };
+    }
+  } catch {
+    // Ignore malformed recovery metadata.
+  }
+  return null;
+}
+
+function clearPendingMerge(runDir: string): void {
+  try {
+    rmSync(getPendingMergePath(runDir), { force: true });
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+/**
+ * Writes merged_at/merge_commit to state.json, leaving a recovery marker behind if
+ * the atomic write fails so a later merge invocation can record the metadata without
+ * repeating the git merge.
+ */
+function persistMergeMetadata(
+  runId: string,
+  paths: { runDir: string; statePath: string },
+  state: StateFile,
+  metadata: PendingMergeMetadata,
+  context: string,
+): void {
+  const pendingPath = getPendingMergePath(paths.runDir);
+  let recoveryMarkerSaved = false;
+  try {
+    writeFileSync(
+      pendingPath,
+      `${JSON.stringify({ run_id: runId, ...metadata }, null, 2)}\n`,
+      "utf-8",
+    );
+    recoveryMarkerSaved = true;
+  } catch {
+    // The state update may still succeed even when the recovery marker cannot be written.
+  }
+
+  try {
+    writeStateAtomic(paths.statePath, {
+      ...state,
+      merged_at: metadata.merged_at,
+      merge_commit: metadata.merge_commit,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const landed =
+      `${context} landed at commit ${metadata.merge_commit} (merged at ${metadata.merged_at}), ` +
+      `but the run state could not be updated: ${detail}. The merge was not rolled back.`;
+    if (recoveryMarkerSaved) {
+      throw new Error(
+        `${landed} Re-run "loom merge ${runId}" to record the merge metadata without merging again, ` +
+          `or set merged_at and merge_commit in ${paths.statePath}.`,
+      );
+    }
+    throw new Error(
+      `${landed} No recovery marker could be saved, so do not re-run "loom merge" automatically. ` +
+        `Manually set merged_at to "${metadata.merged_at}" and merge_commit to "${metadata.merge_commit}" ` +
+        `in ${paths.statePath}.`,
+    );
+  }
+
+  clearPendingMerge(paths.runDir);
+}
+
+async function handleMerge(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+): Promise<number> {
+  const runId = args[0];
+  if (!runId) {
+    throw new Error(
+      "Usage: loom merge <run-id> [--squash] [--message <msg>] [--keep-branch]",
+    );
+  }
+
+  const messageFlag = flags.get("--message");
+  let customMessage: string | undefined;
+  if (typeof messageFlag === "string") {
+    const trimmed = messageFlag.trim();
+    if (trimmed.length === 0) {
+      throw new Error("--message must be a non-empty string");
+    }
+    customMessage = trimmed;
+  }
+
+  const squash = flags.get("--squash") === true;
+  const keepBranch = flags.get("--keep-branch") === true;
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
+  const state = readStateFile(paths.statePath);
+
+  const pendingMerge = readPendingMerge(paths.runDir, runId);
+  if (pendingMerge !== null) {
+    if (
+      state.status === "completed" &&
+      state.merged_at === null &&
+      state.merge_commit === null
+    ) {
+      persistMergeMetadata(runId, paths, state, pendingMerge, "Merge of this run");
+      deps.stdout(
+        `Recorded merge metadata for run "${runId}" at commit ${pendingMerge.merge_commit} (merged at ${pendingMerge.merged_at}); no additional merge was performed.\n`,
+      );
+      return 0;
+    }
+    clearPendingMerge(paths.runDir);
+  }
+
+  if (state.status !== "completed") {
+    throw new Error(
+      `Cannot merge run "${runId}": status is "${state.status}" (must be "completed")`,
+    );
+  }
+  if (state.merged_at !== null || state.merge_commit !== null) {
+    throw new Error(
+      `Cannot merge run "${runId}": run is already merged` +
+        (state.merged_at !== null ? ` at ${state.merged_at}` : "") +
+        (state.merge_commit !== null ? ` (commit ${state.merge_commit})` : ""),
+    );
+  }
+
+  const tasksFile = TasksFileSchema.parse(
+    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
+  );
+  const repoRoot = await resolveRunRepoRoot(
+    runId,
+    state.repo_root ?? tasksFile.repo_root,
+    deps.cwd,
+  );
+  const { base_branch: baseBranch, feature_branch: featureBranch } = tasksFile;
+
+  if (!(await isWorkingTreeClean(repoRoot))) {
+    throw new Error(
+      `Cannot merge run "${runId}": working tree at ${repoRoot} is not clean; commit or stash local changes first`,
+    );
+  }
+  if (!(await branchExists(repoRoot, baseBranch))) {
+    throw new Error(
+      `Cannot merge run "${runId}": base branch "${baseBranch}" does not exist in ${repoRoot}`,
+    );
+  }
+
+  const specContent = existsSync(paths.specPath)
+    ? readFileSync(paths.specPath, "utf-8")
+    : null;
+  const message =
+    customMessage ??
+    buildDefaultMergeMessage(runId, featureBranch, specContent, tasksFile);
+
+  if (!(await branchExists(repoRoot, featureBranch))) {
+    // A missing feature branch is only recoverable via the run-specific recovery
+    // marker handled above; an unrelated commit whose subject matches the merge
+    // message is not proof that this run was merged.
+    throw new Error(
+      `Cannot merge run "${runId}": feature branch "${featureBranch}" does not exist in ${repoRoot}`,
+    );
+  }
+
+  const result = await mergeFeatureBranch({
+    repoRoot,
+    baseBranch,
+    featureBranch,
+    message,
+    squash,
+    keepBranch,
+  });
+
+  const mergedAt = new Date().toISOString();
+  persistMergeMetadata(
+    runId,
+    paths,
+    state,
+    { merged_at: mergedAt, merge_commit: result.mergeCommit },
+    `Merge of "${featureBranch}" into "${baseBranch}"`,
+  );
+
+  if (result.branchDeleteError !== undefined) {
+    deps.stderr(`[warn] ${result.branchDeleteError}\n`);
+  }
+
+  const branchStatus = result.branchDeleted
+    ? "deleted"
+    : keepBranch
+      ? "kept (--keep-branch)"
+      : result.branchDeleteError !== undefined
+        ? "kept (deletion failed)"
+        : "kept";
+
+  deps.stdout(
+    `Merged run "${runId}": ${featureBranch} into ${baseBranch} (${squash ? "squash merge" : "no-ff merge"}).\n` +
+      `Merge commit:   ${result.mergeCommit}\n` +
+      `Merged at:      ${mergedAt}\n` +
+      `Feature branch: ${featureBranch} (${branchStatus})\n`,
+  );
+  return 0;
+}
+
 async function handleAbort(
   args: string[],
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
@@ -1621,6 +1923,8 @@ export async function runCli(
         return await handleResume(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "retry":
         return await handleRetry(restArgs, parsed.flags, parsed.cliOverrides, deps);
+      case "merge":
+        return await handleMerge(restArgs, parsed.flags, deps);
       case "abort":
         return await handleAbort(restArgs, deps);
       case "_daemon":

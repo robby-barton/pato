@@ -217,6 +217,8 @@ export const StateFileSchema = z.object({
   pid: z.number().int().positive().nullable(),
   started_at: z.string(),
   updated_at: z.string(),
+  merged_at: z.string().nullable().default(null),
+  merge_commit: z.string().nullable().default(null),
   tasks: z.record(z.string(), TaskStateSchema),
 });
 

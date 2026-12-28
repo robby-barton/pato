@@ -6,6 +6,8 @@ export type GitErrorCode =
   | "SETUP_COMMAND_FAILED"
   | "REBASE_CONFLICT"
   | "MERGE_FAILED"
+  | "MERGE_CONFLICT"
+  | "DIRTY_WORKING_TREE"
   | "BRANCH_NOT_FOUND";
 
 export class GitError extends Error {
@@ -115,6 +117,26 @@ export interface CommitResult {
   committed: boolean;
 }
 
+export interface MergeFeatureBranchOptions {
+  repoRoot: string;
+  baseBranch: string;
+  featureBranch: string;
+  message: string;
+  squash?: boolean;
+  keepBranch?: boolean;
+}
+
+export interface MergeFeatureBranchResult {
+  mergeCommit: string;
+  branchDeleted: boolean;
+  /**
+   * Set when the merge succeeded but the feature branch could not be deleted
+   * (for example, because it is checked out in another worktree). Callers
+   * should surface this rather than treating the merge itself as failed.
+   */
+  branchDeleteError?: string;
+}
+
 export interface MergeWorktreeOptions {
   repoRoot: string;
   worktreePath: string;
@@ -221,6 +243,20 @@ export async function detachWorktreeHead(worktreePath: string): Promise<string> 
 export async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
   const res = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], repoRoot);
   return res.exitCode === 0;
+}
+
+/**
+ * Returns `true` when the repository at `repoRoot` has no uncommitted, staged, or
+ * untracked non-ignored changes. Throws `GitError` when `git status` fails.
+ */
+export async function isWorkingTreeClean(repoRoot: string): Promise<boolean> {
+  // Explicitly request normal untracked-file reporting: a repository config
+  // (`status.showUntrackedFiles=no`) must not mask untracked changes.
+  const res = await execGitOrThrow(
+    ["status", "--porcelain", "--untracked-files=normal"],
+    repoRoot,
+  );
+  return res.stdout.trim().length === 0;
 }
 
 export async function getHeadSha(cwd: string): Promise<string> {
@@ -576,4 +612,285 @@ export async function mergeWorktree(options: MergeWorktreeOptions): Promise<Merg
       }
     }
   });
+}
+
+async function resolveGitPath(repoRoot: string, name: string): Promise<string> {
+  const res = await runGit(["rev-parse", "--git-path", name], repoRoot);
+  if (res.exitCode !== 0) {
+    return resolve(repoRoot, ".git", name);
+  }
+  const out = res.stdout.trim();
+  return out.length > 0 ? resolve(repoRoot, out) : resolve(repoRoot, ".git", name);
+}
+
+function looksLikeConflict(res: CommandResult): boolean {
+  const output = `${res.stdout}\n${res.stderr}`;
+  return /CONFLICT/i.test(output) || /unmerged/i.test(output);
+}
+
+const IN_PROGRESS_GIT_OPERATION_MARKERS = [
+  "MERGE_HEAD",
+  "SQUASH_MSG",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "rebase-merge",
+  "rebase-apply",
+] as const;
+
+async function findInProgressGitOperation(repoRoot: string): Promise<string | null> {
+  for (const marker of IN_PROGRESS_GIT_OPERATION_MARKERS) {
+    const markerPath = await resolveGitPath(repoRoot, marker);
+    if (existsSync(markerPath)) {
+      return marker;
+    }
+  }
+  return null;
+}
+
+/**
+ * Merges `featureBranch` into `baseBranch` inside `repoRoot`, either as a standard
+ * `--no-ff` merge commit or (with `squash: true`) a squash merge + commit, then
+ * deletes `featureBranch` unless `keepBranch` is true or it is the base branch.
+ * On failure the repository is restored to its pre-merge `HEAD` and left clean
+ * without `MERGE_HEAD` / `SQUASH_MSG` artifacts before throwing `GitError`.
+ */
+export async function mergeFeatureBranch(
+  options: MergeFeatureBranchOptions,
+): Promise<MergeFeatureBranchResult> {
+  const {
+    repoRoot,
+    baseBranch,
+    featureBranch,
+    message,
+    squash = false,
+    keepBranch = false,
+  } = options;
+
+  // An in-progress merge/squash/rebase/cherry-pick/revert can leave `git status
+  // --porcelain` clean (for example, when conflicts were resolved by keeping the
+  // base branch's versions) while its state markers remain. Reject before
+  // checkout or merge so rollback can never abort or discard a pre-existing
+  // operation that does not belong to us.
+  const inProgressOperation = await findInProgressGitOperation(repoRoot);
+  if (inProgressOperation !== null) {
+    throw new GitError(
+      "DIRTY_WORKING_TREE",
+      `Cannot merge in ${repoRoot} while another git operation is in progress (${inProgressOperation} exists). Conclude or abort it before running mergeFeatureBranch.`,
+    );
+  }
+
+  if (!(await isWorkingTreeClean(repoRoot))) {
+    throw new GitError(
+      "DIRTY_WORKING_TREE",
+      `Working tree at ${repoRoot} has uncommitted, staged, or untracked changes`,
+    );
+  }
+
+  if (!(await branchExists(repoRoot, baseBranch))) {
+    throw new GitError(
+      "BRANCH_NOT_FOUND",
+      `Base branch "${baseBranch}" does not exist in ${repoRoot}`,
+    );
+  }
+
+  if (!(await branchExists(repoRoot, featureBranch))) {
+    throw new GitError(
+      "BRANCH_NOT_FOUND",
+      `Feature branch "${featureBranch}" does not exist in ${repoRoot}`,
+    );
+  }
+
+  const previousBranch = await getCurrentBranch(repoRoot);
+  if (previousBranch !== baseBranch) {
+    const previousHead = previousBranch === null ? await getHeadSha(repoRoot) : null;
+    await execGitOrThrow(
+      ["checkout", "--no-overwrite-ignore", baseBranch],
+      repoRoot,
+      "GIT_COMMAND_FAILED",
+      `Failed to check out base branch "${baseBranch}"`,
+    );
+
+    // The base branch may have different ignore rules than the branch that was
+    // checked out. A file that was ignored before checkout can become untracked
+    // afterwards; reject it now instead of letting rollback's `git clean` delete
+    // a file that existed before the merge.
+    if (!(await isWorkingTreeClean(repoRoot))) {
+      if (previousBranch !== null) {
+        await runGit(["checkout", "--no-overwrite-ignore", previousBranch], repoRoot);
+      } else if (previousHead !== null) {
+        await runGit(["checkout", "--detach", previousHead], repoRoot);
+      }
+      throw new GitError(
+        "DIRTY_WORKING_TREE",
+        `Working tree at ${repoRoot} has untracked or ignored-local changes after checking out "${baseBranch}"`,
+      );
+    }
+  }
+
+  const baseHeadBefore = await getHeadSha(repoRoot);
+  // Merge the verified local branch ref explicitly so a same-named tag cannot win.
+  const featureRef = `refs/heads/${featureBranch}`;
+
+  const restoreCleanState = async (deleteSquashMsg: boolean): Promise<string[]> => {
+    const issues: string[] = [];
+
+    await runGit(["merge", "--abort"], repoRoot);
+
+    const resetRes = await runGit(["reset", "--hard", baseHeadBefore], repoRoot);
+    if (resetRes.exitCode !== 0) {
+      const detail = (resetRes.stderr || resetRes.stdout).trim();
+      issues.push(`git reset --hard failed${detail ? `: ${detail}` : ""}`);
+    }
+
+    // A failing hook can create untracked output that reset --hard leaves behind.
+    // The tree was clean before the merge, so non-ignored untracked files are safe to remove.
+    const cleanRes = await runGit(["clean", "-fd"], repoRoot);
+    if (cleanRes.exitCode !== 0) {
+      const detail = (cleanRes.stderr || cleanRes.stdout).trim();
+      issues.push(`git clean -fd failed${detail ? `: ${detail}` : ""}`);
+    }
+
+    if (deleteSquashMsg) {
+      const squashMsgPath = await resolveGitPath(repoRoot, "SQUASH_MSG");
+      if (existsSync(squashMsgPath)) {
+        rmSync(squashMsgPath, { force: true });
+        if (existsSync(squashMsgPath)) {
+          issues.push(`failed to remove ${squashMsgPath}`);
+        }
+      }
+    }
+
+    const mergeHeadPath = await resolveGitPath(repoRoot, "MERGE_HEAD");
+    if (existsSync(mergeHeadPath)) {
+      await runGit(["merge", "--quit"], repoRoot);
+      if (existsSync(mergeHeadPath)) {
+        rmSync(mergeHeadPath, { force: true });
+        if (existsSync(mergeHeadPath)) {
+          issues.push(`failed to remove ${mergeHeadPath}`);
+        }
+      }
+    }
+
+    const headAfter = await getHeadSha(repoRoot).catch(() => null);
+    if (headAfter !== baseHeadBefore) {
+      issues.push(
+        `HEAD is ${headAfter ?? "<unreadable>"} instead of pre-merge ${baseHeadBefore}`,
+      );
+    }
+
+    const clean = await isWorkingTreeClean(repoRoot).catch(() => false);
+    if (!clean) {
+      issues.push("working tree is not clean after rollback");
+    }
+
+    return issues;
+  };
+
+  const failMerge = async (
+    code: "MERGE_CONFLICT" | "MERGE_FAILED",
+    summary: string,
+    res: CommandResult,
+    deleteSquashMsg: boolean,
+  ): Promise<never> => {
+    const issues = await restoreCleanState(deleteSquashMsg);
+    const detail = (res.stderr || res.stdout).trim();
+    const rollbackNote =
+      issues.length > 0
+        ? ` Rollback incomplete: ${issues.join("; ")}`
+        : " Rolled back to pre-merge state.";
+    throw new GitError(
+      code,
+      `${summary}${detail ? `: ${detail}` : ""}${rollbackNote}`,
+      res,
+    );
+  };
+
+  const isConflictFailure = async (res: CommandResult): Promise<boolean> => {
+    if (looksLikeConflict(res)) {
+      return true;
+    }
+    const unmergedRes = await runGit(["ls-files", "-u"], repoRoot).catch(() => null);
+    return Boolean(unmergedRes && unmergedRes.stdout.trim().length > 0);
+  };
+
+  if (!squash) {
+    const mergeRes = await runGit(
+      [
+        "merge",
+        "--no-ff",
+        "--commit",
+        "--no-overwrite-ignore",
+        featureRef,
+        "-m",
+        message,
+      ],
+      repoRoot,
+    );
+    if (mergeRes.exitCode !== 0) {
+      const code = (await isConflictFailure(mergeRes)) ? "MERGE_CONFLICT" : "MERGE_FAILED";
+      await failMerge(
+        code,
+        `Failed to merge "${featureBranch}" into "${baseBranch}"`,
+        mergeRes,
+        false,
+      );
+    }
+
+    const mergeHeadPath = await resolveGitPath(repoRoot, "MERGE_HEAD");
+    if (existsSync(mergeHeadPath)) {
+      await failMerge(
+        "MERGE_FAILED",
+        `Merge of "${featureBranch}" into "${baseBranch}" did not commit`,
+        { exitCode: 1, stdout: "", stderr: "MERGE_HEAD remains after merge" },
+        false,
+      );
+    }
+  } else {
+    const squashRes = await runGit(
+      ["merge", "--squash", "--no-overwrite-ignore", featureRef],
+      repoRoot,
+    );
+    if (squashRes.exitCode !== 0) {
+      const code = (await isConflictFailure(squashRes)) ? "MERGE_CONFLICT" : "MERGE_FAILED";
+      await failMerge(
+        code,
+        `Squash merge of "${featureBranch}" into "${baseBranch}" failed`,
+        squashRes,
+        true,
+      );
+    }
+
+    const commitRes = await runGit(["commit", "-m", message], repoRoot);
+    if (commitRes.exitCode !== 0) {
+      await failMerge(
+        "MERGE_FAILED",
+        `Failed to commit squash merge of "${featureBranch}" into "${baseBranch}"`,
+        commitRes,
+        true,
+      );
+    }
+  }
+
+  const mergeCommit = await getHeadSha(repoRoot);
+
+  let branchDeleted = false;
+  let branchDeleteError: string | undefined;
+  if (!keepBranch && featureBranch !== baseBranch) {
+    const deleteFlag = squash ? "-D" : "-d";
+    const deleteRes = await runGit(["branch", deleteFlag, featureBranch], repoRoot);
+    if (deleteRes.exitCode === 0) {
+      branchDeleted = true;
+    } else {
+      // The merge has landed; do not turn this into a generic merge failure that
+      // hides the merge commit from callers or implies a rollback occurred.
+      const detail = (deleteRes.stderr || deleteRes.stdout).trim();
+      branchDeleteError = detail
+        ? `Failed to delete feature branch "${featureBranch}": ${detail}`
+        : `Failed to delete feature branch "${featureBranch}"`;
+    }
+  }
+
+  return branchDeleteError
+    ? { mergeCommit, branchDeleted, branchDeleteError }
+    : { mergeCommit, branchDeleted };
 }

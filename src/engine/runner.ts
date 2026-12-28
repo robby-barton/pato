@@ -174,6 +174,8 @@ export function createInitialState(
     pid,
     started_at: now,
     updated_at: now,
+    merged_at: null,
+    merge_commit: null,
     tasks,
   };
 }

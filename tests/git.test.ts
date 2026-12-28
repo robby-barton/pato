@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,8 +20,11 @@ import {
   ensureFeatureBranch,
   getChangedFiles,
   getDiff,
+  getCurrentBranch,
   getHeadSha,
   getRepoRoot,
+  isWorkingTreeClean,
+  mergeFeatureBranch,
   mergeWorktree,
   removeWorktree,
   runGit,
@@ -397,5 +401,584 @@ describe("serialized mergeWorktree & MergeLock", () => {
       mergeLock,
     });
     expect(t3Res.commitSha.length).toBe(40);
+  });
+});
+
+describe("isWorkingTreeClean", () => {
+  test("returns true for a clean repo (ignoring ignored files) and false for unstaged, staged, or untracked changes", async () => {
+    const { repoRoot } = await initTempRepo();
+
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+
+    // Ignored files do not make the tree dirty
+    writeFileSync(join(repoRoot, "ignored.log"), "ignored\n", "utf-8");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+
+    // Unstaged modification
+    writeFileSync(join(repoRoot, "README.md"), "# Changed\n", "utf-8");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(false);
+
+    // Restore and stage a change
+    writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    writeFileSync(join(repoRoot, "staged.txt"), "staged\n", "utf-8");
+    await runGit(["add", "staged.txt"], repoRoot);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(false);
+
+    // Reset staged and leave an untracked file
+    await runGit(["reset", "--hard", "HEAD"], repoRoot);
+    await runGit(["clean", "-fd"], repoRoot);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    writeFileSync(join(repoRoot, "untracked.txt"), "untracked\n", "utf-8");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(false);
+  });
+
+  test("throws GitError when git status fails", async () => {
+    const dir = makeTempDir("loom-git-not-a-repo-");
+    await expect(isWorkingTreeClean(dir)).rejects.toBeInstanceOf(GitError);
+  });
+
+  test("reports untracked files even when status.showUntrackedFiles=no is configured", async () => {
+    const { repoRoot } = await initTempRepo();
+    await runGit(["config", "status.showUntrackedFiles", "no"], repoRoot);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+
+    writeFileSync(join(repoRoot, "untracked.txt"), "untracked\n", "utf-8");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(false);
+  });
+});
+
+async function commitFile(
+  repoRoot: string,
+  file: string,
+  content: string,
+  message: string,
+): Promise<void> {
+  writeFileSync(join(repoRoot, file), content, "utf-8");
+  await runGit(["add", "-A"], repoRoot);
+  await runGit(["commit", "-m", message], repoRoot);
+}
+
+async function createFeatureWithCommit(
+  repoRoot: string,
+  featureBranch: string,
+  file: string,
+  content: string,
+  message = "feature commit",
+): Promise<void> {
+  await ensureFeatureBranch(repoRoot, featureBranch, "main");
+  await runGit(["checkout", featureBranch], repoRoot);
+  await commitFile(repoRoot, file, content, message);
+  await runGit(["checkout", "main"], repoRoot);
+}
+
+describe("mergeFeatureBranch", () => {
+  test("performs a standard --no-ff merge, deletes feature branch with -d, and checks out base branch", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-standard";
+    await createFeatureWithCommit(repoRoot, featureBranch, "feature.txt", "hello\n");
+    const featureSha = (await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim();
+    const baseBefore = await getHeadSha(repoRoot);
+
+    // Leave a different branch checked out to verify checkout of baseBranch
+    await runGit(["checkout", featureBranch], repoRoot);
+
+    const result = await mergeFeatureBranch({
+      repoRoot,
+      baseBranch: "main",
+      featureBranch,
+      message: "Merge feature branch",
+    });
+
+    expect(result.branchDeleted).toBe(true);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+    expect(await getCurrentBranch(repoRoot)).toBe("main");
+    expect(await getHeadSha(repoRoot)).toBe(result.mergeCommit);
+    expect(result.mergeCommit).not.toBe(baseBefore);
+    expect(result.mergeCommit).not.toBe(featureSha);
+
+    const parentsRes = await runGit(
+      ["rev-list", "--parents", "-n", "1", result.mergeCommit],
+      repoRoot,
+    );
+    const parents = parentsRes.stdout.trim().split(/\s+/);
+    expect(parents).toHaveLength(3);
+    expect(parents[1]).toBe(baseBefore);
+    expect(parents[2]).toBe(featureSha);
+
+    const subjectRes = await runGit(["log", "-1", "--pretty=%s"], repoRoot);
+    expect(subjectRes.stdout.trim()).toBe("Merge feature branch");
+    expect(readFileSync(join(repoRoot, "feature.txt"), "utf-8")).toBe("hello\n");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("performs a squash merge + commit and deletes feature branch with -D", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-squash";
+    await createFeatureWithCommit(repoRoot, featureBranch, "a.txt", "a\n", "commit a");
+    await runGit(["checkout", featureBranch], repoRoot);
+    await commitFile(repoRoot, "b.txt", "b\n", "commit b");
+    await runGit(["checkout", "main"], repoRoot);
+    const baseBefore = await getHeadSha(repoRoot);
+    const featureSha = (await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim();
+
+    const result = await mergeFeatureBranch({
+      repoRoot,
+      baseBranch: "main",
+      featureBranch,
+      message: "Squashed feature",
+      squash: true,
+    });
+
+    expect(result.branchDeleted).toBe(true);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+    expect(await getHeadSha(repoRoot)).toBe(result.mergeCommit);
+    expect(result.mergeCommit).not.toBe(baseBefore);
+    expect(result.mergeCommit).not.toBe(featureSha);
+
+    // Single parent on base branch (no merge commit)
+    const parentsRes = await runGit(
+      ["rev-list", "--parents", "-n", "1", result.mergeCommit],
+      repoRoot,
+    );
+    expect(parentsRes.stdout.trim().split(/\s+/)).toHaveLength(2);
+
+    const countRes = await runGit(["rev-list", "--count", "main"], repoRoot);
+    expect(countRes.stdout.trim()).toBe("2");
+
+    const subjectRes = await runGit(["log", "-1", "--pretty=%s"], repoRoot);
+    expect(subjectRes.stdout.trim()).toBe("Squashed feature");
+    expect(readFileSync(join(repoRoot, "a.txt"), "utf-8")).toBe("a\n");
+    expect(readFileSync(join(repoRoot, "b.txt"), "utf-8")).toBe("b\n");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("preserves the feature branch when keepBranch is true", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-keep";
+    await createFeatureWithCommit(repoRoot, featureBranch, "kept.txt", "kept\n");
+
+    const result = await mergeFeatureBranch({
+      repoRoot,
+      baseBranch: "main",
+      featureBranch,
+      message: "Merge and keep branch",
+      keepBranch: true,
+    });
+
+    expect(result.branchDeleted).toBe(false);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect(readFileSync(join(repoRoot, "kept.txt"), "utf-8")).toBe("kept\n");
+  });
+
+  test("rejects a dirty working tree with DIRTY_WORKING_TREE", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-dirty";
+    await createFeatureWithCommit(repoRoot, featureBranch, "clean.txt", "clean\n");
+    const featureSha = (await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim();
+
+    writeFileSync(join(repoRoot, "dirty.txt"), "dirty\n", "utf-8");
+
+    await expect(
+      mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Should not merge",
+      }),
+    ).rejects.toMatchObject({ name: "GitError", code: "DIRTY_WORKING_TREE" });
+
+    // Feature branch untouched and not merged
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect((await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim()).toBe(featureSha);
+    expect(existsSync(join(repoRoot, "clean.txt"))).toBe(false);
+  });
+
+  test("rejects missing feature or base branch with BRANCH_NOT_FOUND", async () => {
+    const { repoRoot } = await initTempRepo();
+
+    await expect(
+      mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch: "feat/does-not-exist",
+        message: "merge",
+      }),
+    ).rejects.toMatchObject({ name: "GitError", code: "BRANCH_NOT_FOUND" });
+
+    const featureBranch = "feat/run-base-missing";
+    await createFeatureWithCommit(repoRoot, featureBranch, "x.txt", "x\n");
+
+    await expect(
+      mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "no-such-base",
+        featureBranch,
+        message: "merge",
+      }),
+    ).rejects.toMatchObject({ name: "GitError", code: "BRANCH_NOT_FOUND" });
+  });
+
+  test("rolls back cleanly on a standard merge conflict", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-conflict";
+    await createFeatureWithCommit(repoRoot, featureBranch, "README.md", "# Feature version\n");
+    await commitFile(repoRoot, "README.md", "# Main version\n", "main edit");
+    const baseBefore = await getHeadSha(repoRoot);
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Conflicting merge",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("MERGE_CONFLICT");
+
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(existsSync(join(repoRoot, ".git", "MERGE_HEAD"))).toBe(false);
+    expect(readFileSync(join(repoRoot, "README.md"), "utf-8")).toBe("# Main version\n");
+    // Feature branch is not deleted on failure
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+  });
+
+  test("rolls back cleanly on a squash merge conflict", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-squash-conflict";
+    await createFeatureWithCommit(repoRoot, featureBranch, "README.md", "# Squash feature\n");
+    await commitFile(repoRoot, "README.md", "# Main squash version\n", "main edit");
+    const baseBefore = await getHeadSha(repoRoot);
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Conflicting squash merge",
+        squash: true,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("MERGE_CONFLICT");
+
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(existsSync(join(repoRoot, ".git", "MERGE_HEAD"))).toBe(false);
+    expect(existsSync(join(repoRoot, ".git", "SQUASH_MSG"))).toBe(false);
+    expect(readFileSync(join(repoRoot, "README.md"), "utf-8")).toBe("# Main squash version\n");
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+  });
+
+  test("merges the verified local branch ref even when a same-named tag exists", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-tagged";
+    const baseBefore = await getHeadSha(repoRoot);
+    await createFeatureWithCommit(repoRoot, featureBranch, "branch-only.txt", "from branch\n");
+    // Same-named tag points at base, so merging the tag instead of refs/heads
+    // would produce no feature changes.
+    await runGit(["tag", featureBranch, baseBefore], repoRoot);
+
+    const result = await mergeFeatureBranch({
+      repoRoot,
+      baseBranch: "main",
+      featureBranch,
+      message: "Squash merge branch not tag",
+      squash: true,
+    });
+
+    expect(result.branchDeleted).toBe(true);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+    expect(readFileSync(join(repoRoot, "branch-only.txt"), "utf-8")).toBe("from branch\n");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("preserves a file ignored only by the feature branch instead of deleting it on rollback", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-feature-only-ignore";
+
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    // Diverge main so a merge would conflict.
+    await commitFile(repoRoot, "README.md", "# Main README\n", "conflicting main edit");
+
+    await runGit(["checkout", featureBranch], repoRoot);
+    // Only the feature branch ignores .env; main does not.
+    await commitFile(repoRoot, ".gitignore", "ignored.log\n.env\n", "ignore env on feature");
+    await commitFile(repoRoot, "README.md", "# Feature README\n", "conflicting feature edit");
+    writeFileSync(join(repoRoot, ".env"), "LOCAL_SECRET=1\n", "utf-8");
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Should not delete local file",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("DIRTY_WORKING_TREE");
+    expect(existsSync(join(repoRoot, ".env"))).toBe(true);
+    expect(readFileSync(join(repoRoot, ".env"), "utf-8")).toBe("LOCAL_SECRET=1\n");
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect(await getCurrentBranch(repoRoot)).toBe(featureBranch);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("preserves files ignored by both branches across a conflict rollback", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-common-ignore";
+    await commitFile(repoRoot, ".gitignore", "ignored.log\n.env\n", "ignore env on main");
+    await createFeatureWithCommit(repoRoot, featureBranch, "README.md", "# Feature README\n");
+    await commitFile(repoRoot, "README.md", "# Main README\n", "conflicting main edit");
+    const baseBefore = await getHeadSha(repoRoot);
+    writeFileSync(join(repoRoot, ".env"), "LOCAL_SECRET=1\n", "utf-8");
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Conflicting merge",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("MERGE_CONFLICT");
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(existsSync(join(repoRoot, ".env"))).toBe(true);
+    expect(readFileSync(join(repoRoot, ".env"), "utf-8")).toBe("LOCAL_SECRET=1\n");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(existsSync(join(repoRoot, ".git", "MERGE_HEAD"))).toBe(false);
+  });
+
+  test("commits a standard merge even when branch.<base>.mergeOptions includes --no-commit", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-no-commit-config";
+    await createFeatureWithCommit(repoRoot, featureBranch, "configured.txt", "configured\n");
+    const baseBefore = await getHeadSha(repoRoot);
+    await runGit(["config", "branch.main.mergeOptions", "--no-commit"], repoRoot);
+
+    const result = await mergeFeatureBranch({
+      repoRoot,
+      baseBranch: "main",
+      featureBranch,
+      message: "Explicit commit overrides config",
+      keepBranch: true,
+    });
+
+    expect(result.branchDeleted).toBe(false);
+    expect(result.mergeCommit).not.toBe(baseBefore);
+    expect(await getHeadSha(repoRoot)).toBe(result.mergeCommit);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(existsSync(join(repoRoot, ".git", "MERGE_HEAD"))).toBe(false);
+    expect(readFileSync(join(repoRoot, "configured.txt"), "utf-8")).toBe("configured\n");
+  });
+
+  test("does not overwrite an ignored local file when checking out the base branch", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-ignored-file";
+
+    await commitFile(repoRoot, ".gitignore", "ignored.log\n.env\n", "ignore env");
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    writeFileSync(join(repoRoot, ".env"), "BASE_ENV=1\n", "utf-8");
+    await runGit(["add", "-f", ".env"], repoRoot);
+    await runGit(["commit", "-m", "track base env"], repoRoot);
+
+    await runGit(["checkout", featureBranch], repoRoot);
+    writeFileSync(join(repoRoot, ".env"), "LOCAL_SECRET=1\n", "utf-8");
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Should not overwrite ignored file",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect(readFileSync(join(repoRoot, ".env"), "utf-8")).toBe("LOCAL_SECRET=1\n");
+    expect(await getCurrentBranch(repoRoot)).toBe(featureBranch);
+  });
+
+  test("rolls back cleanly on a non-conflict squash commit hook failure", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-hook-failure";
+    await createFeatureWithCommit(repoRoot, featureBranch, "hook.txt", "hook\n");
+    const baseBefore = await getHeadSha(repoRoot);
+
+    const hooksDir = join(repoRoot, ".git", "hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    const hookPath = join(hooksDir, "pre-commit");
+    writeFileSync(
+      hookPath,
+      "#!/bin/sh\necho hook-output > hook-output.tmp\nexit 1\n",
+      "utf-8",
+    );
+    chmodSync(hookPath, 0o755);
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Hook fails",
+        squash: true,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("MERGE_FAILED");
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(existsSync(join(repoRoot, "hook-output.tmp"))).toBe(false);
+    expect(existsSync(join(repoRoot, ".git", "SQUASH_MSG"))).toBe(false);
+    expect(existsSync(join(repoRoot, ".git", "MERGE_HEAD"))).toBe(false);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+  });
+
+  test("rejects an in-progress merge with a clean status without aborting it", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-in-progress-merge";
+    await createFeatureWithCommit(repoRoot, featureBranch, "README.md", "# Feature version\n");
+    await commitFile(repoRoot, "README.md", "# Main version\n", "main edit");
+
+    const baseBefore = await getHeadSha(repoRoot);
+    const featureSha = (await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim();
+
+    // Start a merge that conflicts, then resolve it to the base branch's version.
+    // `git status --porcelain` is empty, but MERGE_HEAD still marks the pending merge.
+    await runGit(["merge", "--no-ff", featureBranch, "-m", "user merge"], repoRoot);
+    writeFileSync(join(repoRoot, "README.md"), "# Main version\n", "utf-8");
+    await runGit(["add", "README.md"], repoRoot);
+
+    const mergeHeadPath = join(repoRoot, ".git", "MERGE_HEAD");
+    expect(existsSync(mergeHeadPath)).toBe(true);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    const mergeHeadBefore = readFileSync(mergeHeadPath, "utf-8");
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Should not start a merge",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("DIRTY_WORKING_TREE");
+
+    // The pre-existing merge state is left exactly as it was.
+    expect(existsSync(mergeHeadPath)).toBe(true);
+    expect(readFileSync(mergeHeadPath, "utf-8")).toBe(mergeHeadBefore);
+    expect(existsSync(join(repoRoot, ".git", "SQUASH_MSG"))).toBe(false);
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(await getCurrentBranch(repoRoot)).toBe("main");
+    expect(readFileSync(join(repoRoot, "README.md"), "utf-8")).toBe("# Main version\n");
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect((await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim()).toBe(featureSha);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("rejects a pending squash merge without resetting it", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-pending-squash";
+    await createFeatureWithCommit(repoRoot, featureBranch, "README.md", "# Squash feature\n");
+    await commitFile(repoRoot, "README.md", "# Main squash version\n", "main edit");
+
+    const baseBefore = await getHeadSha(repoRoot);
+    const featureSha = (await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim();
+
+    // Start a conflicting squash merge and resolve it to the base version so the
+    // working tree is clean while SQUASH_MSG remains pending.
+    await runGit(["merge", "--squash", featureBranch], repoRoot);
+    writeFileSync(join(repoRoot, "README.md"), "# Main squash version\n", "utf-8");
+    await runGit(["add", "README.md"], repoRoot);
+
+    const squashMsgPath = join(repoRoot, ".git", "SQUASH_MSG");
+    expect(existsSync(squashMsgPath)).toBe(true);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    const squashMsgBefore = readFileSync(squashMsgPath, "utf-8");
+
+    let caught: unknown;
+    try {
+      await mergeFeatureBranch({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch,
+        message: "Should not start a squash merge",
+        squash: true,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).code).toBe("DIRTY_WORKING_TREE");
+
+    // Pending squash state is preserved and no new merge was started.
+    expect(existsSync(squashMsgPath)).toBe(true);
+    expect(readFileSync(squashMsgPath, "utf-8")).toBe(squashMsgBefore);
+    expect(existsSync(join(repoRoot, ".git", "MERGE_HEAD"))).toBe(false);
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(await getCurrentBranch(repoRoot)).toBe("main");
+    expect(readFileSync(join(repoRoot, "README.md"), "utf-8")).toBe("# Main squash version\n");
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect((await runGit(["rev-parse", featureBranch], repoRoot)).stdout.trim()).toBe(featureSha);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("reports branch deletion failure without hiding the successful merge", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/run-checked-out-elsewhere";
+    await createFeatureWithCommit(repoRoot, featureBranch, "merged.txt", "merged\n");
+    const baseBefore = await getHeadSha(repoRoot);
+
+    const worktreeParent = makeTempDir("loom-git-other-worktree-");
+    const otherWorktree = join(worktreeParent, "feature-wt");
+    await runGit(["worktree", "add", otherWorktree, featureBranch], repoRoot);
+
+    const result = await mergeFeatureBranch({
+      repoRoot,
+      baseBranch: "main",
+      featureBranch,
+      message: "Merge while branch checked out elsewhere",
+    });
+
+    expect(result.mergeCommit).not.toBe(baseBefore);
+    expect(await getHeadSha(repoRoot)).toBe(result.mergeCommit);
+    expect(result.branchDeleted).toBe(false);
+    expect(result.branchDeleteError).toBeDefined();
+    expect(result.branchDeleteError).toContain(featureBranch);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(readFileSync(join(repoRoot, "merged.txt"), "utf-8")).toBe("merged\n");
   });
 });

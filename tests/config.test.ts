@@ -546,4 +546,32 @@ describe("run repo_root schema", () => {
       expect(result.error.issues[0]?.message).toContain("absolute path");
     }
   });
+
+  test("RunStateSchema defaults omitted merged_at and merge_commit to null", () => {
+    const parsed = RunStateSchema.parse(baseState);
+    expect(parsed.merged_at).toBeNull();
+    expect(parsed.merge_commit).toBeNull();
+  });
+
+  test("RunStateSchema accepts explicit null merged_at and merge_commit", () => {
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      merged_at: null,
+      merge_commit: null,
+    });
+    expect(parsed.merged_at).toBeNull();
+    expect(parsed.merge_commit).toBeNull();
+  });
+
+  test("RunStateSchema preserves merged_at and merge_commit values", () => {
+    const mergedAt = "2026-02-03T04:05:06.000Z";
+    const mergeCommit = "0123456789abcdef0123456789abcdef01234567";
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      merged_at: mergedAt,
+      merge_commit: mergeCommit,
+    });
+    expect(parsed.merged_at).toBe(mergedAt);
+    expect(parsed.merge_commit).toBe(mergeCommit);
+  });
 });
