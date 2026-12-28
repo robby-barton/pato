@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { runCli } from "../src/cli.ts";
+import { isPidAlive, runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
   PiAdapter,
@@ -545,6 +545,194 @@ describe("PiAdapter", () => {
 
     expect(result.timedOut).toBe(true);
     expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_idle_timeout"');
+  });
+
+  test("aborting signal terminates child process group including background grandchildren", async () => {
+    const dir = makeTempDir("loom-pi-abort-");
+    const logPath = join(dir, "logs", "abort.jsonl");
+    const grandchildPidPath = join(dir, "grandchild.pid");
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      hardKillGraceMs: 200,
+      buildArgs: () => [
+        "-c",
+        `sleep 10 & echo $! > ${JSON.stringify(grandchildPidPath)}; wait`,
+      ],
+    });
+
+    const controller = new AbortController();
+    const runPromise = adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "hang",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath,
+      signal: controller.signal,
+    });
+
+    const startDeadline = Date.now() + 2_000;
+    while (true) {
+      if (existsSync(grandchildPidPath)) {
+        const rawPid = readFileSync(grandchildPidPath, "utf-8").trim();
+        if (rawPid.length > 0) {
+          break;
+        }
+      }
+      if (Date.now() > startDeadline) {
+        throw new Error("background grandchild did not start");
+      }
+      await Bun.sleep(10);
+    }
+    const grandchildPid = Number(
+      readFileSync(grandchildPidPath, "utf-8").trim(),
+    );
+    expect(isPidAlive(grandchildPid)).toBe(true);
+
+    controller.abort();
+    const result = await runPromise;
+
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).not.toBe(0);
+
+    const deadDeadline = Date.now() + 2_000;
+    while (isPidAlive(grandchildPid) && Date.now() < deadDeadline) {
+      await Bun.sleep(10);
+    }
+    expect(isPidAlive(grandchildPid)).toBe(false);
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_aborted"');
+  });
+
+  test("escalates to SIGKILL when child ignores SIGTERM after abort", async () => {
+    const dir = makeTempDir("loom-pi-abort-sigkill-");
+    const logPath = join(dir, "logs", "abort-sigkill.jsonl");
+    const readyPath = join(dir, "ready");
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      hardKillGraceMs: 120,
+      buildArgs: () => [
+        "-c",
+        `trap '' TERM; echo ready > ${JSON.stringify(readyPath)}; sleep 10`,
+      ],
+    });
+
+    const controller = new AbortController();
+    const runPromise = adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "stubborn",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath,
+      signal: controller.signal,
+    });
+
+    const startDeadline = Date.now() + 2_000;
+    while (!existsSync(readyPath) && Date.now() < startDeadline) {
+      await Bun.sleep(10);
+    }
+    expect(existsSync(readyPath)).toBe(true);
+
+    const abortAt = Date.now();
+    controller.abort();
+    const result = await runPromise;
+    const elapsedMs = Date.now() - abortAt;
+
+    expect(elapsedMs).toBeGreaterThanOrEqual(100);
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).not.toBe(0);
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_aborted"');
+  });
+
+  test("kills a grandchild that ignores SIGTERM and redirects output after the direct child closes", async () => {
+    const dir = makeTempDir("loom-pi-abort-grandchild-sigkill-");
+    const logPath = join(dir, "logs", "abort-grandchild-sigkill.jsonl");
+    const grandchildPidPath = join(dir, "grandchild.pid");
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      hardKillGraceMs: 150,
+      buildArgs: () => [
+        "-c",
+        `(trap '' TERM; exec sleep 10) >/dev/null 2>&1 & echo $! > ${JSON.stringify(grandchildPidPath)}; sleep 10`,
+      ],
+    });
+
+    const controller = new AbortController();
+    const runPromise = adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "hang with stubborn tool",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath,
+      signal: controller.signal,
+    });
+
+    const startDeadline = Date.now() + 2_000;
+    while (!existsSync(grandchildPidPath)) {
+      if (Date.now() > startDeadline) {
+        throw new Error("stubborn grandchild did not start");
+      }
+      await Bun.sleep(10);
+    }
+    const grandchildPid = Number(readFileSync(grandchildPidPath, "utf-8").trim());
+    expect(isPidAlive(grandchildPid)).toBe(true);
+
+    const abortAt = Date.now();
+    controller.abort();
+    const result = await runPromise;
+    const elapsedMs = Date.now() - abortAt;
+
+    expect(elapsedMs).toBeGreaterThanOrEqual(100);
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).not.toBe(0);
+    expect(isPidAlive(grandchildPid)).toBe(false);
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_aborted"');
+  });
+
+  test("does not spawn child when signal is already aborted", async () => {
+    const dir = makeTempDir("loom-pi-prealorted-");
+    const logPath = join(dir, "logs", "preaborted.jsonl");
+    const markerPath = join(dir, "spawned.marker");
+    const controller = new AbortController();
+    controller.abort();
+
+    let buildArgsCalls = 0;
+    const adapter = new PiAdapter({
+      executable: "sh",
+      buildArgs: () => {
+        buildArgsCalls++;
+        return ["-c", `echo spawned > ${JSON.stringify(markerPath)}`];
+      },
+    });
+
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "skip",
+      maxTurns: 5,
+      idleTimeoutSec: 30,
+      logPath,
+      signal: controller.signal,
+    });
+
+    expect(buildArgsCalls).toBe(0);
+    expect(result.exitCode).toBe(143);
+    expect(result.timedOut).toBe(false);
+    expect(existsSync(markerPath)).toBe(false);
+    expect(existsSync(logPath)).toBe(true);
   });
 
   test("extractAssistantTextFromPiJsonl handles agent_end and text_delta fallback", () => {

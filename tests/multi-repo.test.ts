@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,8 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { runCli, type RunSummary } from "../src/cli.ts";
+import { basename, delimiter, join, relative, resolve } from "node:path";
+import { isPidAlive, runCli, type RunSummary } from "../src/cli.ts";
 import {
   AdapterRegistry,
   type AgentAdapter,
@@ -207,7 +208,7 @@ describe("workspace resolution in loom plan", () => {
 
     const io = createIoCapture();
     const code = await runCli(
-      ["plan", "Workspace plan", "--workspace", "mixed"],
+      ["plan", "Workspace plan", "--workspace", "mixed", "--foreground"],
       {
         cwd: elsewhere,
         globalConfigPath: configPath,
@@ -320,6 +321,7 @@ describe("repo flag parsing and merging", () => {
         "--repo",
         `api=${newApiRepo}`,
         `--repo=admin=${adminRepo}`,
+        "--foreground",
       ],
       {
         cwd: elsewhere,
@@ -386,6 +388,7 @@ describe("repo flag parsing and merging", () => {
         "--repo",
         `api=${apiRepo}`,
         `--repo=web=${webRepo}`,
+        "--foreground",
       ],
       {
         cwd: elsewhere,
@@ -522,6 +525,7 @@ describe("multi-repo plan end-to-end", () => {
         `api=${apiRepo}`,
         "--repo",
         `web=${webRepo}`,
+        "--foreground",
       ],
       {
         cwd: elsewhere,
@@ -576,6 +580,8 @@ describe("multi-repo plan end-to-end", () => {
   test("applies the --base override to every repo's base_branch", async () => {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
+    expect((await runGit(["branch", "release"], apiRepo)).exitCode).toBe(0);
+    expect((await runGit(["branch", "release"], webRepo)).exitCode).toBe(0);
     const elsewhere = createTempDir("loom-multi-elsewhere-");
 
     let plannerPrompt = "";
@@ -598,6 +604,7 @@ describe("multi-repo plan end-to-end", () => {
         `web=${webRepo}`,
         "--base",
         "release",
+        "--foreground",
       ],
       {
         cwd: elsewhere,
@@ -635,6 +642,81 @@ describe("multi-repo plan end-to-end", () => {
     );
   });
 
+  test("rejects a nonexistent --base branch during pre-flight without reserving a run", async () => {
+    const apiRepo = await createTempGitRepo("main");
+    const webRepo = await createTempGitRepo("develop");
+    const elsewhere = createTempDir("loom-multi-elsewhere-");
+
+    let plannerCalls = 0;
+    const adapters = createMockPlannerAdapter(() => {
+      plannerCalls++;
+      return plannerResult([{ id: "t1", title: "Should not run", repo: "api" }]);
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(
+      [
+        "plan",
+        "Nonexistent base plan",
+        "--repo",
+        `api=${apiRepo}`,
+        "--repo",
+        `web=${webRepo}`,
+        "--base",
+        "does-not-exist",
+      ],
+      {
+        cwd: elsewhere,
+        adapters,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(io.getErr()).toMatch(/Base branch "does-not-exist" does not exist/);
+    expect(plannerCalls).toBe(0);
+    expect(readdirSync(runsDir)).toEqual([]);
+  });
+
+  test("records an absolute plan_log and runDir when runsDir is relative", async () => {
+    const repo = await createTempGitRepo("main");
+    const relativeRunsDir = relative(process.cwd(), runsDir);
+    const spawnCalls: Array<{ runDir: string; runId: string; runsDir?: string }> = [];
+
+    const io = createIoCapture();
+    const code = await runCli(["plan", "Relative runs plan"], {
+      cwd: repo,
+      runsDir: relativeRunsDir,
+      spawnPlanner: (opts) => {
+        spawnCalls.push({
+          runDir: opts.runDir,
+          runId: opts.runId,
+          runsDir: opts.runsDir,
+        });
+        return 987654;
+      },
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+
+    const runId = extractRunId(io.getOut());
+    const expectedRunDir = join(runsDir, runId);
+    expect(spawnCalls).toEqual([
+      {
+        runDir: expectedRunDir,
+        runId,
+        runsDir,
+      },
+    ]);
+
+    const state = readStateFile(join(expectedRunDir, "state.json"));
+    expect(state.status).toBe("planning");
+    expect(state.pid).toBe(987654);
+    expect(state.plan_log).toBe(join(expectedRunDir, "logs", "plan.log"));
+  });
+
   test("fails validation when planner output references an unknown repo alias", async () => {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
@@ -659,6 +741,7 @@ describe("multi-repo plan end-to-end", () => {
         `api=${apiRepo}`,
         "--repo",
         `web=${webRepo}`,
+        "--foreground",
       ],
       {
         cwd: elsewhere,
@@ -674,9 +757,130 @@ describe("multi-repo plan end-to-end", () => {
     expect(io.getErr()).toContain("api, web");
     expect(plannerCalls).toBe(1);
 
-    for (const entry of readdirSync(runsDir)) {
-      expect(existsSync(join(runsDir, entry, "tasks.json"))).toBe(false);
-      expect(existsSync(join(runsDir, entry, "state.json"))).toBe(false);
+    const runEntries = readdirSync(runsDir);
+    expect(runEntries).toHaveLength(1);
+    const failedRunDir = join(runsDir, runEntries[0]!);
+    expect(existsSync(join(failedRunDir, "tasks.json"))).toBe(false);
+    const failedState = readStateFile(join(failedRunDir, "state.json"));
+    expect(failedState.status).toBe("planning_failed");
+    expect(failedState.pid).toBeNull();
+    expect(failedState.plan_log).toBe(join(failedRunDir, "logs", "plan.log"));
+    expect(failedState.planning_error).toContain("mobile");
+    expect(failedState.planning_error).toContain("not defined in repos");
+  });
+
+  test("aborting a live background _plan worker terminates the detached planner process group", async () => {
+    const repo = await createTempGitRepo("main");
+    const elsewhere = createTempDir("loom-multi-abort-plan-cwd-");
+    const fakeBin = createTempDir("loom-fake-pi-bin-");
+    const fakePiPath = join(fakeBin, "pi");
+    const piPidPath = join(fakeBin, "pi.pid");
+    const grandchildPidPath = join(fakeBin, "grandchild.pid");
+
+    writeFileSync(
+      fakePiPath,
+      [
+        "#!/bin/sh",
+        `echo $$ > ${JSON.stringify(piPidPath)}`,
+        "sleep 60 &",
+        `echo $! > ${JSON.stringify(grandchildPidPath)}`,
+        "wait",
+        "",
+      ].join("\n"),
+      "utf-8",
+    );
+    chmodSync(fakePiPath, 0o755);
+
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}${delimiter}${originalPath ?? ""}`;
+    let workerPid: number | null = null;
+    try {
+      const io = createIoCapture();
+      const code = await runCli(
+        ["plan", "Background abort plan", "--repo", `default=${repo}`],
+        {
+          cwd: elsewhere,
+          stdout: io.stdout,
+          stderr: io.stderr,
+        },
+      );
+      expect(code).toBe(0);
+      const runId = extractRunId(io.getOut());
+      const runDir = join(runsDir, runId);
+
+      const startupDeadline = Date.now() + 5_000;
+      while (
+        (!existsSync(piPidPath) || !existsSync(grandchildPidPath)) &&
+        Date.now() < startupDeadline
+      ) {
+        await Bun.sleep(25);
+      }
+      expect(existsSync(piPidPath)).toBe(true);
+      expect(existsSync(grandchildPidPath)).toBe(true);
+      const piPid = Number(readFileSync(piPidPath, "utf-8").trim());
+      const grandchildPid = Number(
+        readFileSync(grandchildPidPath, "utf-8").trim(),
+      );
+      expect(isPidAlive(piPid)).toBe(true);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+
+      const planningState = readStateFile(join(runDir, "state.json"));
+      expect(planningState.status).toBe("planning");
+      expect(planningState.plan_log).toBe(join(runDir, "logs", "plan.log"));
+      workerPid = planningState.pid;
+      expect(workerPid).not.toBeNull();
+      expect(isPidAlive(workerPid)).toBe(true);
+
+      const abortIo = createIoCapture();
+      const abortCode = await runCli(["abort", runId], {
+        cwd: elsewhere,
+        stdout: abortIo.stdout,
+        stderr: abortIo.stderr,
+      });
+      expect(abortCode).toBe(0);
+      expect(abortIo.getOut()).toContain(`Aborted run "${runId}"`);
+
+      const deadDeadline = Date.now() + 5_000;
+      while (
+        (isPidAlive(piPid) ||
+          isPidAlive(grandchildPid) ||
+          isPidAlive(workerPid)) &&
+        Date.now() < deadDeadline
+      ) {
+        await Bun.sleep(25);
+      }
+      expect(isPidAlive(piPid)).toBe(false);
+      expect(isPidAlive(grandchildPid)).toBe(false);
+      expect(isPidAlive(workerPid)).toBe(false);
+
+      const finalState = readStateFile(join(runDir, "state.json"));
+      expect(finalState.status).toBe("aborted");
+      expect(finalState.stage).toBe("done");
+      expect(finalState.pid).toBeNull();
+      expect(existsSync(join(runDir, "tasks.json"))).toBe(false);
+      expect(existsSync(join(runDir, "plan.md"))).toBe(false);
+    } finally {
+      process.env.PATH = originalPath;
+      if (workerPid !== null && isPidAlive(workerPid)) {
+        try {
+          process.kill(workerPid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+      for (const pidPath of [grandchildPidPath, piPidPath]) {
+        if (!existsSync(pidPath)) {
+          continue;
+        }
+        const pid = Number(readFileSync(pidPath, "utf-8").trim());
+        if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
     }
   });
 });
@@ -694,7 +898,7 @@ describe("single-repo backwards compatibility", () => {
     });
 
     const io = createIoCapture();
-    const code = await runCli(["plan", "Single repo plan"], {
+    const code = await runCli(["plan", "Single repo plan", "--foreground"], {
       cwd: nestedDir,
       adapters,
       stdout: io.stdout,
@@ -970,6 +1174,7 @@ describe("multi-repo loom list and loom status", () => {
         `api=${apiRepo}`,
         "--repo",
         `web=${webRepo}`,
+        "--foreground",
       ],
       {
         cwd: elsewhere,

@@ -119,6 +119,25 @@ export interface RunPlannerOptions {
   redirectedLog?: boolean;
   log?: (message: string) => void;
   warn?: (message: string) => void;
+  /** Optional cancellation signal propagated to the planner adapter. */
+  signal?: AbortSignal;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) {
+    return;
+  }
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) {
+    throw reason;
+  }
+  const err = new Error(
+    typeof reason === "string" && reason.trim().length > 0
+      ? `Planner aborted: ${reason}`
+      : "Planner aborted",
+  );
+  err.name = "AbortError";
+  throw err;
 }
 
 function readExistingStartedAt(statePath: string): string | undefined {
@@ -158,22 +177,57 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
   let planningState: StateFile | undefined;
 
   try {
-    const reopenedStartedAt = readExistingStartedAt(statePath);
+    throwIfAborted(options.signal);
+    const existingBeforeStart = readStateIfPossible(statePath);
+    if (existingBeforeStart !== undefined && existingBeforeStart.status !== "planning") {
+      const err = new Error(
+        `Cannot run planner for run "${runId}": status is "${existingBeforeStart.status}" (must be "planning")`,
+      );
+      err.name = "AbortError";
+      throw err;
+    }
+
     const repoEntries = Object.entries(repos);
     const primaryRepo = repos.default ?? repoEntries[0]?.[1];
     if (primaryRepo === undefined) {
       throw new Error(`Cannot run planner for "${runId}": no repositories configured`);
     }
 
-    planningState = createInitialPlanningState({
-      runId,
-      repos,
-      isSingleRepo,
-      pid: options.pid ?? process.pid,
-      planLogPath,
-      startedAt: reopenedStartedAt,
-    });
-    writeStateAtomic(statePath, planningState);
+    const desiredPid = options.pid ?? process.pid;
+    if (existingBeforeStart !== undefined) {
+      // Preserve the existing planning record (and its started_at/pid handoff)
+      // instead of rewriting state.json while another process may be aborting it.
+      planningState = existingBeforeStart;
+      if (existingBeforeStart.pid !== desiredPid) {
+        throwIfAborted(options.signal);
+        const latestBeforePidWrite = readStateIfPossible(statePath);
+        if (
+          latestBeforePidWrite !== undefined &&
+          latestBeforePidWrite.status !== "planning"
+        ) {
+          const err = new Error(
+            `Cannot run planner for run "${runId}": status is "${latestBeforePidWrite.status}" (must be "planning")`,
+          );
+          err.name = "AbortError";
+          throw err;
+        }
+        planningState = {
+          ...existingBeforeStart,
+          pid: desiredPid,
+          updated_at: new Date().toISOString(),
+        };
+        writeStateAtomic(statePath, planningState);
+      }
+    } else {
+      planningState = createInitialPlanningState({
+        runId,
+        repos,
+        isSingleRepo,
+        pid: desiredPid,
+        planLogPath,
+      });
+      writeStateAtomic(statePath, planningState);
+    }
 
     const config = loadConfig({
       repoRoot: primaryRepo.path,
@@ -215,7 +269,9 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
       maxTurns: config.roles.planner.max_turns,
       idleTimeoutSec: config.roles.planner.idle_timeout_sec,
       logPath: getPlannerJsonlPath(runDir),
+      signal: options.signal,
     });
+    throwIfAborted(options.signal);
 
     if (plannerResult.timedOut) {
       throw new Error(
@@ -241,6 +297,16 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
       tasks: prepared.tasks,
     });
 
+    throwIfAborted(options.signal);
+    const stateBeforeFinalize = readStateIfPossible(statePath);
+    if (stateBeforeFinalize !== undefined && stateBeforeFinalize.status !== "planning") {
+      const err = new Error(
+        `Cannot finalize planner output for run "${runId}": status is "${stateBeforeFinalize.status}"`,
+      );
+      err.name = "AbortError";
+      throw err;
+    }
+
     const planMd = renderPlanMarkdown(tasksFile, prepared);
     writeFileSync(
       join(runDir, "tasks.json"),
@@ -263,7 +329,10 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
       plan_log: planLogPath,
       pid: null,
     };
-    writeStateAtomic(statePath, nextState);
+    const currentState = readStateIfPossible(statePath);
+    if (currentState === undefined || currentState.status === "planning") {
+      writeStateAtomic(statePath, nextState);
+    }
 
     return tasksFile;
   } catch (err) {
@@ -279,27 +348,32 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
     }
 
     try {
-      const baseState: StateFile =
-        readStateIfPossible(statePath) ??
-        planningState ??
-        createInitialPlanningState({
-          runId,
-          repos,
-          isSingleRepo,
+      const existingState = readStateIfPossible(statePath);
+      // Never overwrite a state transition (such as `aborted`) written by another
+      // process while this planner was shutting down.
+      if (existingState === undefined || existingState.status === "planning") {
+        const baseState: StateFile =
+          existingState ??
+          planningState ??
+          createInitialPlanningState({
+            runId,
+            repos,
+            isSingleRepo,
+            pid: null,
+            planLogPath,
+            startedAt: readExistingStartedAt(statePath),
+          });
+        const failedState: StateFile = {
+          ...baseState,
+          run_id: runId,
+          status: "planning_failed",
+          stage: "done",
+          planning_error: message,
+          plan_log: planLogPath,
           pid: null,
-          planLogPath,
-          startedAt: readExistingStartedAt(statePath),
-        });
-      const failedState: StateFile = {
-        ...baseState,
-        run_id: runId,
-        status: "planning_failed",
-        stage: "done",
-        planning_error: message,
-        plan_log: planLogPath,
-        pid: null,
-      };
-      writeStateAtomic(statePath, failedState);
+        };
+        writeStateAtomic(statePath, failedState);
+      }
     } catch {
       // Preserve the original planning error.
     }

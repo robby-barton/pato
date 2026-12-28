@@ -10,6 +10,8 @@ export interface AgentRunOptions {
   maxTurns: number;
   idleTimeoutSec: number;
   logPath: string;
+  /** Optional cancellation signal used to terminate the adapter process group. */
+  signal?: AbortSignal;
 }
 
 export interface AgentRunResult {
