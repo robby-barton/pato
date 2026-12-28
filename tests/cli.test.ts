@@ -20,6 +20,7 @@ import loomExtension, {
   type PiExtensionAPI,
 } from "../extensions/pi/index.ts";
 import {
+  formatStatusTable,
   getUsageText,
   isPidAlive,
   parseCliArgs,
@@ -35,17 +36,23 @@ import {
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
 import {
+  defaultPrCommandRunner,
+  type PrCommandRunner,
+} from "../src/engine/pr.ts";
+import {
   branchExists,
   createWorktree,
   ensureFeatureBranch,
   runGit,
 } from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
-import type {
-  StateFile,
-  StateFileInput,
-  TasksFile,
-  ThinkingLevel,
+import {
+  StateFileSchema,
+  type RunStatus,
+  type StateFile,
+  type StateFileInput,
+  type TasksFile,
+  type ThinkingLevel,
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
@@ -2013,6 +2020,524 @@ describe("CLI plan, replan, status, resume, abort", () => {
     const aborted = readStateFile(join(runDir, "state.json"));
     expect(aborted.status).toBe("aborted");
     expect(aborted.tasks.t1?.worktree).toBeNull();
+  });
+});
+
+describe("CLI loom pr flags, usage, and status PR display", () => {
+  const apiPr = "https://github.com/acme/api/pull/7";
+  const webPr = "https://github.com/acme/web/pull/9";
+
+  function buildStatusState(overrides: Record<string, unknown> = {}): StateFile {
+    return StateFileSchema.parse({
+      run_id: "20261228-170000-status-pr",
+      status: "completed",
+      stage: "done",
+      pid: null,
+      started_at: "2026-12-28T17:00:00.000Z",
+      updated_at: "2026-12-28T17:05:00.000Z",
+      tasks: {},
+      ...overrides,
+    });
+  }
+
+  function writeStatusRun(runId: string, extra: Partial<StateFileInput>): void {
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const state: StateFileInput = {
+      run_id: runId,
+      status: "completed",
+      stage: "done",
+      error: null,
+      pid: null,
+      started_at: "2026-12-28T17:00:00.000Z",
+      updated_at: "2026-12-28T17:05:00.000Z",
+      tasks: {},
+      ...extra,
+    };
+    writeStateAtomic(join(runDir, "state.json"), state);
+  }
+
+  function writePrRunFixture(
+    runId: string,
+    repoRoot: string,
+    opts: { status?: RunStatus; featureBranch?: string } = {},
+  ): string {
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const featureBranch = opts.featureBranch ?? "feat/pr-run";
+    const tasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add PR command",
+          depends_on: [],
+          files: [],
+          instructions: "Implement loom pr.",
+          acceptance_criteria: [],
+        },
+      ],
+    };
+    writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
+    const statePath = join(runDir, "state.json");
+    const state: StateFileInput = {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: opts.status ?? "completed",
+      stage: "done",
+      error: null,
+      pid: null,
+      started_at: "2026-12-28T17:00:00.000Z",
+      updated_at: "2026-12-28T17:05:00.000Z",
+      tasks: {},
+    };
+    writeStateAtomic(statePath, state);
+    return statePath;
+  }
+
+  /** Adds a local bare repository as `origin`, so preflight's remote check passes offline. */
+  async function addBareOrigin(repoRoot: string): Promise<void> {
+    const remoteDir = createTempDir("loom-pr-remote-");
+    await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
+    await runGit(["remote", "add", "origin", remoteDir], repoRoot);
+  }
+
+  /** Wraps the real git runner and records every call; gh is recorded and always fails. */
+  function recordingRunner(calls: { git: string[][]; gh: string[][] }): PrCommandRunner {
+    return {
+      async runGit(args, cwd) {
+        calls.git.push(args);
+        return defaultPrCommandRunner.runGit(args, cwd);
+      },
+      async runGh(args) {
+        calls.gh.push(args);
+        return { exitCode: 1, stdout: "", stderr: "gh must not be called here" };
+      },
+    };
+  }
+
+  test("parseCliArgs parses --draft, --dry-run, --title, and --remote", () => {
+    const parsed = parseCliArgs([
+      "pr",
+      "r1",
+      "--draft",
+      "--dry-run",
+      "--title",
+      "Ship loom pr",
+      "--remote",
+      "upstream",
+    ]);
+    expect(parsed.positionals).toEqual(["pr", "r1"]);
+    expect(parsed.flags.get("--draft")).toBe(true);
+    expect(parsed.flags.get("--dry-run")).toBe(true);
+    expect(parsed.flags.get("--title")).toBe("Ship loom pr");
+    expect(parsed.flags.get("--remote")).toBe("upstream");
+  });
+
+  test("parseCliArgs accepts --title=<value> and --remote=<value>", () => {
+    const parsed = parseCliArgs(["pr", "r1", "--title=Fix it", "--remote=fork"]);
+    expect(parsed.flags.get("--title")).toBe("Fix it");
+    expect(parsed.flags.get("--remote")).toBe("fork");
+    expect(parseCliArgs(["pr", "r1"]).flags.has("--remote")).toBe(false);
+  });
+
+  test("parseCliArgs reports a missing --title or --remote value", () => {
+    expect(() => parseCliArgs(["pr", "r1", "--title"])).toThrow(/Missing value for flag --title/);
+    expect(() => parseCliArgs(["pr", "r1", "--title", "--draft"])).toThrow(
+      /Missing value for flag --title/,
+    );
+    expect(() => parseCliArgs(["pr", "r1", "--remote"])).toThrow(
+      /Missing value for flag --remote/,
+    );
+    expect(() => parseCliArgs(["pr", "r1", "--remote", "--dry-run"])).toThrow(
+      /Missing value for flag --remote/,
+    );
+  });
+
+  test("getUsageText documents loom pr and all of its flags", () => {
+    const usage = getUsageText();
+    expect(usage).toContain("pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]");
+    expect(usage).toContain("--draft");
+    expect(usage).toContain("--title <title>");
+    expect(usage).toContain("--remote <name>");
+    expect(usage).toContain("--dry-run");
+  });
+
+  test("formatStatusTable shows a single-repo PR URL", () => {
+    const output = formatStatusTable(
+      buildStatusState({ pr_url: apiPr, pr_created_at: "2026-12-28T17:10:00.000Z" }),
+      false,
+    );
+    expect(output).toContain(`PR:        ${apiPr}`);
+    expect(output).not.toMatch(/^PRs:/m);
+  });
+
+  test("formatStatusTable labels a single pr_urls entry by alias unless it is default", () => {
+    const defaultOutput = formatStatusTable(
+      buildStatusState({ pr_urls: { default: apiPr } }),
+      false,
+    );
+    expect(defaultOutput).toContain(`PR:        ${apiPr}`);
+    expect(defaultOutput).not.toContain("default: ");
+
+    const aliasOutput = formatStatusTable(buildStatusState({ pr_urls: { api: apiPr } }), false);
+    expect(aliasOutput).toContain(`PR:        api: ${apiPr}`);
+    expect(aliasOutput).not.toMatch(/^PRs:/m);
+  });
+
+  test("formatStatusTable lists every PR under a PRs: block for multi-repo runs", () => {
+    const output = formatStatusTable(
+      buildStatusState({ pr_urls: { api: apiPr, web: webPr } }),
+      false,
+    );
+    expect(output).toContain(`PRs:\n  api: ${apiPr}\n  web: ${webPr}\n`);
+    expect(output).not.toMatch(/^PR:/m);
+  });
+
+  test("formatStatusTable omits PR lines when no PR URL is recorded", () => {
+    const unrecorded = formatStatusTable(buildStatusState(), false);
+    expect(unrecorded).not.toMatch(/^PRs?:/m);
+
+    const emptyUrl = formatStatusTable(buildStatusState({ pr_url: "" }), false);
+    expect(emptyUrl).not.toMatch(/^PRs?:/m);
+  });
+
+  test("loom status displays recorded PR URLs and --json includes PR fields", async () => {
+    writeStatusRun("20261228-170001-single-pr", {
+      pr_url: apiPr,
+      pr_urls: { default: apiPr },
+      pr_created_at: "2026-12-28T17:10:00.000Z",
+    });
+    writeStatusRun("20261228-170002-multi-pr", {
+      pr_url: null,
+      pr_urls: { api: apiPr, web: webPr },
+      pr_created_at: "2026-12-28T17:11:00.000Z",
+    });
+    writeStatusRun("20261228-170003-no-pr", {});
+
+    const singleIo = createIoCapture();
+    expect(
+      await runCli(["status", "20261228-170001-single-pr"], { stdout: singleIo.stdout }),
+    ).toBe(0);
+    expect(singleIo.getOut()).toContain(`PR:        ${apiPr}`);
+
+    const multiIo = createIoCapture();
+    expect(await runCli(["status", "20261228-170002-multi-pr"], { stdout: multiIo.stdout })).toBe(
+      0,
+    );
+    expect(multiIo.getOut()).toContain(`PRs:\n  api: ${apiPr}\n  web: ${webPr}`);
+
+    const noneIo = createIoCapture();
+    expect(await runCli(["status", "20261228-170003-no-pr"], { stdout: noneIo.stdout })).toBe(0);
+    expect(noneIo.getOut()).not.toMatch(/^PRs?:/m);
+
+    const jsonIo = createIoCapture();
+    expect(
+      await runCli(["status", "20261228-170002-multi-pr", "--json"], { stdout: jsonIo.stdout }),
+    ).toBe(0);
+    const payload = JSON.parse(jsonIo.getOut());
+    expect(payload.pr_urls).toEqual({ api: apiPr, web: webPr });
+    expect(payload.pr_url).toBeNull();
+    expect(payload.pr_created_at).toBe("2026-12-28T17:11:00.000Z");
+
+    const singleJsonIo = createIoCapture();
+    expect(
+      await runCli(["status", "20261228-170001-single-pr", "--json"], {
+        stdout: singleJsonIo.stdout,
+      }),
+    ).toBe(0);
+    const singlePayload = JSON.parse(singleJsonIo.getOut());
+    expect(singlePayload.pr_url).toBe(apiPr);
+    expect(singlePayload.pr_urls).toEqual({ default: apiPr });
+  });
+
+  test("loom pr requires a run id and rejects empty --title or --remote values", async () => {
+    const noIdIo = createIoCapture();
+    expect(await runCli(["pr"], { stdout: noIdIo.stdout, stderr: noIdIo.stderr })).toBe(1);
+    expect(noIdIo.getErr()).toContain(
+      "Usage: loom pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
+    );
+
+    const cases: Array<[string[], string]> = [
+      [["pr", "r1", "--title", "   "], "--title must be a non-empty string"],
+      [["pr", "r1", "--remote", ""], "--remote must be a non-empty string"],
+      [["pr", "r1", "--remote", "  "], "--remote must be a non-empty string"],
+    ];
+    for (const [argv, message] of cases) {
+      const io = createIoCapture();
+      expect(await runCli(argv, { stdout: io.stdout, stderr: io.stderr })).toBe(1);
+      expect(io.getErr()).toContain(message);
+    }
+  });
+
+  test("loom pr --dry-run prints the push plan and PR preview without pushing or calling gh", async () => {
+    const repoRoot = await createTempGitRepo();
+    const remoteDir = createTempDir("loom-pr-remote-");
+    await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
+    await runGit(["remote", "add", "origin", remoteDir], repoRoot);
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170010-pr-dry-run";
+    const statePath = writePrRunFixture(runId, repoRoot);
+
+    const calls = { git: [] as string[][], gh: [] as string[][] };
+    const io = createIoCapture();
+    const code = await runCli(
+      ["pr", runId, "--dry-run", "--draft", "--title", "Ship loom pr", "--remote", "origin"],
+      { cwd: repoRoot, stdout: io.stdout, stderr: io.stderr, prCommandRunner: recordingRunner(calls) },
+    );
+
+    expect(io.getErr()).toBe("");
+    expect(code).toBe(0);
+    const out = io.getOut();
+    expect(out).toContain('Repository "default"');
+    expect(out).toContain("git push -u origin feat/pr-run");
+    expect(out).toContain("Base:   main");
+    expect(out).toContain("Head:   feat/pr-run");
+    expect(out).toContain("Draft:  yes");
+    expect(out).toContain("Title:  Ship loom pr");
+    expect(out).toContain("**Run ID:**");
+
+    expect(calls.gh).toEqual([]);
+    expect(calls.git.some((args) => args[0] === "push")).toBe(false);
+    expect((await runGit(["show-ref", "--verify", "--quiet", "refs/heads/feat/pr-run"], remoteDir)).exitCode).not.toBe(0);
+    expect(readStateFile(statePath).pr_url).toBeUndefined();
+  });
+
+  test("loom pr refuses a run that is not completed without pushing", async () => {
+    const repoRoot = await createTempGitRepo();
+    const remoteDir = createTempDir("loom-pr-remote-");
+    await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
+    await runGit(["remote", "add", "origin", remoteDir], repoRoot);
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170011-pr-running";
+    writePrRunFixture(runId, repoRoot, { status: "running" });
+
+    const calls = { git: [] as string[][], gh: [] as string[][] };
+    const io = createIoCapture();
+    expect(
+      await runCli(["pr", runId], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        prCommandRunner: recordingRunner(calls),
+      }),
+    ).toBe(1);
+    expect(io.getErr()).toContain('status is "running" (must be "completed")');
+    expect(calls.git.some((args) => args[0] === "push")).toBe(false);
+    expect(calls.gh).toEqual([]);
+  });
+
+  test("loom pr refuses a missing remote before pushing any branch", async () => {
+    const repoRoot = await createTempGitRepo();
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170012-pr-no-remote";
+    writePrRunFixture(runId, repoRoot);
+
+    const calls = { git: [] as string[][], gh: [] as string[][] };
+    const io = createIoCapture();
+    expect(
+      await runCli(["pr", runId, "--remote", "nope"], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        prCommandRunner: recordingRunner(calls),
+      }),
+    ).toBe(1);
+    expect(io.getErr()).toContain('git remote "nope" is not configured');
+    expect(calls.git.some((args) => args[0] === "push")).toBe(false);
+  });
+
+  test("loom pr pushes, opens the PR, and records pr_url and pr_urls in state.json", async () => {
+    const repoRoot = await createTempGitRepo();
+    await addBareOrigin(repoRoot);
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170013-pr-success";
+    const statePath = writePrRunFixture(runId, repoRoot);
+    const prUrl = "https://github.com/acme/api/pull/42";
+
+    const pushes: string[][] = [];
+    const ghCalls: string[][] = [];
+    const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: "" });
+    const fakeRunner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        if (args[0] === "push") {
+          pushes.push(args);
+          return ok("");
+        }
+        if (args[0] === "remote" && args.includes("--push")) {
+          return ok("git@github.com:acme/api.git\n");
+        }
+        return defaultPrCommandRunner.runGit(args, cwd);
+      },
+      async runGh(args) {
+        ghCalls.push(args);
+        if (args[0] === "auth") {
+          return ok("");
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          return ok(`${prUrl}\n`);
+        }
+        return { exitCode: 1, stdout: "", stderr: "no pull request found" };
+      },
+    };
+
+    const io = createIoCapture();
+    const code = await runCli(["pr", runId, "--title", "Ship it"], {
+      cwd: repoRoot,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      prCommandRunner: fakeRunner,
+    });
+
+    expect(io.getErr()).toBe("");
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain(`Pull requests for run "${runId}":`);
+    expect(io.getOut()).toContain(`  ${prUrl} (created)`);
+    expect(pushes).toEqual([["push", "-u", "origin", "feat/pr-run"]]);
+    const create = ghCalls.find((args) => args[0] === "pr" && args[1] === "create");
+    expect(create?.[create.indexOf("--title") + 1]).toBe("Ship it");
+
+    const state = readStateFile(statePath);
+    expect(state.pr_url).toBe(prUrl);
+    expect(state.pr_urls).toEqual({ default: prUrl });
+    expect(typeof state.pr_created_at).toBe("string");
+  });
+
+  test("loom pr reports a push failure and exits 1 without recording a PR", async () => {
+    const repoRoot = await createTempGitRepo();
+    await addBareOrigin(repoRoot);
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170014-pr-push-fail";
+    const statePath = writePrRunFixture(runId, repoRoot);
+
+    const fakeRunner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        if (args[0] === "push") {
+          return { exitCode: 1, stdout: "", stderr: "remote rejected" };
+        }
+        if (args[0] === "remote" && args.includes("--push")) {
+          return { exitCode: 0, stdout: "git@github.com:acme/api.git\n", stderr: "" };
+        }
+        return defaultPrCommandRunner.runGit(args, cwd);
+      },
+      async runGh() {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const io = createIoCapture();
+    expect(
+      await runCli(["pr", runId], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        prCommandRunner: fakeRunner,
+      }),
+    ).toBe(1);
+    expect(io.getOut()).toContain("partially failed");
+    expect(io.getOut()).toContain("Failed:");
+    expect(io.getOut()).toContain("remote rejected");
+    expect(io.getOut()).toContain("No pull requests were opened");
+    expect(readStateFile(statePath).pr_url).toBeUndefined();
+  });
+
+  test("loom pr reports a cross-link failure on a single-target retry and exits 1", async () => {
+    const repoRoot = await createTempGitRepo();
+    await addBareOrigin(repoRoot);
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170015-pr-retry-crosslink";
+    const statePath = writePrRunFixture(runId, repoRoot);
+    // A PR for another repo is already recorded, so this single target still cross-links.
+    const stateWithPrior = readStateFile(statePath);
+    writeStateAtomic(statePath, { ...stateWithPrior, pr_urls: { web: webPr } });
+    const prUrl = "https://github.com/acme/api/pull/51";
+
+    const fakeRunner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        if (args[0] === "push") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "remote" && args.includes("--push")) {
+          return { exitCode: 0, stdout: "git@github.com:acme/api.git\n", stderr: "" };
+        }
+        return defaultPrCommandRunner.runGit(args, cwd);
+      },
+      async runGh(args) {
+        if (args[0] === "auth") {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          return { exitCode: 0, stdout: `${prUrl}\n`, stderr: "" };
+        }
+        if (args[0] === "pr" && args[1] === "edit") {
+          return { exitCode: 1, stdout: "", stderr: "edit denied" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "no pull request found" };
+      },
+    };
+
+    const io = createIoCapture();
+    expect(
+      await runCli(["pr", runId], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        prCommandRunner: fakeRunner,
+      }),
+    ).toBe(1);
+
+    const out = io.getOut();
+    expect(out).toContain("partially failed");
+    expect(out).toContain("Succeeded:");
+    expect(out).toContain(`default: ${prUrl} (created, cross-link failed: gh pr edit failed`);
+    expect(out).toContain("edit denied");
+    expect(out).not.toContain("Failed:");
+    expect(readStateFile(statePath).pr_urls).toEqual({ web: webPr, default: prUrl });
+  });
+
+  test("loom pr failure summary tells users to rerun the original command with its options", async () => {
+    const repoRoot = await createTempGitRepo();
+    await addBareOrigin(repoRoot);
+    const upstreamDir = createTempDir("loom-pr-upstream-");
+    await runGit(["init", "--bare", "-b", "main", upstreamDir], repoRoot);
+    await runGit(["remote", "add", "upstream", upstreamDir], repoRoot);
+    await runGit(["branch", "feat/pr-run"], repoRoot);
+    const runId = "20261228-170016-pr-rerun-hint";
+    writePrRunFixture(runId, repoRoot);
+
+    const fakeRunner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        if (args[0] === "push") {
+          return { exitCode: 1, stdout: "", stderr: "remote rejected" };
+        }
+        if (args[0] === "remote" && args.includes("--push")) {
+          return { exitCode: 0, stdout: "git@github.com:acme/api.git\n", stderr: "" };
+        }
+        return defaultPrCommandRunner.runGit(args, cwd);
+      },
+      async runGh() {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const io = createIoCapture();
+    expect(
+      await runCli(
+        ["pr", runId, "--draft", "--title", "Ship it now", "--remote", "upstream"],
+        {
+          cwd: repoRoot,
+          stdout: io.stdout,
+          stderr: io.stderr,
+          prCommandRunner: fakeRunner,
+        },
+      ),
+    ).toBe(1);
+    expect(io.getOut()).toContain(
+      `loom pr ${runId} --draft --title 'Ship it now' --remote upstream`,
+    );
   });
 });
 

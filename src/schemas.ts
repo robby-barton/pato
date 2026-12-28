@@ -288,6 +288,9 @@ export const StateFileSchema = z.object({
   merged_at: z.string().nullable().default(null),
   merge_commit: z.string().nullable().default(null),
   merge_commits: z.record(z.string().min(1), z.string().min(1)).optional(),
+  pr_url: z.string().nullable().optional(),
+  pr_urls: z.record(z.string().min(1), z.string().min(1)).optional(),
+  pr_created_at: z.string().nullable().optional(),
   tasks: z.record(z.string(), TaskStateSchema),
 });
 

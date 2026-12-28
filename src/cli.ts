@@ -58,6 +58,13 @@ import {
   runPlanner,
 } from "./engine/planner.ts";
 import {
+  executePr,
+  type ExecutePrResult,
+  type PrCommandRunner,
+  type PrTarget,
+  type RepoPrOutcome,
+} from "./engine/pr.ts";
+import {
   buildReplanPrompt,
   getSystemPrompt,
   loadContextFiles,
@@ -112,6 +119,8 @@ export interface CliDependencies {
   stderr?: (text: string) => void;
   spawnDaemon?: (opts: SpawnDaemonOptions) => number;
   spawnPlanner?: (opts: SpawnPlannerOptions) => number;
+  /** Overrides the git/gh command runner used by `loom pr` (tests inject a fake gh). */
+  prCommandRunner?: PrCommandRunner;
 }
 
 export interface ParsedGlobalArgs {
@@ -129,6 +138,8 @@ const VALUE_FLAGS = new Set([
   "--thinking",
   "--message",
   "--workspace",
+  "--title",
+  "--remote",
 ]);
 
 export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
@@ -140,6 +151,8 @@ const BOOLEAN_FLAGS = new Set([
   "--json",
   "--squash",
   "--keep-branch",
+  "--draft",
+  "--dry-run",
   "--help",
   "-h",
 ]);
@@ -698,6 +711,20 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     : repoRoot !== undefined
       ? [`Repo:      ${repoRoot}`]
       : [];
+  const prUrlEntries = state.pr_urls ? Object.entries(state.pr_urls) : [];
+  let prLines: string[] = [];
+  if (prUrlEntries.length > 1) {
+    prLines = [
+      "PRs:",
+      ...prUrlEntries.map(([alias, url]) => `  ${alias}: ${url}`),
+    ];
+  } else if (prUrlEntries.length === 1) {
+    const [alias, url] = prUrlEntries[0]!;
+    const aliasPrefix = alias === "default" ? "" : `${alias}: `;
+    prLines = [`PR:        ${aliasPrefix}${url}`];
+  } else if (typeof state.pr_url === "string" && state.pr_url.length > 0) {
+    prLines = [`PR:        ${state.pr_url}`];
+  }
   const planLog =
     typeof state.plan_log === "string" && state.plan_log.length > 0
       ? state.plan_log
@@ -713,6 +740,7 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     ...repoHeaderLines,
     `Status:    ${state.status}`,
     ...(mergedLine !== null ? [mergedLine] : []),
+    ...prLines,
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
     `Daemon:    ${daemonLabel}`,
@@ -863,6 +891,7 @@ export function getUsageText(): string {
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
     "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
+    "  pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]  Push feature branches and open GitHub pull requests via gh",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
     "",
     "Global Options:",
@@ -2305,6 +2334,230 @@ function persistMergeMetadata(
   clearPendingMerge(paths.runDir);
 }
 
+/**
+ * Describes one repo's PR outcome for the `loom pr` summary, e.g. `created, cross-linked`.
+ * Cross-link status is reported whenever the engine attempted it, even if this invocation
+ * targeted only one repo (a retry can cross-link against PRs recorded by an earlier run).
+ */
+function describePrOutcome(outcome: RepoPrOutcome): string {
+  const parts = [outcome.status === "created" ? "created" : "reused existing PR"];
+  if (outcome.crossLinked) {
+    parts.push("cross-linked");
+  } else if (outcome.crossLinkError !== null) {
+    parts.push(`cross-link failed: ${outcome.crossLinkError}`);
+  }
+  return parts.join(", ");
+}
+
+/** Quotes a value for display in a copy-pasteable shell command. */
+function shellQuoteArg(value: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)
+    ? value
+    : `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Rebuilds the original `loom pr` invocation (same run and options, minus `--dry-run`) so
+ * a failure summary can tell the user exactly what to rerun.
+ */
+function buildPrRerunCommand(
+  runId: string,
+  options: { draft: boolean; titleOverride: string | undefined; remote: string },
+): string {
+  const parts = ["loom", "pr", runId];
+  if (options.draft) {
+    parts.push("--draft");
+  }
+  if (options.titleOverride !== undefined) {
+    parts.push("--title", shellQuoteArg(options.titleOverride));
+  }
+  if (options.remote !== "origin") {
+    parts.push("--remote", shellQuoteArg(options.remote));
+  }
+  return parts.join(" ");
+}
+
+function formatPrDryRun(
+  runId: string,
+  result: ExecutePrResult,
+  draft: boolean,
+): string {
+  const lines: string[] = [
+    `Dry run for run "${runId}": no branches were pushed and gh was not called.`,
+  ];
+  for (const plan of result.plans) {
+    lines.push("", `Repository "${plan.alias}" (${plan.path}):`);
+    lines.push(`  Push:   git push -u ${plan.remote} ${plan.featureBranch}`);
+    lines.push(`  Base:   ${plan.baseBranch}`);
+    lines.push(`  Head:   ${plan.featureBranch}`);
+    if (draft) {
+      lines.push("  Draft:  yes (pull request will be opened as a draft)");
+    }
+    if (plan.existingUrl !== null) {
+      lines.push(`  Existing PR: ${plan.existingUrl} (would be reused)`);
+    }
+    lines.push(`  Title:  ${plan.title}`);
+    lines.push("  Body:");
+    for (const bodyLine of plan.body.split("\n")) {
+      lines.push(bodyLine.length > 0 ? `    ${bodyLine}` : "");
+    }
+  }
+  if (result.plans.length > 1) {
+    lines.push(
+      "",
+      `Note: ${result.plans.length} repositories are targeted. After every PR is created, each PR body is updated with a "## Related Pull Requests" section linking the others (not shown above).`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Builds the `loom pr` summary. Returns the text and whether any repo failed, so the caller
+ * can choose the exit code.
+ */
+function formatPrResult(
+  runId: string,
+  result: ExecutePrResult,
+  draft: boolean,
+  rerunCommand: string,
+): { text: string; hadFailures: boolean } {
+  // Multi-repo is judged by every PR the run now knows about, not just this invocation's
+  // targets: a single-repo retry can still cross-link against PRs recorded earlier.
+  const isMultiRepo = result.plans.length > 1 || Object.keys(result.prUrls).length > 1;
+  const labelFor = (alias: string) =>
+    isMultiRepo || alias !== "default" ? `${alias}: ` : "";
+  const succeeded = result.outcomes.filter((outcome) => outcome.url !== null);
+  const failed = result.outcomes.filter((outcome) => outcome.status === "failed");
+  const draftNote = draft ? " (draft)" : "";
+
+  if (!result.hadFailures) {
+    const lines = [`Pull requests for run "${runId}"${draftNote}:`];
+    for (const outcome of succeeded) {
+      lines.push(`  ${labelFor(outcome.alias)}${outcome.url} (${describePrOutcome(outcome)})`);
+    }
+    return { text: `${lines.join("\n")}\n`, hadFailures: false };
+  }
+
+  const lines = [`Pull requests for run "${runId}"${draftNote} partially failed.`];
+  if (succeeded.length > 0) {
+    lines.push("Succeeded:");
+    for (const outcome of succeeded) {
+      lines.push(`  ${labelFor(outcome.alias)}${outcome.url} (${describePrOutcome(outcome)})`);
+    }
+  }
+  if (failed.length > 0) {
+    lines.push("Failed:");
+    for (const outcome of failed) {
+      lines.push(`  ${outcome.alias}: ${outcome.error ?? "unknown error"}`);
+    }
+  }
+  if (succeeded.length > 0) {
+    lines.push(
+      `Saved ${succeeded.length} succeeded PR URL(s) to state.json. To finish, fix the failed repositories and rerun the original command with the same options: ${rerunCommand}`,
+    );
+    lines.push("Recorded PRs are reused, not duplicated.");
+  } else {
+    lines.push("No pull requests were opened, so state.json was not changed.");
+    lines.push(
+      `To retry, fix the failed repositories and rerun the original command with the same options: ${rerunCommand}`,
+    );
+  }
+  return { text: `${lines.join("\n")}\n`, hadFailures: true };
+}
+
+async function handlePr(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir" | "prCommandRunner">,
+): Promise<number> {
+  const runId = args[0];
+  if (!runId) {
+    throw new Error(
+      "Usage: loom pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
+    );
+  }
+
+  const titleFlag = flags.get("--title");
+  let titleOverride: string | undefined;
+  if (titleFlag !== undefined) {
+    const trimmed = typeof titleFlag === "string" ? titleFlag.trim() : "";
+    if (trimmed.length === 0) {
+      throw new Error("--title must be a non-empty string");
+    }
+    titleOverride = trimmed;
+  }
+
+  let remote = "origin";
+  const remoteFlag = flags.get("--remote");
+  if (remoteFlag !== undefined) {
+    const trimmed = typeof remoteFlag === "string" ? remoteFlag.trim() : "";
+    if (trimmed.length === 0) {
+      throw new Error("--remote must be a non-empty string");
+    }
+    remote = trimmed;
+  }
+
+  const draft = flags.get("--draft") === true;
+  const dryRun = flags.get("--dry-run") === true;
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
+  const state = readStateFile(paths.statePath);
+  const tasksFile = TasksFileSchema.parse(
+    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
+  );
+  const { repos } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
+
+  // Same target selection as `loom merge`: repos touched by the run's tasks, plus any
+  // untouched repo that still has a feature branch.
+  const touchedAliases = new Set(
+    tasksFile.tasks.map((task) => task.repo ?? "default"),
+  );
+  const targets: PrTarget[] = [];
+  for (const [alias, repo] of Object.entries(repos)) {
+    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
+    if (isTouched || (await branchExists(repo.path, repo.feature_branch))) {
+      targets.push({ alias, repo });
+    }
+  }
+  if (targets.length === 0) {
+    throw new Error(
+      `Cannot open pull requests for run "${runId}": no repositories with a feature branch`,
+    );
+  }
+
+  const specContent = existsSync(paths.specPath)
+    ? readFileSync(paths.specPath, "utf-8")
+    : null;
+  const result = await executePr({
+    runId,
+    state,
+    statePath: paths.statePath,
+    targets,
+    specContent,
+    tasksFile,
+    remote,
+    draft,
+    dryRun,
+    titleOverride,
+    runner: deps.prCommandRunner,
+  });
+
+  if (result.dryRun) {
+    deps.stdout(formatPrDryRun(runId, result, draft));
+    return 0;
+  }
+
+  const rerunCommand = buildPrRerunCommand(runId, { draft, titleOverride, remote });
+  const summary = formatPrResult(runId, result, draft, rerunCommand);
+  deps.stdout(summary.text);
+  return summary.hadFailures ? 1 : 0;
+}
+
 async function handleMerge(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -3123,6 +3376,7 @@ export async function runCli(
     stderr: overrides.stderr ?? ((text: string) => process.stderr.write(text)),
     spawnDaemon: overrides.spawnDaemon ?? defaultSpawnDaemon,
     spawnPlanner: overrides.spawnPlanner ?? defaultSpawnPlanner,
+    prCommandRunner: overrides.prCommandRunner,
   };
 
   let parsed: ParsedGlobalArgs;
@@ -3166,6 +3420,8 @@ export async function runCli(
         return await handleRetry(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "merge":
         return await handleMerge(restArgs, parsed.flags, deps);
+      case "pr":
+        return await handlePr(restArgs, parsed.flags, deps);
       case "abort":
         return await handleAbort(restArgs, deps);
       case "_plan":

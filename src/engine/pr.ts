@@ -1,0 +1,881 @@
+import type { E2eGatesState, RepoTarget, StateFile, TasksFile } from "../schemas.ts";
+import { runGit, type CommandResult } from "./git.ts";
+import { writeStateAtomic } from "./runner.ts";
+
+// ============================================================================
+// Command runner (injectable for tests)
+// ============================================================================
+
+/**
+ * Executes `git` and `gh` commands on behalf of the PR engine. Tests inject a mock
+ * implementation; production code uses {@link defaultPrCommandRunner}.
+ */
+export interface PrCommandRunner {
+  runGit(args: string[], cwd: string): Promise<CommandResult>;
+  runGh(args: string[], cwd: string): Promise<CommandResult>;
+}
+
+/** Exit code reported when the `gh` binary is not installed / not on PATH. */
+export const GH_NOT_FOUND_EXIT_CODE = 127;
+
+const GH_NOT_FOUND_MESSAGE =
+  'GitHub CLI ("gh") was not found on PATH. Install it from https://cli.github.com and run "gh auth login".';
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Resolves `gh` against the live `PATH` (Bun.which otherwise caches the startup value). */
+function findGhBinary(): string | null {
+  return Bun.which("gh", { PATH: process.env.PATH ?? "" });
+}
+
+async function runGhCommand(args: string[], cwd: string): Promise<CommandResult> {
+  if (findGhBinary() === null) {
+    return { exitCode: GH_NOT_FOUND_EXIT_CODE, stdout: "", stderr: GH_NOT_FOUND_MESSAGE };
+  }
+
+  let proc;
+  try {
+    // Pass env explicitly: without it Bun resolves "gh" against the PATH captured at startup,
+    // not the live PATH that findGhBinary() just checked.
+    proc = Bun.spawn(["gh", ...args], { cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
+  } catch (error) {
+    // Bun raises ENOENT for a missing executable (raced with PATH changes) or a missing cwd.
+    const code = (error as { code?: unknown }).code;
+    if (code === "ENOENT" && findGhBinary() === null) {
+      return { exitCode: GH_NOT_FOUND_EXIT_CODE, stdout: "", stderr: GH_NOT_FOUND_MESSAGE };
+    }
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `Failed to run "gh ${args.join(" ")}" in ${cwd}: ${errorMessage(error)}`,
+    };
+  }
+
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+/**
+ * Production command runner: `git` via {@link runGit} and `gh` via `Bun.spawn`.
+ * Spawn failures are reported as non-zero results instead of thrown exceptions.
+ */
+export const defaultPrCommandRunner: PrCommandRunner = {
+  async runGit(args, cwd) {
+    try {
+      return await runGit(args, cwd);
+    } catch (error) {
+      return { exitCode: 1, stdout: "", stderr: errorMessage(error) };
+    }
+  },
+  runGh(args, cwd) {
+    return runGhCommand(args, cwd);
+  },
+};
+
+// ============================================================================
+// Types
+// ============================================================================
+
+export class PrPreflightError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PrPreflightError";
+  }
+}
+
+/** A repo participating in a PR run: its alias plus the recorded repo target. */
+export interface PrTarget {
+  alias: string;
+  repo: RepoTarget;
+}
+
+/** The tasks file shape the PR engine reads (titles, ids, and repo aliases). */
+export type PrTasksFile = Pick<TasksFile, "tasks"> | null | undefined;
+
+export interface PrPlanEntry {
+  alias: string;
+  path: string;
+  remote: string;
+  featureBranch: string;
+  baseBranch: string;
+  title: string;
+  body: string;
+  /**
+   * GitHub `HOST/OWNER/REPO` (for example `github.com/acme/api`) that the selected
+   * remote's push URL points at. The host is always spelled out, so `gh` never resolves
+   * the repository against `GH_HOST`. Every `gh` call is bound to it with `--repo`.
+   * Null when the push URL is not a recognisable GitHub remote.
+   */
+  githubRepo: string | null;
+  /** PR URL already recorded for this repo in state.json, if any. */
+  existingUrl: string | null;
+}
+
+export type RepoPrStatus = "created" | "reused" | "failed";
+
+export interface RepoPrOutcome {
+  alias: string;
+  status: RepoPrStatus;
+  /** PR URL for created/reused outcomes; null when the repo failed. */
+  url: string | null;
+  /** True when `git push -u` succeeded for this repo. */
+  pushed: boolean;
+  /** Failure reason for push or PR creation; null on success. */
+  error: string | null;
+  /** True when the PR body was updated with the related-PR links. */
+  crossLinked: boolean;
+  /** Failure reason for the cross-link `gh pr edit`; the PR URL is still kept. */
+  crossLinkError: string | null;
+}
+
+export interface PrPreflightOptions {
+  runId: string;
+  state: Pick<StateFile, "status">;
+  targets: PrTarget[];
+  remote?: string;
+  dryRun?: boolean;
+  runner?: PrCommandRunner;
+}
+
+export interface BuildPrTitleOptions {
+  runId: string;
+  specContent?: string | null;
+  tasksFile?: PrTasksFile;
+  titleOverride?: string | null;
+}
+
+export interface BuildPrBodyOptions {
+  runId: string;
+  alias: string;
+  isMultiRepo: boolean;
+  goal: string;
+  state: {
+    tasks: StateFile["tasks"];
+    e2e_gates?: E2eGatesState;
+  };
+  tasksFile: PrTasksFile;
+}
+
+export interface ExecutePrOptions {
+  runId: string;
+  state: StateFile;
+  statePath: string;
+  targets: PrTarget[];
+  specContent?: string | null;
+  tasksFile?: PrTasksFile;
+  remote?: string;
+  draft?: boolean;
+  dryRun?: boolean;
+  titleOverride?: string | null;
+  runner?: PrCommandRunner;
+  /** Clock used for `pr_created_at` (defaults to `new Date().toISOString()`). */
+  now?: () => string;
+}
+
+export interface ExecutePrResult {
+  dryRun: boolean;
+  plans: PrPlanEntry[];
+  outcomes: RepoPrOutcome[];
+  /** Every known PR URL for the run (previously recorded merged with newly opened ones). */
+  prUrls: Record<string, string>;
+  /** Single-repo convenience URL (`default` alias, else the first new URL). */
+  prUrl: string | null;
+  prCreatedAt: string | null;
+  /** True when any repo failed to push, open a PR, or cross-link. */
+  hadFailures: boolean;
+}
+
+// ============================================================================
+// Title & body generation
+// ============================================================================
+
+const RELATED_PRS_HEADING = "## Related Pull Requests";
+
+/**
+ * Derives the run goal: the first non-empty line of `spec.md` with leading markdown
+ * heading markers stripped, else the single task's title, else the run ID.
+ */
+export function extractRunGoal(
+  runId: string,
+  specContent: string | null | undefined,
+  tasksFile: PrTasksFile,
+): string {
+  const firstLine = (specContent ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine !== undefined) {
+    const goal = firstLine.replace(/^#+\s*/, "").trim();
+    if (goal.length > 0) {
+      return goal;
+    }
+  }
+
+  const tasks = tasksFile?.tasks ?? [];
+  if (tasks.length === 1) {
+    const title = tasks[0]?.title.trim() ?? "";
+    if (title.length > 0) {
+      return title;
+    }
+  }
+
+  return runId;
+}
+
+/** Uses the trimmed `titleOverride` when non-empty, otherwise the run goal. */
+export function buildPrTitle(options: BuildPrTitleOptions): string {
+  const override = options.titleOverride?.trim();
+  if (override !== undefined && override.length > 0) {
+    return override;
+  }
+  return extractRunGoal(options.runId, options.specContent, options.tasksFile);
+}
+
+function escapeTableCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+/**
+ * Builds the markdown PR body for one repo: run ID and goal, the tasks that target
+ * that repo (with status and commit SHA), and the repo's E2E gate status.
+ */
+export function buildPrBody(options: BuildPrBodyOptions): string {
+  const { runId, alias, isMultiRepo, goal, state, tasksFile } = options;
+  const lines: string[] = [];
+
+  lines.push(`**Run ID:** \`${runId}\``);
+  if (isMultiRepo) {
+    lines.push(`**Repository:** \`${alias}\``);
+  }
+
+  lines.push("", "## Goal", "", goal);
+
+  const repoTasks = (tasksFile?.tasks ?? []).filter(
+    (task) => (task.repo ?? "default") === alias,
+  );
+  lines.push("", "## Tasks", "");
+  if (repoTasks.length === 0) {
+    lines.push("No tasks target this repository.");
+  } else {
+    lines.push("| Task | Title | Status | Commit |", "| --- | --- | --- | --- |");
+    for (const task of repoTasks) {
+      const taskState = state.tasks[task.id];
+      const status = taskState?.status ?? "pending";
+      const commit = taskState?.commit_sha ? `\`${taskState.commit_sha}\`` : "n/a";
+      lines.push(
+        `| \`${escapeTableCell(task.id)}\` | ${escapeTableCell(task.title)} | ${status} | ${commit} |`,
+      );
+    }
+  }
+
+  const gate = state.e2e_gates?.repos?.[alias] ?? state.e2e_gates;
+  lines.push("", "## E2E Gates", "");
+  if (gate === undefined) {
+    lines.push("No E2E gate status recorded.");
+  } else {
+    lines.push(`**Status:** ${gate.status}`);
+    if (gate.results.length > 0) {
+      lines.push("");
+      for (const result of gate.results) {
+        lines.push(`- \`${result.command}\` (exit code ${result.exit_code})`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/** Matches the `## Related Pull Requests` heading line. */
+const RELATED_PRS_HEADING_LINE = /^## Related Pull Requests\s*$/;
+
+/**
+ * Marks the block of related-PR links this module generates. Only lines between a start
+ * marker and the next end marker are ever replaced; links outside the markers are
+ * hand-written and are never touched.
+ */
+const RELATED_PRS_START = "<!-- loom:related-prs:start -->";
+const RELATED_PRS_END = "<!-- loom:related-prs:end -->";
+
+/**
+ * Finds the first valid marker pair: a start line followed by an end line with no other
+ * start line in between (a stray earlier start is superseded). Returns line indices, or
+ * null when there is no valid pair. Lines are compared trimmed, so CRLF endings match.
+ */
+function findRelatedPrsMarkers(lines: readonly string[]): { start: number; end: number } | null {
+  let open: number | null = null;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (line === RELATED_PRS_START) {
+      open = index;
+    } else if (line === RELATED_PRS_END && open !== null) {
+      return { start: open, end: index };
+    }
+  }
+  return null;
+}
+
+/**
+ * Writes the `## Related Pull Requests` section linking every other repo alias in `prUrls`
+ * (excluding `currentAlias`), inside {@link RELATED_PRS_START} / {@link RELATED_PRS_END}
+ * markers. Returns `body` unchanged when there is nothing to link.
+ *
+ * - With a valid marker pair, only the lines from the start marker through the end marker
+ *   are replaced. Everything outside the markers is kept as written.
+ * - Without one, no existing line is ever deleted. If a heading already exists, the marked
+ *   block is inserted directly beneath it (no duplicate heading). Otherwise the heading and
+ *   the marked block are appended to `body`.
+ *
+ * Repeated calls are idempotent: the second call finds the markers and rewrites the same block.
+ */
+export function appendRelatedPrsSection(
+  body: string,
+  currentAlias: string,
+  prUrls: Record<string, string>,
+): string {
+  const related = Object.entries(prUrls).filter(
+    ([alias, url]) => alias !== currentAlias && url.trim().length > 0,
+  );
+  if (related.length === 0) {
+    return body;
+  }
+
+  const block = [
+    RELATED_PRS_START,
+    ...related.map(([alias, url]) => `- **${alias}**: ${url}`),
+    RELATED_PRS_END,
+  ];
+
+  const lines = body.split("\n");
+
+  const markers = findRelatedPrsMarkers(lines);
+  if (markers !== null) {
+    return [
+      ...lines.slice(0, markers.start),
+      ...block,
+      ...lines.slice(markers.end + 1),
+    ].join("\n");
+  }
+
+  const heading = lines.findIndex((line) => RELATED_PRS_HEADING_LINE.test(line));
+  if (heading === -1) {
+    const base = body.trimEnd();
+    const section = [RELATED_PRS_HEADING, "", ...block].join("\n");
+    return base.length > 0 ? `${base}\n\n${section}` : section;
+  }
+
+  // Insert beneath the existing heading. Blank lines that followed it are dropped, and
+  // one blank line separates the block from the content below. Nothing else is removed.
+  const rest = lines.slice(heading + 1);
+  const firstContent = rest.findIndex((line) => line.trim() !== "");
+  const after = firstContent === -1 ? [] : rest.slice(firstContent);
+  const gap = after.length > 0 ? [""] : [];
+  return [...lines.slice(0, heading + 1), "", ...block, ...gap, ...after].join("\n");
+}
+
+function cleanUrlCandidate(raw: string): string {
+  return raw.replace(/[)\].,;:]+$/, "");
+}
+
+/**
+ * Extracts the PR URL from `gh` stdout/stderr, preferring a GitHub `/pull/<n>` URL.
+ * Returns `null` when no `http(s)://` URL is present.
+ */
+export function extractPrUrlFromOutput(output: string): string | null {
+  const urls = (output.match(/https?:\/\/[^\s"'<>]+/g) ?? []).map(cleanUrlCandidate);
+  return urls.find((url) => /\/pull\/\d+/.test(url)) ?? urls[0] ?? null;
+}
+
+/**
+ * Like {@link extractPrUrlFromOutput} but only accepts a real pull request URL
+ * (`.../pull/<n>`). Documentation, release, or issue links never match, so callers
+ * fall back to a `gh pr view` lookup instead of persisting an unrelated link.
+ */
+export function extractPullRequestUrl(output: string): string | null {
+  const urls = (output.match(/https?:\/\/[^\s"'<>]+/g) ?? []).map(cleanUrlCandidate);
+  return urls.find((url) => /\/pull\/\d+(?:[/?#]|$)/.test(url)) ?? null;
+}
+
+/**
+ * Hosts that all name github.com. `ssh.github.com:443` is GitHub's SSH-over-443 endpoint,
+ * so `gh` must still be bound to plain `github.com`.
+ */
+const GITHUB_DOTCOM_HOSTS = new Set(["github.com", "www.github.com", "ssh.github.com"]);
+
+/**
+ * Parses a git remote URL into the GitHub repository it points at, always as
+ * `HOST/OWNER/REPO` (for example `github.com/acme/api` or `ghe.example.com/acme/api`).
+ * Host aliases such as `ssh.github.com` or `www.github.com` resolve to `github.com`.
+ * Returns `null` for local paths and anything else that is not
+ * `scheme://[user@]host/owner/repo` or `[user@]host:owner/repo`.
+ */
+export function parseGitHubRepoSlug(remoteUrl: string): string | null {
+  const url = remoteUrl.trim();
+  if (url.length === 0) {
+    return null;
+  }
+
+  let host: string | null = null;
+  let path: string | null = null;
+
+  const schemeMatch = /^(?:https?|ssh|git):\/\/(?:[^@/]+@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(url);
+  if (schemeMatch) {
+    host = schemeMatch[1] ?? null;
+    path = schemeMatch[2] ?? null;
+  } else {
+    // scp-like syntax: [user@]host:owner/repo(.git)
+    const scpMatch = /^(?:[^@/]+@)?([^/:]+):(?!\/)(.+)$/.exec(url);
+    if (scpMatch) {
+      host = scpMatch[1] ?? null;
+      path = scpMatch[2] ?? null;
+    }
+  }
+
+  if (host === null || path === null) {
+    return null;
+  }
+
+  const segments = path.replace(/\/+$/, "").replace(/\.git$/, "").split("/");
+  if (segments.length !== 2 || segments.some((segment) => segment.length === 0)) {
+    return null;
+  }
+
+  const [owner, repo] = segments as [string, string];
+  const normalizedHost = host.toLowerCase().replace(/\.$/, "");
+  if (GITHUB_DOTCOM_HOSTS.has(normalizedHost)) {
+    return `github.com/${owner}/${repo}`;
+  }
+  // GitHub Enterprise Cloud data-residency SSH-over-443 host: ssh.<sub>.ghe.com -> <sub>.ghe.com
+  const gheSshMatch = /^ssh\.([^.]+\.ghe\.com)$/.exec(normalizedHost);
+  const resolvedHost = gheSshMatch?.[1] ?? normalizedHost;
+  return `${resolvedHost}/${owner}/${repo}`;
+}
+
+// ============================================================================
+// Pre-flight checks
+// ============================================================================
+
+/**
+ * Replaces `user:secret@` credentials in URLs embedded in `text` with `***@`, so tokens
+ * that git or gh echo back are not written to terminal or CI logs.
+ */
+function redactCredentials(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1***@");
+}
+
+/** The GitHub host of a `HOST/OWNER/REPO` slug. */
+function ghHostOfSlug(slug: string): string {
+  return slug.split("/")[0]!;
+}
+
+/**
+ * Verifies `gh` is installed and logged in to `host`. Authentication is per host: a login to
+ * github.com does not cover a GitHub Enterprise host, so every host a run pushes to is checked.
+ */
+async function assertGhAuthenticated(
+  runner: PrCommandRunner,
+  host: string,
+  cwd: string,
+): Promise<void> {
+  const res = await runner.runGh(["auth", "status", "--hostname", host], cwd);
+  if (res.exitCode !== 0) {
+    const detail = redactCredentials((res.stderr || res.stdout).trim());
+    throw new PrPreflightError(
+      `GitHub CLI is not installed or not authenticated for "${host}" ("gh auth status --hostname ${host}" exited ${res.exitCode}). ` +
+        `Install gh and run "gh auth login --hostname ${host}"; no branches were pushed.` +
+        (detail ? `\n${detail}` : ""),
+    );
+  }
+}
+
+/**
+ * Resolves the URL `git push <remote>` sends to. `remote.<name>.pushurl` overrides the
+ * fetch URL, so PR commands must target the repository behind this URL. Returns null
+ * when the remote cannot be resolved.
+ */
+async function resolvePushUrl(
+  runner: PrCommandRunner,
+  remote: string,
+  cwd: string,
+): Promise<string | null> {
+  const res = await runner.runGit(["remote", "get-url", "--push", remote], cwd);
+  return res.exitCode === 0 ? res.stdout.trim() : null;
+}
+
+/**
+ * Validates that a run can open pull requests. Throws {@link PrPreflightError} when:
+ * the run is not `completed`, there are no targets, any target lacks a local feature
+ * branch, the remote, or a GitHub push URL that `gh` can bind to (the last check is skipped
+ * for dry runs), or `gh` is missing or not logged in to a GitHub host the run pushes to
+ * (the auth check is skipped for dry runs; it runs once per host, against the host of each
+ * target's push URL). Every target is checked before the function returns, so nothing is
+ * pushed on failure.
+ */
+export async function runPrPreflight(options: PrPreflightOptions): Promise<void> {
+  const {
+    runId,
+    state,
+    targets,
+    remote = "origin",
+    dryRun = false,
+    runner = defaultPrCommandRunner,
+  } = options;
+
+  if (state.status !== "completed") {
+    throw new PrPreflightError(
+      `Cannot open pull requests for run "${runId}": status is "${state.status}" (must be "completed")`,
+    );
+  }
+
+  if (targets.length === 0) {
+    throw new PrPreflightError(
+      `Cannot open pull requests for run "${runId}": no target repositories were found`,
+    );
+  }
+
+  const issues: string[] = [];
+  // GitHub host -> a repo path to run `gh auth status` from, for each host the run pushes to.
+  const ghHosts = new Map<string, string>();
+  for (const { alias, repo } of targets) {
+    const branchRes = await runner.runGit(
+      ["show-ref", "--verify", "--quiet", `refs/heads/${repo.feature_branch}`],
+      repo.path,
+    );
+    if (branchRes.exitCode !== 0) {
+      issues.push(
+        `repository "${alias}": feature branch "${repo.feature_branch}" does not exist locally in ${repo.path}`,
+      );
+    }
+
+    const remoteRes = await runner.runGit(["remote", "get-url", remote], repo.path);
+    if (remoteRes.exitCode !== 0) {
+      issues.push(
+        `repository "${alias}": git remote "${remote}" is not configured in ${repo.path}`,
+      );
+    } else if (!dryRun) {
+      // The PR must live in the repository `git push` actually writes to (pushurl).
+      const pushUrl = await resolvePushUrl(runner, remote, repo.path);
+      const slug = pushUrl === null ? null : parseGitHubRepoSlug(pushUrl);
+      if (slug === null) {
+        // The push URL is deliberately not echoed: it may embed a username and token.
+        issues.push(
+          `repository "${alias}": git remote "${remote}" is not a GitHub remote, so gh cannot open a pull request for it (inspect it with "git -C ${repo.path} remote get-url --push ${remote}")`,
+        );
+      } else if (!ghHosts.has(ghHostOfSlug(slug))) {
+        ghHosts.set(ghHostOfSlug(slug), repo.path);
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    throw new PrPreflightError(
+      `Cannot open pull requests for run "${runId}": pre-flight checks failed; no branches were pushed:\n` +
+        issues.map((issue) => `  - ${issue}`).join("\n"),
+    );
+  }
+
+  // Every host is checked before returning, so no push runs unless all of them are logged in.
+  for (const [host, cwd] of ghHosts) {
+    await assertGhAuthenticated(runner, host, cwd);
+  }
+}
+
+// ============================================================================
+// Execution
+// ============================================================================
+
+function describeFailure(res: CommandResult): string {
+  const detail = redactCredentials((res.stderr || res.stdout).trim());
+  return `exit ${res.exitCode}${detail ? `: ${detail}` : ""}`;
+}
+
+/** Arguments that bind a `gh pr` command to the repo the selected remote points at. */
+function repoArgs(plan: PrPlanEntry): string[] {
+  return plan.githubRepo === null ? [] : ["--repo", plan.githubRepo];
+}
+
+/** Returns the URL of the open PR for `featureBranch` in the bound repo, or null. */
+async function lookupPrUrl(runner: PrCommandRunner, plan: PrPlanEntry): Promise<string | null> {
+  const res = await runner.runGh(
+    ["pr", "view", plan.featureBranch, ...repoArgs(plan), "--json", "url"],
+    plan.path,
+  );
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(res.stdout) as { url?: unknown };
+    if (typeof parsed.url === "string" && parsed.url.trim().length > 0) {
+      return parsed.url.trim();
+    }
+  } catch {
+    // Non-JSON output: treat as no PR found.
+  }
+  return null;
+}
+
+/** Reads the current body of an existing PR so cross-linking can preserve it. */
+async function readPrBody(
+  runner: PrCommandRunner,
+  url: string,
+  cwd: string,
+): Promise<{ body: string; error: null } | { body: null; error: string }> {
+  const res = await runner.runGh(["pr", "view", url, "--json", "body"], cwd);
+  if (res.exitCode !== 0) {
+    return {
+      body: null,
+      error: `could not read the existing PR body before cross-linking (${describeFailure(res)})`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout) as { body?: unknown };
+    return { body: typeof parsed.body === "string" ? parsed.body : "", error: null };
+  } catch {
+    return {
+      body: null,
+      error: `could not parse the existing PR body before cross-linking: ${res.stdout.trim()}`,
+    };
+  }
+}
+
+function emptyOutcome(alias: string): RepoPrOutcome {
+  return {
+    alias,
+    status: "failed",
+    url: null,
+    pushed: false,
+    error: null,
+    crossLinked: false,
+    crossLinkError: null,
+  };
+}
+
+/** Pushes one repo's branch and opens (or reuses) its PR. Never throws for command failures. */
+async function openPrForRepo(
+  plan: PrPlanEntry,
+  draft: boolean,
+  runner: PrCommandRunner,
+): Promise<RepoPrOutcome> {
+  const outcome = emptyOutcome(plan.alias);
+
+  if (plan.githubRepo === null) {
+    return {
+      ...outcome,
+      error: `cannot open a pull request: remote "${plan.remote}" is not a GitHub remote`,
+    };
+  }
+
+  const pushRes = await runner.runGit(
+    ["push", "-u", plan.remote, plan.featureBranch],
+    plan.path,
+  );
+  if (pushRes.exitCode !== 0) {
+    return {
+      ...outcome,
+      error: `git push -u ${plan.remote} ${plan.featureBranch} failed (${describeFailure(pushRes)})`,
+    };
+  }
+  outcome.pushed = true;
+
+  const reuse = (url: string): RepoPrOutcome => ({ ...outcome, status: "reused", url });
+
+  if (plan.existingUrl !== null) {
+    return reuse(plan.existingUrl);
+  }
+
+  const existing = await lookupPrUrl(runner, plan);
+  if (existing !== null) {
+    return reuse(existing);
+  }
+
+  const createArgs = [
+    "pr",
+    "create",
+    ...repoArgs(plan),
+    "--base",
+    plan.baseBranch,
+    "--head",
+    plan.featureBranch,
+    "--title",
+    plan.title,
+    "--body",
+    plan.body,
+  ];
+  if (draft) {
+    createArgs.push("--draft");
+  }
+
+  const createRes = await runner.runGh(createArgs, plan.path);
+  if (createRes.exitCode === 0) {
+    const url = extractPullRequestUrl(createRes.stdout) ?? (await lookupPrUrl(runner, plan));
+    if (url !== null) {
+      return { ...outcome, status: "created", url };
+    }
+    return {
+      ...outcome,
+      error: `gh pr create succeeded but reported no PR URL for "${plan.featureBranch}"`,
+    };
+  }
+
+  const combined = `${createRes.stdout}\n${createRes.stderr}`;
+  if (/already exists/i.test(combined)) {
+    const url = extractPullRequestUrl(combined) ?? (await lookupPrUrl(runner, plan));
+    if (url !== null) {
+      return reuse(url);
+    }
+  }
+
+  return {
+    ...outcome,
+    error: `gh pr create failed (${describeFailure(createRes)})`,
+  };
+}
+
+/**
+ * Pushes each target repo's feature branch and opens (or reuses) its pull request, then
+ * cross-links PRs for multi-repo runs and persists the PR URLs to `statePath`.
+ *
+ * Runs {@link runPrPreflight} first. With `dryRun`, returns the planned entries without
+ * pushing, calling `gh`, or writing state. Per-repo push/PR failures are recorded as
+ * `failed` outcomes and do not stop other repos; URLs that succeeded are still persisted.
+ */
+export async function executePr(options: ExecutePrOptions): Promise<ExecutePrResult> {
+  const {
+    runId,
+    state,
+    statePath,
+    targets,
+    specContent,
+    tasksFile = null,
+    remote = "origin",
+    draft = false,
+    dryRun = false,
+    titleOverride,
+    runner = defaultPrCommandRunner,
+    now = () => new Date().toISOString(),
+  } = options;
+
+  await runPrPreflight({ runId, state, targets, remote, dryRun, runner });
+
+  const isMultiRepo = Object.keys(state.repos ?? {}).length > 1 || targets.length > 1;
+  const goal = extractRunGoal(runId, specContent, tasksFile);
+  const title = buildPrTitle({ runId, specContent, tasksFile, titleOverride });
+  const recordedUrls: Record<string, string> = { ...(state.pr_urls ?? {}) };
+
+  const plans: PrPlanEntry[] = [];
+  for (const { alias, repo } of targets) {
+    // Bind gh to the push destination, which is where the branch (and so the PR head) lives.
+    const pushUrl = await resolvePushUrl(runner, remote, repo.path);
+    plans.push({
+      alias,
+      path: repo.path,
+      remote,
+      featureBranch: repo.feature_branch,
+      baseBranch: repo.base_branch,
+      title,
+      body: buildPrBody({ runId, alias, isMultiRepo, goal, state, tasksFile }),
+      githubRepo: pushUrl === null ? null : parseGitHubRepoSlug(pushUrl),
+      // The legacy single-repo `pr_url` only describes the run's one PR; never reuse it
+      // for a multi-repo run, where it could belong to a different repository.
+      existingUrl: recordedUrls[alias] ?? (isMultiRepo ? null : (state.pr_url ?? null)),
+    });
+  }
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      plans,
+      outcomes: [],
+      prUrls: recordedUrls,
+      prUrl: state.pr_url ?? null,
+      prCreatedAt: state.pr_created_at ?? null,
+      hadFailures: false,
+    };
+  }
+
+  const outcomes: RepoPrOutcome[] = [];
+  for (const plan of plans) {
+    outcomes.push(await openPrForRepo(plan, draft, runner));
+  }
+
+  const newUrls: Record<string, string> = {};
+  for (const outcome of outcomes) {
+    if (outcome.url !== null) {
+      newUrls[outcome.alias] = outcome.url;
+    }
+  }
+  const succeeded = outcomes.filter((outcome) => outcome.url !== null);
+
+  const prUrls = { ...recordedUrls, ...newUrls };
+  const prUrl = prUrls["default"] ?? succeeded[0]?.url ?? state.pr_url ?? null;
+  let prCreatedAt = state.pr_created_at ?? null;
+
+  if (succeeded.length > 0) {
+    prCreatedAt = state.pr_created_at ?? now();
+    try {
+      writeStateAtomic(statePath, {
+        ...state,
+        pr_url: prUrl,
+        pr_urls: prUrls,
+        pr_created_at: prCreatedAt,
+      });
+    } catch (error) {
+      const recorded = succeeded
+        .map((outcome) => `${outcome.alias} (${outcome.url})`)
+        .join(", ");
+      throw new Error(
+        `Pull requests were opened for run "${runId}": ${recorded}, but state.json could not be updated at ${statePath}: ${errorMessage(error)}. Record these URLs manually.`,
+      );
+    }
+  }
+
+  // Cross-link only once every PR is known: this run's successes plus earlier recorded URLs.
+  if (Object.keys(prUrls).length >= 2) {
+    for (const outcome of succeeded) {
+      const plan = plans.find((entry) => entry.alias === outcome.alias);
+      const url = outcome.url;
+      if (plan === undefined || url === null) {
+        continue;
+      }
+
+      // A freshly created PR carries the generated body. A reused PR may hold manual
+      // edits, so its current body is read and only the related-PR section is changed.
+      let currentBody: string;
+      if (outcome.status === "created") {
+        currentBody = plan.body;
+      } else {
+        const existing = await readPrBody(runner, url, plan.path);
+        if (existing.body === null) {
+          outcome.crossLinkError = existing.error;
+          continue;
+        }
+        currentBody = existing.body;
+      }
+
+      const body = appendRelatedPrsSection(currentBody, outcome.alias, prUrls);
+      const editRes = await runner.runGh(["pr", "edit", url, "--body", body], plan.path);
+      if (editRes.exitCode === 0) {
+        outcome.crossLinked = true;
+      } else {
+        outcome.crossLinkError = `gh pr edit failed (${describeFailure(editRes)})`;
+      }
+    }
+  }
+
+  return {
+    dryRun: false,
+    plans,
+    outcomes,
+    prUrls,
+    prUrl,
+    prCreatedAt,
+    hadFailures: outcomes.some(
+      (outcome) => outcome.status === "failed" || outcome.crossLinkError !== null,
+    ),
+  };
+}

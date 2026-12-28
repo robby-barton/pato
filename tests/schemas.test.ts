@@ -374,3 +374,64 @@ describe("per-role thinking config", () => {
     ).toBe(false);
   });
 });
+
+describe("StateFileSchema PR metadata fields", () => {
+  test("legacy state without PR fields parses with PR fields undefined", () => {
+    const parsed = RunStateSchema.parse({ ...baseState });
+    expect(parsed.pr_url).toBeUndefined();
+    expect(parsed.pr_urls).toBeUndefined();
+    expect(parsed.pr_created_at).toBeUndefined();
+  });
+
+  test("single-repo state preserves pr_url and pr_created_at", () => {
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      pr_url: "https://github.com/acme/api/pull/12",
+      pr_created_at: "2026-01-01T00:00:03.000Z",
+    });
+    expect(parsed.pr_url).toBe("https://github.com/acme/api/pull/12");
+    expect(parsed.pr_created_at).toBe("2026-01-01T00:00:03.000Z");
+    expect(parsed.pr_urls).toBeUndefined();
+  });
+
+  test("multi-repo state preserves pr_urls", () => {
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      pr_urls: {
+        api: "https://github.com/acme/api/pull/12",
+        web: "https://github.com/acme/web/pull/34",
+      },
+      pr_created_at: "2026-01-01T00:00:03.000Z",
+    });
+    expect(parsed.pr_urls).toEqual({
+      api: "https://github.com/acme/api/pull/12",
+      web: "https://github.com/acme/web/pull/34",
+    });
+    expect(parsed.pr_created_at).toBe("2026-01-01T00:00:03.000Z");
+  });
+
+  test("accepts explicit null for pr_url and pr_created_at", () => {
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      pr_url: null,
+      pr_created_at: null,
+    });
+    expect(parsed.pr_url).toBeNull();
+    expect(parsed.pr_created_at).toBeNull();
+  });
+
+  test("rejects empty repo alias and empty URL in pr_urls", () => {
+    expect(
+      StateFileSchema.safeParse({
+        ...baseState,
+        pr_urls: { "": "https://github.com/acme/api/pull/12" },
+      }).success,
+    ).toBe(false);
+    expect(
+      StateFileSchema.safeParse({
+        ...baseState,
+        pr_urls: { api: "" },
+      }).success,
+    ).toBe(false);
+  });
+});
