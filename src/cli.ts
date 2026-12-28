@@ -670,6 +670,16 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     : repoRoot !== undefined
       ? [`Repo:      ${repoRoot}`]
       : [];
+  const planLog =
+    typeof state.plan_log === "string" && state.plan_log.length > 0
+      ? state.plan_log
+      : null;
+  const planLogHeader =
+    planLog !== null
+      ? `Plan Log:  ${planLog}`
+      : state.status === "planning_failed"
+        ? "Plan Log:  (not recorded)"
+        : null;
   const lines: string[] = [
     `Run:       ${state.run_id}`,
     ...repoHeaderLines,
@@ -678,13 +688,33 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
     `Daemon:    ${daemonLabel}`,
+    ...(planLogHeader !== null ? [planLogHeader] : []),
     `Started:   ${state.started_at}`,
     `Updated:   ${state.updated_at}`,
     "",
   ];
 
   const entries = Object.entries(state.tasks);
-  if (entries.length === 0) {
+  if (state.status === "planning") {
+    lines.push("Planning is in progress.");
+    lines.push(
+      state.pid === null
+        ? "Planner:   none"
+        : pidAlive
+          ? `Planner:   alive (pid ${state.pid})`
+          : `Planner:   exited (stale pid ${state.pid})`,
+    );
+    if (state.pid !== null && !pidAlive) {
+      lines.push(
+        "Warning: the planner process exited unexpectedly; planning may have been interrupted.",
+      );
+    }
+  } else if (state.status === "planning_failed") {
+    lines.push("Planning failed.");
+    lines.push(
+      `Planning Error: ${state.planning_error ?? state.error ?? "Unknown planning error"}`,
+    );
+  } else if (entries.length === 0) {
     lines.push("(no tasks)");
   } else {
     const rows = entries.map(([id, taskState]) => ({
@@ -753,6 +783,13 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     lines.push(errorBlocks.join("\n\n"));
   }
 
+  if (state.status === "awaiting_approval") {
+    lines.push("");
+    lines.push("Next steps:");
+    lines.push(`  loom show ${state.run_id}      View the generated plan`);
+    lines.push(`  loom approve ${state.run_id}   Approve the plan and start execution`);
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -789,11 +826,12 @@ export function getUsageText(): string {
     "Usage: loom <command> [options]",
     "",
     "Commands:",
-    '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...]   Generate a task DAG and plan.md',
+    '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]   Generate a task DAG and plan.md',
     '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
     "  approve <run-id> [--foreground]                     Approve plan and start daemon",
     "  list [--here] [--json]                              List all runs (newest first)",
     "  status [<run-id>] [--json]                          Show run & task statuses",
+    "  show <run-id>                                       Print the generated plan.md for a run",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
     "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
@@ -1577,6 +1615,65 @@ function handleStatus(
   return 0;
 }
 
+export function handleShow(
+  args: string[],
+  deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+): number {
+  const runId = args[0];
+  if (!runId) {
+    throw new Error("Usage: loom show <run-id>");
+  }
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
+  const state = readStateFile(paths.statePath);
+
+  if (state.status === "planning") {
+    const lines = [
+      `Planning is still in progress for run "${runId}" (status: planning).`,
+    ];
+    if (state.pid !== null) {
+      const liveness = isPidAlive(state.pid)
+        ? `alive (pid ${state.pid})`
+        : `exited (stale pid ${state.pid})`;
+      lines.push(`Planner:   ${liveness}`);
+    }
+    if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
+      lines.push(`Plan Log:  ${state.plan_log}`);
+    }
+    lines.push(`Check progress with: loom status ${runId}`);
+    deps.stdout(`${lines.join("\n")}\n`);
+    return 0;
+  }
+
+  if (state.status === "planning_failed") {
+    const planningError =
+      state.planning_error ?? state.error ?? "Unknown planning error";
+    const lines = [
+      `Planning failed for run "${runId}" (status: planning_failed).`,
+      `Planning Error: ${planningError}`,
+    ];
+    if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
+      lines.push(`Plan Log:  ${state.plan_log}`);
+    }
+    deps.stderr(`${lines.join("\n")}\n`);
+    return 1;
+  }
+
+  if (!existsSync(paths.planPath)) {
+    throw new Error(
+      `Plan file not found for run "${runId}" (status "${state.status}"): ${paths.planPath}`,
+    );
+  }
+
+  deps.stdout(readFileSync(paths.planPath, "utf-8"));
+  return 0;
+}
+
 async function handleResume(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -1600,6 +1697,11 @@ async function handleResume(
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
+  }
+  if (state.status === "planning" || state.status === "planning_failed") {
+    throw new Error(
+      `Cannot resume run "${runId}": status is "${state.status}" (planning must complete before resuming)`,
+    );
   }
 
   const rawTasksJson = JSON.parse(
@@ -1749,6 +1851,11 @@ async function handleRetry(
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
+  }
+  if (state.status === "planning" || state.status === "planning_failed") {
+    throw new Error(
+      `Cannot retry run "${runId}": status is "${state.status}" (planning must complete before retrying)`,
+    );
   }
 
   const rawTasksJson = JSON.parse(
@@ -2679,6 +2786,8 @@ export async function runCli(
         return await handleList(parsed.flags, deps);
       case "status":
         return handleStatus(restArgs, parsed.flags, deps);
+      case "show":
+        return handleShow(restArgs, deps);
       case "resume":
         return await handleResume(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "retry":
