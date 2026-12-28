@@ -273,6 +273,61 @@ describe("loom merge", () => {
     };
     expect(payload.merged_at).toBe(state.merged_at);
     expect(payload.merge_commit).toBe(headSha);
+
+    // Display-only: the merged status is derived for human output and never persisted.
+    const statusDisplayIo = createIoCapture();
+    expect(
+      await runCli(["status", runId], {
+        cwd: repoRoot,
+        stdout: statusDisplayIo.stdout,
+        stderr: statusDisplayIo.stderr,
+      }),
+    ).toBe(0);
+    expect(statusDisplayIo.getOut()).toContain("Status:    merged\n");
+    expect(statusDisplayIo.getOut()).not.toContain("Status:    completed");
+
+    const statusRawIo = createIoCapture();
+    expect(
+      await runCli(["status", runId, "--json"], {
+        cwd: repoRoot,
+        stdout: statusRawIo.stdout,
+        stderr: statusRawIo.stderr,
+      }),
+    ).toBe(0);
+    expect(JSON.parse(statusRawIo.getOut()).status).toBe("completed");
+
+    const listIo = createIoCapture();
+    expect(
+      await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr }),
+    ).toBe(0);
+    expect(listIo.getErr()).toBe("");
+    const listRow = listIo
+      .getOut()
+      .trimEnd()
+      .split("\n")
+      .slice(2)
+      .map((line) => line.trimEnd().split(/\s{2,}/))
+      .find((cols) => cols[0] === runId);
+    expect(listRow).toBeDefined();
+    expect(listRow![2]).toBe("merged");
+
+    const listJsonIo = createIoCapture();
+    expect(
+      await runCli(["list", "--json"], {
+        cwd: repoRoot,
+        stdout: listJsonIo.stdout,
+        stderr: listJsonIo.stderr,
+      }),
+    ).toBe(0);
+    const listPayload = JSON.parse(listJsonIo.getOut()) as Array<{ run_id: string; status: string }>;
+    expect(listPayload.find((r) => r.run_id === runId)?.status).toBe("completed");
+
+    const rawState = JSON.parse(readFileSync(statePath, "utf-8")) as {
+      status: string;
+      merged_at: string | null;
+    };
+    expect(rawState.status).toBe("completed");
+    expect(rawState.merged_at).toBe(state.merged_at);
   });
 
   test("--squash merge creates a single-parent commit, deletes feature branch with -D, and updates state", async () => {

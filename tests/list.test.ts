@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -10,14 +11,22 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
+  formatRunStatus,
   formatRunsTable,
+  formatStatusTable,
   listRuns,
   runCli,
   type RunSummary,
 } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import { writeStateAtomic } from "../src/engine/runner.ts";
-import type { RunStatus, StateFileInput } from "../src/schemas.ts";
+import {
+  RunStatusSchema,
+  StateFileSchema,
+  type RunStatus,
+  type StateFile,
+  type StateFileInput,
+} from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
@@ -67,6 +76,7 @@ interface WriteRunOptions {
   runId?: string;
   repoRoot?: string;
   tasksRepoRoot?: string;
+  mergedAt?: string | null;
 }
 
 function writeRunState(
@@ -84,9 +94,18 @@ function writeRunState(
     updated_at: opts.startedAt,
     tasks: {},
     ...(opts.repoRoot !== undefined ? { repo_root: opts.repoRoot } : {}),
+    ...(opts.mergedAt !== undefined ? { merged_at: opts.mergedAt } : {}),
   };
   const statePath = join(runDir, "state.json");
   writeStateAtomic(statePath, state);
+
+  // The schema fills in merged_at: null on write, so an omitted field must be
+  // stripped from the raw file to reproduce a legacy state.json without it.
+  if (opts.mergedAt === undefined) {
+    const raw = JSON.parse(readFileSync(statePath, "utf-8")) as Record<string, unknown>;
+    delete raw.merged_at;
+    writeFileSync(statePath, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+  }
 
   if (opts.tasksRepoRoot !== undefined) {
     writeFileSync(
@@ -847,5 +866,326 @@ describe("loom list CLI command", () => {
     expect(code).toBe(0);
     expect(io.getOut()).toContain("Usage: loom");
     expect(io.getOut()).toMatch(/^\s*list \[--here\] \[--json\]/m);
+  });
+});
+
+const MERGED_AT = "2026-12-29T10:00:00.000Z";
+
+describe("formatRunStatus", () => {
+  test("returns 'merged' for completed runs with a non-null merged_at", () => {
+    expect(formatRunStatus({ status: "completed", merged_at: MERGED_AT })).toBe("merged");
+  });
+
+  test("returns 'completed' for completed runs with merged_at null or omitted", () => {
+    expect(formatRunStatus({ status: "completed", merged_at: null })).toBe("completed");
+    expect(formatRunStatus({ status: "completed" })).toBe("completed");
+    expect(formatRunStatus({ status: "completed", merged_at: undefined })).toBe("completed");
+  });
+
+  const NON_COMPLETED_STATUSES = RunStatusSchema.options.filter((s) => s !== "completed");
+
+  test.each(NON_COMPLETED_STATUSES)("returns '%s' unchanged even when merged_at is set", (status) => {
+    expect(formatRunStatus({ status, merged_at: MERGED_AT })).toBe(status);
+    expect(formatRunStatus({ status, merged_at: null })).toBe(status);
+    expect(formatRunStatus({ status })).toBe(status);
+  });
+});
+
+describe("merged display status", () => {
+  test("listRuns keeps raw status and exposes merged_at only when recorded", () => {
+    const repo = createTempDir("loom-merged-repo-");
+    writeRunState(runsDir, "run-merged", {
+      status: "completed",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      repoRoot: repo,
+      mergedAt: MERGED_AT,
+    });
+    writeRunState(runsDir, "run-unmerged", {
+      status: "completed",
+      startedAt: "2026-12-28T00:00:00.000Z",
+      repoRoot: repo,
+    });
+
+    const runs = listRuns(runsDir);
+    const byId = new Map(runs.map((r) => [r.run_id, r]));
+    expect(byId.get("run-merged")?.status).toBe("completed");
+    expect(byId.get("run-merged")?.merged_at).toBe(MERGED_AT);
+    expect(byId.get("run-unmerged")?.status).toBe("completed");
+    expect("merged_at" in byId.get("run-unmerged")!).toBe(false);
+  });
+
+  test("formatRunsTable shows 'merged' in the STATUS column with aligned columns", () => {
+    const runs: RunSummary[] = [
+      {
+        run_id: "run-merged",
+        repo: "repo",
+        status: "completed",
+        started_at: "2026-12-29T00:00:00.000Z",
+        merged_at: MERGED_AT,
+      },
+      {
+        run_id: "run-completed",
+        repo: "repo",
+        status: "completed",
+        started_at: "2026-12-28T00:00:00.000Z",
+        merged_at: null,
+      },
+      {
+        run_id: "run-omitted",
+        repo: "repo",
+        status: "completed",
+        started_at: "2026-12-27T00:00:00.000Z",
+      },
+      {
+        // Non-completed run with a timestamp: STATUS must keep its raw text.
+        run_id: "run-running-stamped",
+        repo: "repo",
+        status: "running",
+        started_at: "2026-12-26T00:00:00.000Z",
+        merged_at: MERGED_AT,
+      },
+    ];
+    const lines = formatRunsTable(runs).trimEnd().split("\n");
+    const headerStatusCol = lines[0]!.indexOf("STATUS");
+    const startedCol = lines[0]!.indexOf("STARTED");
+    expect(splitTableRow(lines[2]!)).toEqual([
+      "run-merged",
+      "repo",
+      "merged",
+      "2026-12-29T00:00:00.000Z",
+    ]);
+    expect(splitTableRow(lines[3]!)[2]).toBe("completed");
+    expect(splitTableRow(lines[4]!)[2]).toBe("completed");
+    expect(splitTableRow(lines[5]!)).toEqual([
+      "run-running-stamped",
+      "repo",
+      "running",
+      "2026-12-26T00:00:00.000Z",
+    ]);
+    const expectedStatuses = ["merged", "completed", "completed", "running"];
+    expectedStatuses.forEach((status, i) => {
+      const row = lines[2 + i]!;
+      expect(row.indexOf(status, headerStatusCol - 1)).toBe(headerStatusCol);
+      expect(row.indexOf("2026-12", startedCol - 1)).toBe(startedCol);
+    });
+    // The shared STATUS width is driven by the longest displayed value ("completed").
+    expect(lines[1]!.split(/\s+/)[2]).toBe("-".repeat("completed".length));
+    // Run statuses are never mutated by display formatting.
+    expect(runs.map((r) => r.status)).toEqual(["completed", "completed", "completed", "running"]);
+  });
+
+  test("loom list and loom list --here display merged, while --json keeps raw status", async () => {
+    const repoRoot = await initTempRepo("merged-list-repo");
+    writeRunState(runsDir, "run-merged", {
+      status: "completed",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+      mergedAt: MERGED_AT,
+    });
+    writeRunState(runsDir, "run-unmerged", {
+      status: "completed",
+      startedAt: "2026-12-28T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+      mergedAt: null,
+    });
+
+    const listIo = createIoCapture();
+    expect(await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr })).toBe(0);
+    const listRows = listIo.getOut().trimEnd().split("\n").slice(2).map(splitTableRow);
+    expect(listRows).toEqual([
+      ["run-merged", basename(repoRoot), "merged", "2026-12-29T00:00:00.000Z"],
+      ["run-unmerged", basename(repoRoot), "completed", "2026-12-28T00:00:00.000Z"],
+    ]);
+
+    const hereIo = createIoCapture();
+    expect(
+      await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
+    ).toBe(0);
+    expect(hereIo.getOut()).toBe(listIo.getOut());
+
+    const jsonIo = createIoCapture();
+    expect(
+      await runCli(["list", "--json"], { cwd: repoRoot, stdout: jsonIo.stdout, stderr: jsonIo.stderr }),
+    ).toBe(0);
+    const parsed = JSON.parse(jsonIo.getOut()) as RunSummary[];
+    expect(parsed.map((r) => [r.run_id, r.status])).toEqual([
+      ["run-merged", "completed"],
+      ["run-unmerged", "completed"],
+    ]);
+    expect(parsed[0]!.merged_at).toBe(MERGED_AT);
+    expect("merged_at" in parsed[1]!).toBe(false);
+  });
+
+  test("loom status displays merged for merged runs and completed otherwise; --json stays raw", async () => {
+    writeRunState(runsDir, "run-status-merged", {
+      status: "completed",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      mergedAt: MERGED_AT,
+    });
+    writeRunState(runsDir, "run-status-unmerged", {
+      status: "completed",
+      startedAt: "2026-12-28T00:00:00.000Z",
+      mergedAt: null,
+    });
+
+    const mergedIo = createIoCapture();
+    expect(await runCli(["status", "run-status-merged"], { stdout: mergedIo.stdout })).toBe(0);
+    expect(mergedIo.getOut()).toContain("Status:    merged\n");
+    expect(mergedIo.getOut()).toContain(`Merged:    ${MERGED_AT}`);
+
+    const unmergedIo = createIoCapture();
+    expect(await runCli(["status", "run-status-unmerged"], { stdout: unmergedIo.stdout })).toBe(0);
+    expect(unmergedIo.getOut()).toContain("Status:    completed\n");
+
+    const jsonIo = createIoCapture();
+    expect(
+      await runCli(["status", "run-status-merged", "--json"], { stdout: jsonIo.stdout }),
+    ).toBe(0);
+    expect(JSON.parse(jsonIo.getOut()).status).toBe("completed");
+    expect(JSON.parse(jsonIo.getOut()).merged_at).toBe(MERGED_AT);
+  });
+
+  test("formatStatusTable renders merged only for completed runs with merged_at set", () => {
+    const base = {
+      run_id: "20261229-000000-fmt",
+      status: "completed",
+      stage: "done",
+      pid: null,
+      started_at: "2026-12-29T00:00:00.000Z",
+      updated_at: "2026-12-29T00:00:00.000Z",
+      tasks: {},
+    };
+    const merged: StateFile = StateFileSchema.parse({ ...base, merged_at: MERGED_AT });
+    const unmerged: StateFile = StateFileSchema.parse({ ...base, merged_at: null });
+    expect(formatStatusTable(merged, false)).toContain("Status:    merged\n");
+    expect(formatStatusTable(unmerged, false)).toContain("Status:    completed\n");
+    expect(formatStatusTable(unmerged, false)).toContain("Merged:    no");
+  });
+});
+
+describe("merged display CLI integration", () => {
+  test("fixture writes merged_at as null, an ISO timestamp, or omits it in raw state.json", () => {
+    const nullPath = writeRunState(runsDir, "fixture-null", {
+      status: "completed",
+      startedAt: "2026-12-27T00:00:00.000Z",
+      mergedAt: null,
+    });
+    const setPath = writeRunState(runsDir, "fixture-set", {
+      status: "completed",
+      startedAt: "2026-12-27T00:00:00.000Z",
+      mergedAt: MERGED_AT,
+    });
+    const omittedPath = writeRunState(runsDir, "fixture-omitted", {
+      status: "completed",
+      startedAt: "2026-12-27T00:00:00.000Z",
+    });
+
+    const rawNull = JSON.parse(readFileSync(nullPath, "utf-8")) as Record<string, unknown>;
+    const rawSet = JSON.parse(readFileSync(setPath, "utf-8")) as Record<string, unknown>;
+    const rawOmitted = JSON.parse(readFileSync(omittedPath, "utf-8")) as Record<string, unknown>;
+
+    expect("merged_at" in rawNull).toBe(true);
+    expect(rawNull.merged_at).toBeNull();
+    expect(rawSet.merged_at).toBe(MERGED_AT);
+    expect("merged_at" in rawOmitted).toBe(false);
+  });
+
+  test("completed runs with merged_at null or omitted display 'completed' in list, --here, and status", async () => {
+    const repoRoot = await initTempRepo("unmerged-display-repo");
+    const repoName = basename(repoRoot);
+    writeRunState(runsDir, "run-null", {
+      status: "completed",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+      mergedAt: null,
+    });
+    writeRunState(runsDir, "run-omitted", {
+      status: "completed",
+      startedAt: "2026-12-28T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+    });
+
+    for (const args of [["list"], ["list", "--here"]]) {
+      const io = createIoCapture();
+      expect(await runCli(args, { cwd: repoRoot, stdout: io.stdout, stderr: io.stderr })).toBe(0);
+      expect(io.getErr()).toBe("");
+      const rows = io.getOut().trimEnd().split("\n").slice(2).map(splitTableRow);
+      expect(rows).toEqual([
+        ["run-null", repoName, "completed", "2026-12-29T00:00:00.000Z"],
+        ["run-omitted", repoName, "completed", "2026-12-28T00:00:00.000Z"],
+      ]);
+    }
+
+    for (const runId of ["run-null", "run-omitted"]) {
+      const io = createIoCapture();
+      expect(await runCli(["status", runId], { stdout: io.stdout, stderr: io.stderr })).toBe(0);
+      expect(io.getErr()).toBe("");
+      expect(io.getOut()).toContain("Status:    completed\n");
+      expect(io.getOut()).not.toContain("Status:    merged");
+    }
+  });
+
+  test("merged runs keep status 'completed' and merged_at in --json output, and state.json is unchanged on disk", async () => {
+    const repoRoot = await initTempRepo("merged-json-repo");
+    const statePath = writeRunState(runsDir, "run-merged-json", {
+      status: "completed",
+      startedAt: "2026-12-29T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+      mergedAt: MERGED_AT,
+    });
+    const rawBefore = readFileSync(statePath, "utf-8");
+
+    // Display-only: the human-readable view shows merged...
+    const listIo = createIoCapture();
+    expect(await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr })).toBe(0);
+    expect(splitTableRow(listIo.getOut().trimEnd().split("\n")[2]!)[2]).toBe("merged");
+
+    const hereIo = createIoCapture();
+    expect(
+      await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
+    ).toBe(0);
+    expect(splitTableRow(hereIo.getOut().trimEnd().split("\n")[2]!)[2]).toBe("merged");
+
+    const statusIo = createIoCapture();
+    expect(await runCli(["status", "run-merged-json"], { stdout: statusIo.stdout, stderr: statusIo.stderr })).toBe(0);
+    expect(statusIo.getOut()).toContain("Status:    merged\n");
+
+    // ...while every JSON surface keeps the raw persisted values.
+    const listJsonIo = createIoCapture();
+    expect(
+      await runCli(["list", "--json"], { cwd: repoRoot, stdout: listJsonIo.stdout, stderr: listJsonIo.stderr }),
+    ).toBe(0);
+    const listJson = JSON.parse(listJsonIo.getOut()) as RunSummary[];
+    expect(listJson).toHaveLength(1);
+    expect(listJson[0]!.status).toBe("completed");
+    expect(listJson[0]!.merged_at).toBe(MERGED_AT);
+
+    const hereJsonIo = createIoCapture();
+    expect(
+      await runCli(["list", "--here", "--json"], {
+        cwd: repoRoot,
+        stdout: hereJsonIo.stdout,
+        stderr: hereJsonIo.stderr,
+      }),
+    ).toBe(0);
+    const hereJson = JSON.parse(hereJsonIo.getOut()) as RunSummary[];
+    expect(hereJson).toHaveLength(1);
+    expect(hereJson[0]!.status).toBe("completed");
+    expect(hereJson[0]!.merged_at).toBe(MERGED_AT);
+
+    const statusJsonIo = createIoCapture();
+    expect(
+      await runCli(["status", "run-merged-json", "--json"], {
+        stdout: statusJsonIo.stdout,
+        stderr: statusJsonIo.stderr,
+      }),
+    ).toBe(0);
+    const statusJson = JSON.parse(statusJsonIo.getOut()) as { status: string; merged_at: string | null };
+    expect(statusJson.status).toBe("completed");
+    expect(statusJson.merged_at).toBe(MERGED_AT);
+
+    // Reads never rewrite the persisted status.
+    expect(readFileSync(statePath, "utf-8")).toBe(rawBefore);
+    expect(JSON.parse(rawBefore).status).toBe("completed");
   });
 });
