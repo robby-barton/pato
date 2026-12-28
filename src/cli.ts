@@ -501,8 +501,25 @@ export interface RunSummary {
   repo: string;
   status: RunStatus;
   started_at: string;
+  merged_at?: string | null;
   repo_root?: string;
   repos?: ReposMap;
+}
+
+/**
+ * Human-readable status for display only. A completed run whose merge has been
+ * recorded is shown as "merged"; the persisted/raw status is never changed.
+ */
+export type DisplayRunStatus = RunStatus | "merged";
+
+export function formatRunStatus(state: {
+  status: RunStatus;
+  merged_at?: string | null;
+}): DisplayRunStatus {
+  if (state.status === "completed" && state.merged_at !== null && state.merged_at !== undefined) {
+    return "merged";
+  }
+  return state.status;
 }
 
 /** Resolves symlinks when possible so repo comparisons are reliable. */
@@ -590,6 +607,9 @@ export function listRuns(
       status: state.status,
       started_at: state.started_at,
     };
+    if (state.merged_at !== null) {
+      summary.merged_at = state.merged_at;
+    }
     if (repoRoot !== undefined) {
       summary.repo_root = repoRoot;
     }
@@ -614,15 +634,21 @@ export function formatRunsTable(runs: RunSummary[]): string {
     started_at: "STARTED",
   };
 
-  const wRunId = Math.max(headers.run_id.length, ...runs.map((r) => r.run_id.length));
-  const wRepo = Math.max(headers.repo.length, ...runs.map((r) => r.repo.length));
-  const wStatus = Math.max(headers.status.length, ...runs.map((r) => r.status.length));
+  const rows = runs.map((run) => ({
+    run_id: run.run_id,
+    repo: run.repo,
+    status: formatRunStatus(run),
+    started_at: run.started_at,
+  }));
+  const wRunId = Math.max(headers.run_id.length, ...rows.map((r) => r.run_id.length));
+  const wRepo = Math.max(headers.repo.length, ...rows.map((r) => r.repo.length));
+  const wStatus = Math.max(headers.status.length, ...rows.map((r) => r.status.length));
   const wStarted = Math.max(
     headers.started_at.length,
-    ...runs.map((r) => r.started_at.length),
+    ...rows.map((r) => r.started_at.length),
   );
 
-  const formatRow = (r: typeof headers) =>
+  const formatRow = (r: { run_id: string; repo: string; status: string; started_at: string }) =>
     `${r.run_id.padEnd(wRunId)}  ${r.repo.padEnd(wRepo)}  ${r.status.padEnd(wStatus)}  ${r.started_at.padEnd(wStarted)}`.trimEnd();
 
   const lines: string[] = [];
@@ -635,8 +661,8 @@ export function formatRunsTable(runs: RunSummary[]): string {
       started_at: "-".repeat(wStarted),
     }),
   );
-  for (const run of runs) {
-    lines.push(formatRow(run));
+  for (const row of rows) {
+    lines.push(formatRow(row));
   }
   return `${lines.join("\n")}\n`;
 }
@@ -738,7 +764,7 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
   const lines: string[] = [
     `Run:       ${state.run_id}`,
     ...repoHeaderLines,
-    `Status:    ${state.status}`,
+    `Status:    ${formatRunStatus(state)}`,
     ...(mergedLine !== null ? [mergedLine] : []),
     ...prLines,
     `Stage:     ${state.stage}`,
