@@ -70,6 +70,21 @@ import {
   resolveRunId,
   type RunIdCandidateInfo,
 } from "./engine/run-id.ts";
+import {
+  discoverRunLogs,
+  filterRunLogs,
+  formatLogHeader,
+  formatLogListTable,
+  formatLogPaths,
+  parseLogRole,
+  type FilterableLogRole,
+} from "./engine/logs-discovery.ts";
+import { followRunLogs } from "./engine/logs-follow.ts";
+import {
+  renderLogContent,
+  shouldUseColor,
+  styleLogHeader,
+} from "./engine/logs-format.ts";
 import { formatLocalTimestamp } from "./engine/time.ts";
 import {
   buildReplanPrompt,
@@ -128,6 +143,14 @@ export interface CliDependencies {
   spawnPlanner?: (opts: SpawnPlannerOptions) => number;
   /** Overrides the git/gh command runner used by `pato pr` (tests inject a fake gh). */
   prCommandRunner?: PrCommandRunner;
+  /** Whether stdout is a TTY (defaults to `process.stdout.isTTY`). Controls ANSI color for `pato logs`. */
+  isTTY?: boolean;
+  /** Environment used for `NO_COLOR` detection (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** Aborts `pato logs --follow`. When omitted, SIGINT/SIGTERM stop the follow instead. */
+  signal?: AbortSignal;
+  /** Poll interval for `pato logs --follow` (tests lower it to keep runs fast). */
+  followPollIntervalMs?: number;
 }
 
 export interface ParsedGlobalArgs {
@@ -147,6 +170,12 @@ const VALUE_FLAGS = new Set([
   "--workspace",
   "--title",
   "--remote",
+  "--role",
+  "-r",
+  "--task",
+  "-t",
+  "--tail",
+  "-n",
 ]);
 
 export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
@@ -163,6 +192,15 @@ const BOOLEAN_FLAGS = new Set([
   "--dry-run",
   "--help",
   "-h",
+  "--daemon",
+  "--list",
+  "-l",
+  "--path",
+  "--verbose",
+  "-v",
+  "--raw",
+  "--follow",
+  "-f",
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
@@ -561,6 +599,17 @@ export function findMostRecentRunId(runsRoot: string): string | null {
     }
   }
   return latest?.dirName ?? null;
+}
+
+/**
+ * The run `pato logs` targets when no `<run-id>` is given: the newest run whose status is active
+ * (`planning`, `awaiting_approval`, `running`, `partial_failure`), or the newest run overall when
+ * none is active. Returns the run directory name, or `null` when there are no runs.
+ */
+export function findDefaultLogsRunId(runsRoot: string): string | null {
+  const runs = [...readStoredRuns(runsRoot)].sort((a, b) => compareRunStarts(a.state, b.state));
+  const active = runs.find((run) => isActiveRunStatus(run.state.status));
+  return (active ?? runs[0])?.dirName ?? null;
 }
 
 export interface RunSummary {
@@ -1228,6 +1277,16 @@ export function getUsageText(): string {
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
     "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
     "  pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]  Push feature branches and open GitHub pull requests via gh",
+    "  logs [<run-id>] [options]                           Show agent and daemon logs for a run (newest active run by default)",
+    "                                                        --role/-r <role>                                  Only this stage: planner, builder, investigator, reviewer, gate, daemon",
+    "                                                        --daemon                                          Shorthand for --role daemon",
+    "                                                        --task/-t <task-id>                               Only this task's logs",
+    "                                                        --list/-l                                         List log files (role, task, format, size, modified, path)",
+    "                                                        --path                                            Print only the matching log file paths, one per line",
+    "                                                        --verbose/-v                                      Include full tool arguments, outputs, and metadata",
+    "                                                        --raw                                             Print unmodified file contents (no headers or colors)",
+    "                                                        --follow/-f                                       Stream new output until the run/task finishes (Ctrl-C to stop)",
+    "                                                        --tail/-n <lines>                                 Show only the last N entries (or lines) of each log",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
     "",
     "Global Options:",
@@ -2330,6 +2389,267 @@ export function handleShow(
   const planText = readFileSync(paths.planPath, "utf-8");
   deps.stdout(`${headerLines.join("\n")}\n\n${planText}`);
   return 0;
+}
+
+/** Task IDs from `tasks.json`, in plan order. Missing or malformed files yield `undefined`. */
+function readLogTaskOrder(runDir: string): string[] | undefined {
+  const tasksPath = join(runDir, "tasks.json");
+  if (!existsSync(tasksPath)) {
+    return undefined;
+  }
+  try {
+    const parsed = TasksFileBaseSchema.safeParse(JSON.parse(readFileSync(tasksPath, "utf-8")));
+    return parsed.success ? parsed.data.tasks.map((task) => task.id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads a value flag given as `--long`/`--long=value` or `-s`/`-s=value`; both forms must agree. */
+function readLogValueFlag(
+  flags: Map<string, string | boolean>,
+  longName: string,
+  shortName: string,
+): string | undefined {
+  const longValue = flags.get(longName);
+  const shortValue = flags.get(shortName);
+  if (typeof longValue === "boolean" || typeof shortValue === "boolean") {
+    throw new Error(
+      `Missing value for flag ${typeof longValue === "boolean" ? longName : shortName}`,
+    );
+  }
+  if (longValue !== undefined && shortValue !== undefined && longValue !== shortValue) {
+    throw new Error(
+      `Conflicting values for ${longName} and ${shortName}: "${longValue}" and "${shortValue}"`,
+    );
+  }
+  return longValue ?? shortValue;
+}
+
+/** Reads a boolean flag given in long and/or short form. */
+function readLogBooleanFlag(
+  flags: Map<string, string | boolean>,
+  longName: string,
+  shortName?: string,
+): boolean {
+  return flags.get(longName) === true || (shortName !== undefined && flags.get(shortName) === true);
+}
+
+/** Strict non-negative integer parser for `--tail` (rejects `-1`, `1.5`, `abc`, ``). */
+function parseLogTail(raw: string): number {
+  const trimmed = raw.trim();
+  const value = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`--tail must be a non-negative integer, got "${raw}"`);
+  }
+  return value;
+}
+
+/**
+ * `pato logs [<run-id>] [options]`: lists, prints, or follows the agent (JSONL) and daemon (text)
+ * logs of one run. See `getUsageText()` for the flags.
+ */
+async function handleLogs(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
+    Pick<
+      CliDependencies,
+      | "globalConfigPath"
+      | "runsDir"
+      | "isTTY"
+      | "env"
+      | "signal"
+      | "followPollIntervalMs"
+    >,
+): Promise<number> {
+  if (args.length > 1) {
+    throw new Error(
+      `Unexpected argument "${args[1]}". Usage: pato logs [<run-id>] [options]`,
+    );
+  }
+
+  // ---- Target run ----------------------------------------------------------
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const rawRunId = args[0];
+  let targetRunId: string | undefined = rawRunId;
+  if (rawRunId === undefined) {
+    targetRunId = findDefaultLogsRunId(runsRoot) ?? undefined;
+    if (targetRunId === undefined) {
+      throw new Error(`No pato runs found in ${runsRoot}`);
+    }
+  }
+  const { runId, paths } = loadRunByInput(targetRunId, deps);
+
+  // ---- Flags ---------------------------------------------------------------
+  const roleFlag = readLogValueFlag(flags, "--role", "-r");
+  const daemonFlag = readLogBooleanFlag(flags, "--daemon");
+  let role: FilterableLogRole | undefined =
+    roleFlag === undefined ? undefined : parseLogRole(roleFlag);
+  if (daemonFlag) {
+    if (role !== undefined && role !== "daemon") {
+      throw new Error(`--daemon conflicts with --role ${role}. Use one or the other.`);
+    }
+    role = "daemon";
+  }
+
+  const taskFlag = readLogValueFlag(flags, "--task", "-t");
+  let taskId: string | undefined;
+  if (taskFlag !== undefined) {
+    taskId = taskFlag.trim();
+    if (taskId.length === 0) {
+      throw new Error("--task must be a non-empty task ID");
+    }
+  }
+
+  const tailFlag = readLogValueFlag(flags, "--tail", "-n");
+  const tail = tailFlag === undefined ? undefined : parseLogTail(tailFlag);
+
+  const list = readLogBooleanFlag(flags, "--list", "-l");
+  const pathOnly = readLogBooleanFlag(flags, "--path");
+  const verbose = readLogBooleanFlag(flags, "--verbose", "-v");
+  const raw = readLogBooleanFlag(flags, "--raw");
+  const follow = readLogBooleanFlag(flags, "--follow", "-f");
+
+  if (list && pathOnly) {
+    throw new Error("--list and --path cannot be used together");
+  }
+  const discoveryFlag = list ? "--list" : pathOnly ? "--path" : undefined;
+  if (discoveryFlag !== undefined && follow) {
+    throw new Error(`${discoveryFlag} cannot be combined with --follow`);
+  }
+  if (discoveryFlag !== undefined) {
+    const contentFlags = [
+      raw ? "--raw" : undefined,
+      verbose ? "--verbose" : undefined,
+      tail !== undefined ? "--tail" : undefined,
+    ].filter((name): name is string => name !== undefined);
+    if (contentFlags.length > 0) {
+      throw new Error(
+        `${discoveryFlag} cannot be combined with ${contentFlags.join(", ")} (it does not print log contents)`,
+      );
+    }
+  }
+
+  const filterParts: string[] = [];
+  if (role !== undefined) {
+    filterParts.push(daemonFlag ? "--daemon" : `--role ${role}`);
+  }
+  if (taskId !== undefined) {
+    filterParts.push(`--task ${taskId}`);
+  }
+  const hasExplicitFilter = filterParts.length > 0;
+
+  const taskOrder = readLogTaskOrder(paths.runDir);
+  const color = shouldUseColor({
+    isTTY: deps.isTTY ?? Boolean(process.stdout.isTTY),
+    env: deps.env ?? process.env,
+    raw,
+  });
+
+  // ---- --follow ------------------------------------------------------------
+  if (follow) {
+    // Without an injected signal, Ctrl-C (SIGINT) / SIGTERM end the follow cleanly with exit 0.
+    const ownController = deps.signal === undefined ? new AbortController() : undefined;
+    const onShutdownSignal = (): void => ownController?.abort();
+    if (ownController !== undefined) {
+      process.once("SIGINT", onShutdownSignal);
+      process.once("SIGTERM", onShutdownSignal);
+    }
+    try {
+      await followRunLogs({
+        runDir: paths.runDir,
+        statePath: paths.statePath,
+        role,
+        taskId,
+        raw,
+        verbose,
+        color,
+        tail,
+        taskOrder,
+        stdout: deps.stdout,
+        signal: deps.signal ?? ownController?.signal,
+        pollIntervalMs: deps.followPollIntervalMs,
+      });
+    } finally {
+      if (ownController !== undefined) {
+        process.removeListener("SIGINT", onShutdownSignal);
+        process.removeListener("SIGTERM", onShutdownSignal);
+      }
+    }
+    return 0;
+  }
+
+  // ---- Discovery & filtering -----------------------------------------------
+  const entries = discoverRunLogs(paths.runDir, { taskOrder });
+  const matched = filterRunLogs(entries, { role, taskId });
+
+  if (matched.length === 0) {
+    if (hasExplicitFilter || pathOnly) {
+      const message = hasExplicitFilter
+        ? `No log files match ${filterParts.join(" ")} for run "${runId}".`
+        : `No log files found for run "${runId}".`;
+      throw new Error(message);
+    }
+    deps.stdout(`No log files found for run "${runId}".\n`);
+    return 0;
+  }
+
+  if (list) {
+    deps.stdout(formatLogListTable(matched));
+    return 0;
+  }
+  if (pathOnly) {
+    deps.stdout(formatLogPaths(matched));
+    return 0;
+  }
+
+  // ---- Static output -------------------------------------------------------
+  let exitCode = 0;
+  let wroteAnything = false;
+  for (const entry of matched) {
+    let content: string;
+    try {
+      content = readFileSync(entry.path, "utf-8");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      deps.stderr(`Warning: could not read ${entry.path}: ${message}\n`);
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        exitCode = 1;
+      }
+      continue;
+    }
+
+    const body = renderLogContent(content, {
+      format: entry.format,
+      raw,
+      verbose,
+      color,
+      tail,
+    });
+
+    if (raw) {
+      // Emit each body exactly as rendered: no separators, so unterminated (partially written)
+      // final lines are not altered.
+      if (body.length > 0) {
+        deps.stdout(body);
+      }
+      continue;
+    }
+
+    if (wroteAnything) {
+      deps.stdout("\n");
+    }
+    deps.stdout(`${styleLogHeader(formatLogHeader(entry, matched), color)}\n`);
+    if (body.length > 0) {
+      deps.stdout(body.endsWith("\n") ? body : `${body}\n`);
+    }
+    wroteAnything = true;
+  }
+  return exitCode;
 }
 
 async function handleResume(
@@ -3870,6 +4190,10 @@ export async function runCli(
     spawnDaemon: overrides.spawnDaemon ?? defaultSpawnDaemon,
     spawnPlanner: overrides.spawnPlanner ?? defaultSpawnPlanner,
     prCommandRunner: overrides.prCommandRunner,
+    isTTY: overrides.isTTY,
+    env: overrides.env,
+    signal: overrides.signal,
+    followPollIntervalMs: overrides.followPollIntervalMs,
   };
 
   let parsed: ParsedGlobalArgs;
@@ -3907,6 +4231,8 @@ export async function runCli(
         return await handleStatus(restArgs, parsed.flags, deps);
       case "show":
         return handleShow(restArgs, deps);
+      case "logs":
+        return await handleLogs(restArgs, parsed.flags, deps);
       case "resume":
         return await handleResume(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "retry":

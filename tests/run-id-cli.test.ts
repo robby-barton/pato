@@ -417,6 +417,27 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(readStateFile(statePath).pr_url).toBeUndefined();
   });
 
+  test("pato logs accepts a 7-char short hash, an uppercase short hash, and a 4-char prefix", async () => {
+    const runId = "20261228-120008-logs-short";
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-logs-repo-"), status: "completed" });
+    const logsDir = join(runsDir, runId, "logs");
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, "daemon.log"), "short hash daemon line\n", "utf-8");
+    const daemonLog = join(logsDir, "daemon.log");
+
+    const byShort = await runCapture(["logs", shortIdOf(runId), "--path"]);
+    expect(byShort.code).toBe(0);
+    expect(byShort.out).toBe(`${daemonLog}\n`);
+
+    const byUpper = await runCapture(["logs", shortIdOf(runId).toUpperCase(), "--path"]);
+    expect(byUpper.code).toBe(0);
+    expect(byUpper.out).toBe(`${daemonLog}\n`);
+
+    const byPrefix = await runCapture(["logs", shortIdOf(runId, 4), "--daemon"], { isTTY: false });
+    expect(byPrefix.code).toBe(0);
+    expect(byPrefix.out).toBe(`=== daemon ===\nshort hash daemon line\n`);
+  });
+
   test("pato abort stops the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120008-abort-short";
     const repoRoot = createTempDir("pato-run-id-abort-repo-");
@@ -1126,6 +1147,14 @@ describe("pato <run-id> commands resolve 7-char short hashes for every run statu
       expect(payload.run_id).toBe(runId);
       expect(payload.status).toBe(testCase.status);
       expect(payload.short_id).toBe(shortId);
+
+      const logsDir = join(runsDir, runId, "logs");
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(join(logsDir, "daemon.log"), "matrix daemon line\n", "utf-8");
+      const logs = await runCapture(["logs", shortId, "--path"]);
+      expect(logs.code).toBe(0);
+      expect(logs.err).toBe("");
+      expect(logs.out).toBe(`${join(logsDir, "daemon.log")}\n`);
     });
   }
 });
@@ -1596,6 +1625,26 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
+  test("pato logs <short-id> prints only the target run's logs and leaves siblings untouched", async () => {
+    const runId = "20261228-130212-multi-logs-target";
+    const repoRoot = createTempDir("pato-run-id-multi-logs-repo-");
+    writeRunFixture({ runId, repoRoot, status: "running", taskStatus: "running" });
+    writeSiblingRuns(repoRoot);
+    for (const dir of [runId, ...SIBLING_RUN_IDS]) {
+      mkdirSync(join(runsDir, dir, "logs"), { recursive: true });
+      writeFileSync(join(runsDir, dir, "logs", "daemon.log"), `daemon of ${dir}\n`, "utf-8");
+    }
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const logs = await runCapture(["logs", shortId, "--raw"]);
+
+    expect(logs.code).toBe(0);
+    expect(logs.err).toBe("");
+    expect(logs.out).toBe(`daemon of ${runId}\n`);
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
   test("pato resume <short-id> restarts only the target run's daemon and leaves siblings untouched", async () => {
     const runId = "20261228-130222-multi-resume";
     const repoRoot = await createGitRepo();
@@ -1752,6 +1801,7 @@ const RUN_REF_COMMANDS: ReadonlyArray<{ name: string; argv: (ref: string) => str
   { name: "pr", argv: (ref) => ["pr", ref] },
   { name: "replan", argv: (ref) => ["replan", ref, "Keep one task"] },
   { name: "resume", argv: (ref) => ["resume", ref] },
+  { name: "logs", argv: (ref) => ["logs", ref] },
 ];
 
 /**

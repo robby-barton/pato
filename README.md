@@ -1,0 +1,356 @@
+# pato
+
+**pato** (Parallel Agent Task Orchestrator) is an agent-agnostic, multi-agent orchestrator
+written in TypeScript on [Bun](https://bun.sh). You give it a feature request; a read-only
+planner agent turns it into a dependency graph of tasks (`tasks.json`), you approve the plan,
+and then builder agents implement independent tasks in parallel, each in its own git worktree.
+Every task is verified by path-scoped gates, reviewed, and merged into a single feature branch,
+which can then be pushed and turned into a GitHub pull request.
+
+Key properties:
+
+- **Plan-gate human approval.** Nothing executes until you run `pato approve`.
+- **Detached execution.** Approving spawns a background daemon, so you can close the terminal.
+- **Worktree isolation.** Builders work in isolated `git worktree`s; merges are serialized.
+- **Best-effort with escalation.** A failing task is diagnosed by an investigator agent and
+  either retried once or marked `blocked` while independent tasks continue.
+
+The detailed engine and file-format specification lives in [`SPEC.md`](./SPEC.md).
+
+---
+
+## Requirements
+
+| Requirement | Needed for |
+| --- | --- |
+| [Bun](https://bun.sh) | Running the CLI and the test suite |
+| `git` | Every run (worktrees, branches, merges) |
+| The `pi` agent CLI on `PATH` | The default agent harness (`defaults.harness: "pi"`) |
+| [`gh`](https://cli.github.com) (GitHub CLI), authenticated | `pato pr` only (see [Pull requests](#pull-requests-pato-pr)) |
+
+## Installation
+
+```bash
+git clone https://github.com/usepato/pato.git
+cd pato
+bun install
+bun link          # makes the `pato` command available on your PATH
+```
+
+Without linking, run the CLI directly with `bun /path/to/pato/src/cli.ts <command>`.
+
+Verify the install:
+
+```bash
+pato --help
+```
+
+## Configuration and file locations
+
+| What | Default location | Override |
+| --- | --- | --- |
+| Global config (roles, harness, models, concurrency) | `~/.config/pato/config.yaml` | `PATO_GLOBAL_CONFIG=<path>` |
+| Repo-local gates config | `<repo>/.pato/gates.yaml` | `PATO_GATES_CONFIG=<path>` |
+| Runs directory (all run state and logs) | `${XDG_STATE_HOME:-~/.local/state}/pato/runs` | `PATO_RUNS_DIR=<dir>`, or `engine.runs_dir` in the global config |
+| Task worktrees | `/tmp/pato-worktrees` | `engine.worktree_root` in the global config |
+
+The runs directory is resolved in this order: `PATO_RUNS_DIR`, then `engine.runs_dir` from the
+global config (a relative path is relative to the config file's directory), then the XDG default.
+Runs are shared across repositories; each run records its own `repo_root`.
+
+Minimal global config (all keys are optional; these are the defaults):
+
+```yaml
+engine:
+  max_concurrent_agents: 10
+  max_concurrent_gates: 4
+  worktree_root: "/tmp/pato-worktrees"
+  # runs_dir: "~/.local/state/pato/runs"
+
+defaults:
+  harness: "pi"
+  max_turns: 25
+  idle_timeout_sec: 180
+  context_files: ["AGENTS.md"]
+
+roles:
+  planner:
+    model: "openrouter/anthropic/claude-sonnet-4"
+    tools: ["read", "grep", "find"]
+  builder:
+    model: "openrouter/openai/gpt-4.1-mini"
+    tools: ["read", "write", "edit", "bash"]
+    max_retries: 2
+```
+
+Repo-local gates (`<repo>/.pato/gates.yaml`) define the setup and path-scoped verification
+commands that run against each builder's changes.
+
+## Quick start
+
+```bash
+cd ~/code/my-repo
+pato plan "Add OAuth login with GitHub" --foreground   # blocks until tasks.json + plan.md are written
+pato show <run-id>                                     # re-read the plan
+pato approve <run-id>                                  # starts the background daemon
+pato status                                            # live task table for the active run
+pato logs -f                                           # stream the active run's agent and daemon logs
+```
+
+`--foreground` makes `pato plan` wait until the planner has finished, so the run reaches
+`awaiting_approval` before the command returns and `pato show` and `pato approve` work right away.
+Without `--foreground`, planning runs in the background: `pato plan` returns while the run is still
+`planning`, and `plan.md` does not exist yet. In that case, wait until `pato status <run-id>` reports
+`awaiting_approval` before running `pato show` or `pato approve`.
+
+Once the run has completed, pick one of two alternative workflows:
+
+- **Merge locally:** `pato merge <run-id>` merges the feature branch into the base branch and
+  deletes the local feature branch afterwards. Add `--keep-branch` to keep it.
+- **Open pull requests:** `pato pr <run-id>` pushes each feature branch and opens a GitHub pull
+  request for it. It needs the local feature branches, so do not run `pato merge` (without
+  `--keep-branch`) first. See [Pull requests](#pull-requests-pato-pr).
+
+```bash
+pato merge <run-id> --keep-branch       # local merge; keeps the feature branch
+pato pr <run-id>                        # or: open pull requests instead of merging
+```
+
+## Run IDs
+
+Run IDs look like `YYYYMMDD-HHMMSS-<slug>`. Every command that takes `<run-id>` accepts either
+the full ID or a **short hash prefix** of at least 4 hexadecimal characters (case-insensitive),
+e.g. `pato status 7ee25a7`. Unknown, too-short, and ambiguous prefixes are rejected with a
+clear error listing candidate runs.
+
+## Command reference
+
+| Command | Purpose |
+| --- | --- |
+| `pato plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]` | Generate a task DAG and `plan.md` for review |
+| `pato replan <run-id> "<feedback>"` | Revise an `awaiting_approval` plan with feedback |
+| `pato approve <run-id> [--foreground]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
+| `pato list [--here] [--json]` | List runs, newest first |
+| `pato status [<run-id>] [--all] [--json]` | Show run and task statuses (bare form: the active run in this repo) |
+| `pato show <run-id>` | Print the generated `plan.md` |
+| `pato logs [<run-id>] [options]` | Inspect agent and daemon logs (see below) |
+| `pato resume <run-id> [--foreground]` | Reset stale tasks and restart the daemon |
+| `pato retry <run-id> <task-id> [--skip-review] [--foreground]` | Retry a blocked task |
+| `pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up |
+| `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
+| `pato abort <run-id>` | Stop the daemon and clean up worktrees |
+
+Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh>`,
+and `-h, --help`.
+
+Run `pato --help` for the authoritative, up-to-date usage text.
+
+### Pull requests (`pato pr`)
+
+`pato pr` requires `gh` on `PATH` and a login for every GitHub host the run pushes to
+(`gh auth login --hostname <host>`). Preflight checks run before anything is pushed: the run must
+be `completed`, each feature branch must exist locally, and each repository's remote must be a
+GitHub remote. Use `--dry-run` to print the planned pushes and PR titles without pushing; a dry run
+does not call `gh` and does not require a login.
+
+## `pato logs`
+
+`pato logs` shows what the agents and the daemon did during a run, from the terminal. It reads
+the log files under `<runs-dir>/<run-id>/logs/`:
+
+| File | Contents |
+| --- | --- |
+| `daemon.log` | Plain-text daemon output for the run |
+| `planner.jsonl` | Planner agent events |
+| `<task-id>.builder.<attempt>.jsonl` | Builder agent events for a task attempt |
+| `<task-id>.reviewer.<attempt>.jsonl` | Reviewer agent events for a task attempt |
+| `<task-id>.investigator.<attempt>.jsonl` | Investigator agent events for a task attempt |
+| `gate.<attempt>.jsonl` / `<task-id>.gate.<attempt>.jsonl` | Verification gate output, recognized by name **when present**. The current runner does not write standalone gate JSONL files, so these are usually absent. |
+
+Each file is classified by its name, and its format is chosen by its extension: `.jsonl` is an
+agent event stream, and `.log` is plain text.
+
+### Synopsis
+
+```bash
+pato logs [<run-id>] [options]
+```
+
+### Target resolution
+
+- **`<run-id>` given** — a full run ID or a 4+ character short hash prefix, resolved exactly as in
+  `pato status` and `pato show`. Unknown, too-short, and ambiguous prefixes produce the same errors.
+- **`<run-id>` omitted** — pato picks the most recent **active** run (status `planning`,
+  `awaiting_approval`, `running`, or `partial_failure`). If no run is active, it picks the most
+  recent run overall. If there are no runs, the command fails with `No pato runs found in <dir>`.
+
+```bash
+pato logs              # the active run (or the most recent run)
+pato logs 7ee25a7      # a specific run by short hash
+```
+
+### Filtering
+
+| Flag | Effect |
+| --- | --- |
+| `--role <planner\|builder\|investigator\|reviewer\|gate\|daemon>`, `-r` | Only logs for that stage. |
+| `--daemon` | Shorthand for `--role daemon`. Combining it with a different `--role` is an error. |
+| `--task <task-id>`, `-t` | Only logs for that task. |
+
+Filters combine (`-r builder -t api` shows only the `api` task's builder logs). What happens when
+nothing matches depends on the mode; see [No matching logs](#no-matching-logs).
+
+```bash
+pato logs --daemon                  # daemon.log only
+pato logs -r planner                # planner output only
+pato logs -t api                    # every stage of the "api" task
+pato logs -r builder -t api         # the builder log(s) for "api"
+```
+
+### Discovery
+
+- **`--list`, `-l`** — a table of the matching log files, without printing their contents.
+  Columns: `ROLE`, `TASK`, `FORMAT`, `SIZE`, `MODIFIED`, `PATH`.
+- **`--path`** — prints only the absolute path of each matching log, one per line, with no headers
+  or colors. Useful for piping to an editor or pager:
+
+  ```bash
+  pato logs -r builder -t api --path | xargs -r less
+  ```
+
+`--list` and `--path` cannot be combined with each other or with `--follow`, and they reject the
+output-shaping flags `--raw`, `--verbose`, and `--tail`.
+
+### No matching logs
+
+Behavior when no log file matches, per mode:
+
+| Mode | No log files exist, no filter | A filter matches nothing (`--role`, `--daemon`, or `--task`) |
+| --- | --- | --- |
+| Default (static) | Prints `No log files found for run "<run-id>".` and exits `0` | Exits `1` with `No log files match <filter> for run "<run-id>".` |
+| `--list` | Prints the same `No log files found ...` line and exits `0` | Exits `1` with the same `No log files match ...` error |
+| `--path` | Exits `1` with `No log files found for run "<run-id>".` | Exits `1` with the same `No log files match ...` error |
+| `--follow` | Waits for log files to appear (see [Streaming](#streaming)) | Waits for matching log files to appear (see [Streaming](#streaming)) |
+
+`--path` treats an empty result as an error because its output is meant for scripts, where an empty
+list would silently do nothing. `--follow` never fails for lack of logs; it exits `0` once the target
+finishes.
+
+### Output and formatting
+
+When no filter is given, all matching logs print in chronological stage order, each preceded by a
+header:
+
+```text
+=== planner ===
+...
+=== builder: api ===
+...
+=== gate: api ===
+...
+=== daemon ===
+...
+```
+
+If the same stage has several attempts for one task, headers include the attempt (for example
+`=== builder: api (attempt 2) ===`).
+
+**Pretty JSONL (default).** `.jsonl` agent logs are rendered as a short timeline, one entry per
+line, with timestamps in your local time. Examples of what appears:
+
+```text
+=== builder: api ===
+[10:02:00] assistant: Reading the file
+[10:02:01] tool read src/api.ts
+[10:02:02] tool bash bun test
+[10:02:03] error: tool bash failed
+  1 test failed
+[10:02:04] error: agent stopped
+```
+
+- Assistant messages are shown as `assistant: ...`.
+- Tool calls show the tool name and its key argument (for example the path or command). Long
+  values are truncated.
+- Tool failures and agent errors are shown as `error: ...`.
+- Streaming `text_delta` events are collapsed, so you don't see every token.
+- Lines that are not valid JSON (for example, a line that was still being written) are printed as
+  they are instead of aborting the command.
+
+**`--verbose`, `-v`.** Adds the full tool arguments (as indented JSON) and tool outputs under each
+tool call, plus metadata. Use it when the one-line summary is not enough:
+
+```text
+[10:02:01] tool read src/api.ts
+  {
+    "path": "src/api.ts"
+  }
+[10:02:01] tool read done
+  export const api = 1
+[10:02:02] tool bash bun test
+  {
+    "command": "bun test"
+  }
+```
+
+**Plain text (`.log`).** Files such as `daemon.log` are printed line by line under their header.
+
+**`--raw`.** Prints each file's contents exactly as written on disk: no headers, no formatting, and no
+ANSI colors. This is the mode for `jq`, `grep`, or `less`. When several files match, their contents
+are written one after another with no separator, so a file that was still being written (no final
+newline) runs into the next file's first line. Narrow the selection with `-r` or `-t` (or use
+`--path`) when you need line-oriented output from one file:
+
+```bash
+pato logs -r planner --raw | jq -c 'select(.type == "message_end")'
+pato logs -t api --raw | grep -i error
+```
+
+**Colors.** ANSI styling is used only when stdout is a terminal. It is disabled when output is
+piped or redirected, when `NO_COLOR` is set to a non-empty value, and with `--raw`.
+
+### Streaming
+
+- **`--follow`, `-f`** — streams new output as it is appended. Partial trailing lines are held back
+  until complete, so a half-written JSON line is never printed in pieces. Follow works with the
+  same filters and formatting flags. Without a filter it follows the run's current or failed logs;
+  with `--role` or `--task` it follows the matching logs. If matching log files do not exist yet,
+  follow waits and picks them up when they appear. The command exits `0` when the target run or
+  task finishes, and also on Ctrl-C (SIGINT) or SIGTERM. If you follow a target that has already
+  finished, the command prints the existing output and returns immediately (with no output when
+  there is nothing to print).
+- **`--tail <lines>`, `-n`** — shows only the last N entries per log (pretty JSONL) or the last N
+  lines (`--raw` and plain text). `-n 0` shows none of the content. Negative or non-integer values
+  are rejected. `--tail` also applies when following, so `pato logs -f -n 20` starts from the last
+  20 entries.
+
+```bash
+pato logs -f                     # follow the active run
+pato logs -f -t api -n 50        # last 50 entries of the api task, then follow it
+pato logs -n 5 --raw -r daemon   # last 5 lines of the daemon log
+```
+
+### Errors
+
+Errors print to stderr with exit code `1`, for example:
+
+- `Run "zzzz" not found`
+- `Short hash prefix "7ee" is too short: short hash prefixes must be at least 4 hex characters`
+- `Unknown log role "bogus". Allowed roles: ...`
+- `--daemon conflicts with --role builder. Use one or the other.`
+- `--tail must be a non-negative integer, got "-1"`
+- `--list and --path cannot be used together`
+- `No log files match --role gate for run "<run-id>".`
+
+A log that cannot be read is reported as a warning on stderr, and the other logs still print.
+Missing or empty files are handled without crashing.
+
+## Development
+
+```bash
+bun run typecheck   # tsc --noEmit
+bun test            # full test suite
+```
+
+Source layout: `src/cli.ts` (CLI entrypoint and command handlers, plus the detached `_daemon`),
+`src/engine/` (planner, runner, adapters, gates, git, PRs, and the `logs-*` modules), and
+`extensions/pi/` (a thin Pi extension that exposes pato subcommands in Pi).

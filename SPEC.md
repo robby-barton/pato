@@ -35,6 +35,9 @@ pato/
 │       ├── dag.ts                # Cycle detection, file-overlap serialization, wave calculation
 │       ├── git.ts                # Worktree lifecycle, diff inspection, serialized merge lock
 │       ├── gates.ts              # Path-scoped gate matcher & command runner
+│       ├── logs-discovery.ts     # `pato logs`: log file discovery, filename classification, filtering, ordering
+│       ├── logs-format.ts        # `pato logs`: JSONL timeline pretty-printer, raw/tail rendering, color control
+│       ├── logs-follow.ts        # `pato logs --follow`: incremental tailing with partial-line buffering & clean shutdown
 │       └── runner.ts             # Main scheduler loop, semaphores, atomic state persistence
 ├── tests/
 │   ├── config.test.ts
@@ -198,7 +201,18 @@ Installable as `pato` via `package.json` `bin`.
    - Resets any stale `running`/`verifying`/`investigating`/`reviewing` tasks (e.g., after a crash) back to `pending` while keeping `merged` tasks intact, then spawns `_daemon`.
 6. `pato abort <run-id>`
    - Kills active daemon PID if alive, marks `state.json` as `aborted`, and cleans up active worktrees.
-7. `pato _daemon <run-id>` (Internal)
+7. `pato logs [<run-id>] [options]`
+   - Inspects the agent JSONL logs (`planner`, `builder`, `investigator`, `reviewer`) and the plain-text `daemon.log` under `<run-id>/logs/`. Gate logs (`gate.<attempt>.jsonl` or `<task-id>.gate.<attempt>.jsonl`) are recognized by filename when present; the current runner does not write standalone gate JSONL files, so they are normally absent.
+   - **Target resolution:** `<run-id>` accepts a full run ID or a short hash prefix (4+ hex characters), resolved through the same `loadRunByInput` path as `pato status` and `pato show` (unknown, too-short, and ambiguous prefixes produce the same clear errors). When omitted, the most recent *active* run (`planning`, `awaiting_approval`, `running`, `partial_failure`) is used, falling back to the most recent run overall.
+   - **Filtering:** `--role/-r <planner|builder|investigator|reviewer|gate|daemon>` selects one stage; `--daemon` is shorthand for `--role daemon` (combining it with a different `--role` is an error); `--task/-t <task-id>` selects one task. Without either filter, all logs print in chronological stage order (planner → task logs in `tasks.json` order by attempt and stage → run-level gate → daemon), each preceded by a header such as `=== planner ===`, `=== builder: <task> ===`, or `=== daemon ===`.
+   - **Discovery:** `--list/-l` prints a table of ROLE, TASK, FORMAT, SIZE, MODIFIED, and PATH without printing contents. `--path` prints only the matching absolute paths, one per line, for piping to an editor or pager. Both modes reject `--raw`, `--verbose`, and `--tail`, and `--list` cannot be combined with `--path` or `--follow`.
+   - **Format:** the format is detected from the extension. `.jsonl` agent logs are pretty-printed as a concise timeline (timestamps, assistant messages, compact tool-call summaries, errors); streaming deltas are collapsed and malformed lines are shown as plain text instead of aborting. `--verbose/-v` adds full tool arguments, outputs, and metadata. `.log` files pass through as plain text.
+   - `--raw` prints file contents unmodified (no headers, no ANSI styling), suitable for `jq`, `grep`, or `less`. Multiple files are emitted back to back with no separator, so a file without a trailing newline is followed directly by the next file's output.
+   - **Streaming:** `--follow/-f` streams new output as it is appended, buffering partial trailing lines until complete. It stops when the target task or run finishes, or exits `0` on SIGINT/SIGTERM.
+   - `--tail/-n <lines>` keeps only the last N rendered entries (pretty JSONL) or lines (raw/plain text) per log; `0` shows none, and negative or non-integer values are rejected.
+   - ANSI colors are used only when stdout is a TTY and `NO_COLOR` is unset.
+   - **No-match behavior (per mode):** with no log files at all and no filter, the default and `--list` modes print `No log files found for run "<run-id>".` and exit `0`. With a filter that matches nothing, the default and `--list` modes exit `1` with an error naming the filter. `--path` always exits `1` when nothing matches. `--follow` prints whatever exists and then keeps waiting for matching files until the target finishes (it exits `0` without output if the target is already finished).
+8. `pato _daemon <run-id>` (Internal)
    - Executes `runOrchestrator()` in the foreground until all tasks are `merged` or `blocked`, runs `e2e_gates` if all tasks merged, updates final `state.json`, clears `pid`, and exits.
 
 ---
