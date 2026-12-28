@@ -135,9 +135,12 @@ function writeWorkspaceConfig(
 }
 
 function extractRunId(output: string): string {
-  const match = output.match(/Run ID:\s+(\S+)/);
+  // Supports both `Run ID: <short-id> (<full-run-id>)` and `Run ID: <full-run-id>`.
+  const match = output.match(
+    /Run ID:\s+(?:[0-9a-f]{7,}\s+\((\S+)\)|(\S+))/,
+  );
   expect(match).not.toBeNull();
-  return match![1]!;
+  return (match![1] ?? match![2])!;
 }
 
 function readTasksFile(runId: string): TasksFile {

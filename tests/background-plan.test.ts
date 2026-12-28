@@ -330,10 +330,20 @@ function activateFakePi(fakePi: FakePiFixture): void {
   process.env.PATH = `${fakePi.binDir}${delimiter}${originalEnv.PATH ?? ""}`;
 }
 
+/** Parses the canonical full run ID from `Run ID: <short-id> (<full-run-id>)`. */
 function extractRunId(output: string): string {
-  const match = output.match(/Run ID:\s+(\S+)/);
+  const match = output.match(/Run ID:\s+\S+\s+\((\S+)\)/);
   if (!match?.[1]) {
-    throw new Error(`Expected "Run ID: <id>" in output, got:\n${output}`);
+    throw new Error(`Expected "Run ID: <short-id> (<run-id>)" in output, got:\n${output}`);
+  }
+  return match[1];
+}
+
+/** Parses the displayed short ID from `Run ID: <short-id> (<full-run-id>)`. */
+function extractShortRunId(output: string): string {
+  const match = output.match(/Run ID:\s+(\S+)\s+\(\S+\)/);
+  if (!match?.[1]) {
+    throw new Error(`Expected "Run ID: <short-id> (<run-id>)" in output, got:\n${output}`);
   }
   return match[1];
 }
@@ -627,10 +637,13 @@ describe("detached background planning", () => {
 
     const out = io.getOut();
     expect(extractRunId(out)).toBe(runId);
-    expect(out).toContain(`Run ID: ${runId}`);
+    const shortId = computeRunHash(runId).slice(0, 7);
+    expect(extractShortRunId(out)).toBe(shortId);
+    expect(out).toContain(`Run ID: ${shortId} (${runId})`);
     expect(out).toContain("loom list");
-    expect(out).toContain(`loom status ${runId}`);
-    expect(out).toContain(`loom show ${runId}`);
+    expect(out).toContain(`loom status ${shortId}`);
+    expect(out).toContain(`loom show ${shortId}`);
+    expect(out).toContain(`Logs:   ${join(runsDir, runId, "logs", "plan.log")}`);
 
     const runDir = join(runsDir, runId);
     const planLogPath = join(runDir, "logs", "plan.log");
@@ -811,7 +824,7 @@ describe("detached background planning", () => {
     const runId = runIds[0]!;
     const out = io.getOut();
     expect(extractRunId(out)).toBe(runId);
-    expect(out).toContain(`loom status ${runId}`);
+    expect(out).toContain(`loom status ${computeRunHash(runId).slice(0, 7)}`);
 
     const runDir = join(runsDir, runId);
     const planLogPath = join(runDir, "logs", "plan.log");
@@ -848,7 +861,7 @@ describe("detached background planning", () => {
     const runId = runIds[0]!;
     const out = io.getOut();
     expect(extractRunId(out)).toBe(runId);
-    expect(out).toContain(`loom status ${runId}`);
+    expect(out).toContain(`loom status ${computeRunHash(runId).slice(0, 7)}`);
 
     const runDir = join(runsDir, runId);
     const planLogPath = join(runDir, "logs", "plan.log");
@@ -902,10 +915,15 @@ describe("loom plan --foreground", () => {
 
       const out = io.getOut();
       const runId = extractRunId(out);
+      const shortId = computeRunHash(runId).slice(0, 7);
+      expect(extractShortRunId(out)).toBe(shortId);
+      expect(out).toContain(`Run ID: ${shortId} (${runId})`);
       expect(out).toContain(`# Loom Plan: ${runId}`);
       expect(out).toContain("### t1: Create hello");
       expect(out).toContain("Status: awaiting_approval");
-      expect(out).toContain(`loom approve ${runId}`);
+      expect(out).toContain(`Status: awaiting_approval (run \`loom approve ${shortId}\` to start)`);
+      expect(out).toContain(`loom approve ${shortId}`);
+      expect(out).not.toContain(`loom approve ${runId}`);
 
       const runDir = join(runsDir, runId);
       const state = readStateFile(join(runDir, "state.json"));
@@ -1040,7 +1058,7 @@ describe("loom show", () => {
       `Started:   ${formatLocalTimestamp(startedAt)}`,
     );
     expect(io.getOut()).toContain(`Plan Log:  ${planLog}`);
-    expect(io.getOut()).toContain(`loom status ${runId}`);
+    expect(io.getOut()).toContain(`loom status ${computeRunHash(runId).slice(0, 7)}`);
     expect(io.getErr()).toBe("");
   });
 
@@ -1510,8 +1528,8 @@ describe("loom status planning states", () => {
     expect(out).toContain("t2");
     expect(out).toContain("Beta task");
     expect(out).toContain("Next steps:");
-    expect(out).toContain(`loom show ${runId}`);
-    expect(out).toContain(`loom approve ${runId}`);
+    expect(out).toContain(`loom show ${computeRunHash(runId).slice(0, 7)}`);
+    expect(out).toContain(`loom approve ${computeRunHash(runId).slice(0, 7)}`);
     expect(out).not.toContain("Planning is in progress.");
 
     const jsonIo = createIoCapture();

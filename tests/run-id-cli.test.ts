@@ -1,29 +1,37 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
+  formatStatusTable,
   getUsageText,
+  persistMergeMetadata,
+  resolveRunIdInDir,
   runCli,
   type SpawnDaemonOptions,
+  type SpawnPlannerOptions,
 } from "../src/cli.ts";
 import {
   AdapterRegistry,
   type AgentAdapter,
 } from "../src/engine/adapters/index.ts";
 import { getHeadSha, runGit } from "../src/engine/git.ts";
+import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import { computeRunHash, formatShortIds } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { formatLocalTimestamp } from "../src/engine/time.ts";
 import type {
   RunStatus,
+  StateFile,
   StateFileInput,
   TaskStatus,
   TasksFile,
@@ -160,6 +168,21 @@ function findFourCharCollision(): [string, string] {
     seen.set(prefix, runId);
   }
   throw new Error("no 4-char hash collision found");
+}
+
+/** Finds two run IDs whose SHA-256 hashes share the first 7 hex characters (deterministic). */
+function findSevenCharCollision(): [string, string] {
+  const seen = new Map<string, string>();
+  for (let i = 0; i < 1_000_000; i++) {
+    const runId = `20261228-120000-seven-collide-${i}`;
+    const prefix = computeRunHash(runId).slice(0, 7);
+    const earlier = seen.get(prefix);
+    if (earlier !== undefined) {
+      return [earlier, runId];
+    }
+    seen.set(prefix, runId);
+  }
+  throw new Error("no 7-char hash collision found");
 }
 
 const PLANNER_TASKS: TasksFile = {
@@ -664,5 +687,299 @@ describe("CLI <run-id> resolution by short hash", () => {
     const usage = getUsageText();
     expect(usage).toMatch(/full run ID or a short hash prefix/);
     expect(usage).toContain("minimum 4 hex characters");
+  });
+});
+
+/**
+ * Command runner for `loom pr` whose `git push` is rejected, so the run reports a push failure.
+ * `gh auth status` is stubbed as logged in, and the push URL is a GitHub stand-in so preflight
+ * accepts the remote. No PR is ever created.
+ */
+function createPushFailingRunner(): PrCommandRunner {
+  return {
+    async runGit(args, cwd) {
+      if (args[0] === "push") {
+        return { exitCode: 1, stdout: "", stderr: "remote rejected: simulated push failure" };
+      }
+      if (args[0] === "remote" && args[1] === "get-url" && args[2] === "--push") {
+        return {
+          exitCode: 0,
+          stdout: `https://github.com/loom-test/${basename(cwd)}.git\n`,
+          stderr: "",
+        };
+      }
+      return defaultPrCommandRunner.runGit(args, cwd);
+    },
+    async runGh(args) {
+      if (args[0] === "auth" && args[1] === "status") {
+        return { exitCode: 0, stdout: "Logged in to github.com\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected gh call: ${args.join(" ")}` };
+    },
+  };
+}
+
+/** Returns the run reference that follows `loom <command>` in CLI output (the first match). */
+function hintRef(output: string, command: string): string {
+  const match = output.match(new RegExp(`loom ${command} ([^\\s\`]+)`));
+  if (!match?.[1]) {
+    throw new Error(`Expected "loom ${command} <ref>" in output:\n${output}`);
+  }
+  return match[1];
+}
+
+describe("short hash IDs in loom plan output and next-step hints", () => {
+  /** The single run directory under the (per-test, empty) runs root. */
+  function onlyRunId(): string {
+    const runIds = readdirSync(runsDir).filter((name) =>
+      existsSync(join(runsDir, name, "state.json")),
+    );
+    expect(runIds).toHaveLength(1);
+    return runIds[0]!;
+  }
+
+  test("detached loom plan prints the 7-char short ID, keeps full paths, and the ID resolves back", async () => {
+    const repoRoot = await createGitRepo();
+    const spawned: SpawnPlannerOptions[] = [];
+
+    const plan = await runCapture(["plan", "Detached short id plan", "--base", "main"], {
+      cwd: repoRoot,
+      spawnPlanner: (opts) => {
+        spawned.push(opts);
+        return 515151;
+      },
+    });
+
+    expect(plan.code).toBe(0);
+    expect(plan.err).toBe("");
+    expect(spawned).toHaveLength(1);
+    const runId = spawned[0]!.runId;
+    const shortId = shortIdOf(runId);
+    expect(shortId).toHaveLength(7);
+
+    const runDir = join(runsDir, runId);
+    const statePath = join(runDir, "state.json");
+    const planLogPath = join(runDir, "logs", "plan.log");
+
+    expect(plan.out).toContain(`Run ID: ${shortId} (${runId})\n`);
+    expect(plan.out).toContain("Status: planning (pid 515151)\n");
+    expect(plan.out).toContain(`Logs:   ${planLogPath}\n`);
+    expect(plan.out).toContain(
+      `Check progress with \`loom list\` or \`loom status ${shortId}\`, then view the plan with \`loom show ${shortId}\`.\n`,
+    );
+    expect(plan.out).not.toContain(`loom status ${runId}`);
+    expect(plan.out).not.toContain(`loom show ${runId}`);
+
+    // state.json keeps the canonical full run_id.
+    const state = readStateFile(statePath);
+    expect(state.run_id).toBe(runId);
+    expect(state.pid).toBe(515151);
+    expect(state.plan_log).toBe(planLogPath);
+
+    // The printed short ID resolves back to the canonical run for every hinted command.
+    expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
+    const status = await runCapture(["status", shortId, "--json"]);
+    expect(status.code).toBe(0);
+    const payload = JSON.parse(status.out) as { run_id: string; short_id: string; status: string };
+    expect(payload.run_id).toBe(runId);
+    expect(payload.short_id).toBe(shortId);
+    expect(payload.status).toBe("planning");
+
+    // The exact plain `loom status <short-id>` command from the hint displays the canonical run.
+    const plainStatus = await runCapture(["status", shortId]);
+    expect(plainStatus.code).toBe(0);
+    expect(plainStatus.out).toContain(`Run:       ${runId} (${shortId})\n`);
+    expect(plainStatus.out).not.toContain(`loom status ${runId}`);
+
+    const shown = await runCapture(["show", shortId]);
+    expect(shown.code).toBe(0);
+    expect(shown.out).toContain(`Planning is still in progress for run "${runId}" (${shortId})`);
+  });
+
+  test("loom plan --foreground prints the short ID and approve hint, and the printed ID resolves back", async () => {
+    const repoRoot = await createGitRepo();
+
+    const plan = await runCapture(["plan", "Foreground short id plan", "--base", "main", "--foreground"], {
+      cwd: repoRoot,
+      adapters: createPlannerAdapters(),
+    });
+
+    expect(plan.code).toBe(0);
+    const runId = onlyRunId();
+    const shortId = shortIdOf(runId);
+    expect(plan.out).toContain(`\nRun ID: ${shortId} (${runId})\n`);
+    expect(plan.out).toContain(
+      `Status: awaiting_approval (run \`loom approve ${shortId}\` to start)\n`,
+    );
+    expect(plan.out).not.toContain(`loom approve ${runId}`);
+
+    expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
+    const status = await runCapture(["status", shortId]);
+    expect(status.code).toBe(0);
+    expect(status.out).toContain(`Run:       ${runId} (${shortId})\n`);
+    expect(hintRef(status.out, "show")).toBe(shortId);
+    expect(hintRef(status.out, "approve")).toBe(shortId);
+
+    const shown = await runCapture(["show", shortId]);
+    expect(shown.code).toBe(0);
+    expect(shown.out).toContain(`Run:       ${runId} (${shortId})\n`);
+  });
+
+  test("loom status for an awaiting_approval run prints short IDs in Next steps that resolve back", async () => {
+    const runId = "20261228-120020-status-hints";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-hints-repo-"), status: "awaiting_approval" });
+    const shortId = shortIdOf(runId);
+
+    const status = await runCapture(["status", shortId]);
+
+    expect(status.code).toBe(0);
+    expect(status.out).toContain("Next steps:\n");
+    expect(hintRef(status.out, "show")).toBe(shortId);
+    expect(hintRef(status.out, "approve")).toBe(shortId);
+    expect(status.out).not.toContain(`loom show ${runId}`);
+    expect(status.out).not.toContain(`loom approve ${runId}`);
+
+    expect(resolveRunIdInDir(runsDir, hintRef(status.out, "approve"))).toBe(runId);
+    expect(resolveRunIdInDir(runsDir, hintRef(status.out, "show"))).toBe(runId);
+  });
+
+  test("formatStatusTable honours an explicit extended colliding short ID in Next steps", async () => {
+    const [runA, runB] = findSevenCharCollision();
+    const repoRoot = createTempDir("loom-run-id-collide-status-repo-");
+    const statePathA = writeRunFixture({ runId: runA, repoRoot, status: "awaiting_approval" });
+    writeRunFixture({ runId: runB, repoRoot, status: "awaiting_approval" });
+
+    // Both runs share their first 7 characters, so the collision-aware ID extends past 7.
+    const extended = formatShortIds([runA, runB]).get(runA)!;
+    expect(extended.length).toBeGreaterThanOrEqual(8);
+    expect(extended.startsWith(shortIdOf(runA))).toBe(true);
+
+    const direct = formatStatusTable(readStateFile(statePathA), false, undefined, {
+      shortId: extended,
+    });
+    expect(direct).toContain(`Run:       ${runA} (${extended})\n`);
+    expect(hintRef(direct, "show")).toBe(extended);
+    expect(hintRef(direct, "approve")).toBe(extended);
+    expect(direct).not.toContain(`loom approve ${runA}`);
+
+    // Through the CLI, the extended ID is what the hints print and it resolves to runA.
+    expect(resolveRunIdInDir(runsDir, extended)).toBe(runA);
+    const status = await runCapture(["status", extended]);
+    expect(status.code).toBe(0);
+    expect(status.out).toContain(`Run:       ${runA} (${extended})\n`);
+    expect(hintRef(status.out, "approve")).toBe(extended);
+    expect(hintRef(status.out, "show")).toBe(extended);
+  });
+
+  test("loom show for a planning run prints the status hint with the short ID and keeps the full Plan Log path", async () => {
+    const runId = "20261228-120021-show-planning";
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot: createTempDir("loom-run-id-planning-repo-"),
+      status: "planning",
+    });
+    const planLog = join(runsDir, runId, "logs", "plan.log");
+    writeStateAtomic(statePath, { ...readStateFile(statePath), plan_log: planLog });
+    const shortId = shortIdOf(runId);
+
+    const shown = await runCapture(["show", shortId]);
+
+    expect(shown.code).toBe(0);
+    expect(shown.out).toContain(`Check progress with: loom status ${shortId}\n`);
+    expect(shown.out).not.toContain(`loom status ${runId}`);
+    expect(shown.out).toContain(`Plan Log:  ${planLog}\n`);
+    expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
+
+    const status = await runCapture(["status", shortId, "--json"]);
+    expect(status.code).toBe(0);
+    expect((JSON.parse(status.out) as { run_id: string }).run_id).toBe(runId);
+  });
+
+  test("loom approve on a partial_failure run points at loom resume with the short ID", async () => {
+    const runId = "20261228-120022-approve-partial";
+    const repoRoot = createTempDir("loom-run-id-partial-repo-");
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "partial_failure",
+      taskStatus: "blocked",
+    });
+    const shortId = shortIdOf(runId);
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["approve", shortId], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424260;
+      },
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain(`use \`loom resume ${shortId}\``);
+    expect(result.err).not.toContain(`loom resume ${runId}`);
+    expect(spawned).toHaveLength(0);
+    expect(readStateFile(statePath).status).toBe("partial_failure");
+
+    expect(resolveRunIdInDir(runsDir, hintRef(result.err, "resume"))).toBe(runId);
+  });
+
+  test("loom pr push failure prints a rerun hint with the short ID and preserved flags that resolves back", async () => {
+    const runId = "20261228-120023-pr-push-fail";
+    const repoRoot = await createGitRepo();
+    const remoteDir = createTempDir("loom-run-id-pr-push-remote-");
+    await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
+    await runGit(["remote", "add", "origin", remoteDir], repoRoot);
+    await runGit(["remote", "add", "upstream", remoteDir], repoRoot);
+    await runGit(["branch", `feat/${runId}`], repoRoot);
+    const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
+    const shortId = shortIdOf(runId);
+
+    const result = await runCapture(
+      ["pr", shortId, "--draft", "--title", "Ship it now", "--remote", "upstream"],
+      { cwd: repoRoot, prCommandRunner: createPushFailingRunner() },
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.out).toContain(`loom pr ${shortId} --draft --title 'Ship it now' --remote upstream`);
+    expect(result.out).not.toContain(`loom pr ${runId}`);
+    expect(readStateFile(statePath).pr_url).toBeUndefined();
+
+    expect(resolveRunIdInDir(runsDir, hintRef(result.out, "pr"))).toBe(runId);
+  });
+
+  test("persistMergeMetadata recovery error re-run hint uses the caller-supplied short ID", async () => {
+    const runId = "20261228-120024-merge-recovery";
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot: createTempDir("loom-run-id-merge-recovery-repo-"),
+      status: "completed",
+    });
+    const runDir = join(runsDir, runId);
+    // A directory at statePath lets merge-pending.json be written into runDir, while the atomic
+    // rename onto statePath fails.
+    const blockedStatePath = join(runDir, "state-is-a-directory");
+    mkdirSync(blockedStatePath);
+    const state: StateFile = readStateFile(statePath);
+    // Deliberately an extended ID so the assertion proves the caller-supplied value is printed
+    // rather than a freshly computed 7-char default.
+    const shortId = shortIdOf(runId, 8);
+    expect(shortId).not.toBe(shortIdOf(runId));
+
+    expect(() =>
+      persistMergeMetadata(
+        runId,
+        { runDir, statePath: blockedStatePath },
+        state,
+        { merged_at: "2026-12-28T12:00:00.000Z", merge_commit: "abc1234" },
+        "Merge of this run",
+        shortId,
+      ),
+    ).toThrow(`Re-run "loom merge ${shortId}" to record the merge metadata`);
+    expect(existsSync(join(runDir, "merge-pending.json"))).toBe(true);
+
+    // The supplied short ID printed in the re-run hint resolves back to the canonical run.
+    expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
   });
 });

@@ -8,6 +8,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +24,12 @@ import {
   formatStatusTable,
   getUsageText,
   isPidAlive,
+  computeShortIdForRun,
+  computeShortIdsForRunsDir,
+  findMostRecentRunId,
   parseCliArgs,
+  persistMergeMetadata,
+  resolveRunIdInDir,
   runCli,
   slugify,
   type SpawnDaemonOptions,
@@ -54,12 +60,25 @@ import {
   type TasksFile,
   type ThinkingLevel,
 } from "../src/schemas.ts";
+import { computeRunHash, formatShortIds } from "../src/engine/run-id.ts";
 
 const tempDirs: string[] = [];
 const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
 const originalLoomGlobalConfig = process.env.LOOM_GLOBAL_CONFIG;
 const originalLoomGatesConfig = process.env.LOOM_GATES_CONFIG;
 let runsDir = "";
+
+/**
+ * Extracts the canonical full run ID from `loom plan` output, which prints
+ * `Run ID: <short-id> (<run-id>)`.
+ */
+function extractPlanRunId(output: string): string {
+  const match = output.match(/Run ID:\s+[0-9a-f]{7,}\s+\((\S+)\)/);
+  if (!match?.[1]) {
+    throw new Error(`Expected "Run ID: <short-id> (<run-id>)" in output, got:\n${output}`);
+  }
+  return match[1];
+}
 
 function createTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -252,6 +271,42 @@ describe("CLI --thinking role propagation", () => {
     return globalConfigPath;
   }
 
+  test("plan --foreground prints a 7-char short ID that resolves back to the run", async () => {
+    const repoRoot = await createTempGitRepo();
+    const globalConfigPath = writeGlobalConfig([]);
+    const adapters = createThinkingRecorder([]);
+
+    const planIo = createIoCapture();
+    const planCode = await runCli(
+      ["plan", "Short id plan", "--base", "main", "--foreground"],
+      {
+        cwd: repoRoot,
+        globalConfigPath,
+        adapters,
+        stdout: planIo.stdout,
+        stderr: planIo.stderr,
+      },
+    );
+    expect(planCode).toBe(0);
+
+    const runId = extractPlanRunId(planIo.getOut());
+    const shortId = computeRunHash(runId).slice(0, 7);
+    expect(planIo.getOut()).toContain(`\nRun ID: ${shortId} (${runId})\n`);
+    expect(planIo.getOut()).toContain(
+      `Status: awaiting_approval (run \`loom approve ${shortId}\` to start)`,
+    );
+
+    const statusIo = createIoCapture();
+    const statusCode = await runCli(["status", shortId, "--json"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      stdout: statusIo.stdout,
+      stderr: statusIo.stderr,
+    });
+    expect(statusCode).toBe(0);
+    expect((JSON.parse(statusIo.getOut()) as { run_id: string }).run_id).toBe(runId);
+  });
+
   test("plan --foreground and replan pass the configured planner thinking level", async () => {
     const repoRoot = await createTempGitRepo();
     const globalConfigPath = writeGlobalConfig([
@@ -275,7 +330,7 @@ describe("CLI --thinking role propagation", () => {
     );
     expect(planCode).toBe(0);
     expect(seen).toEqual(["medium"]);
-    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runId = extractPlanRunId(planIo.getOut());
 
     const replanIo = createIoCapture();
     const replanCode = await runCli(["replan", runId, "Keep it simple"], {
@@ -307,7 +362,7 @@ describe("CLI --thinking role propagation", () => {
       },
     );
     expect(planCode).toBe(0);
-    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runId = extractPlanRunId(planIo.getOut());
 
     const replanCode = await runCli(["replan", runId, "Keep it simple"], {
       cwd: repoRoot,
@@ -342,7 +397,7 @@ describe("CLI --thinking role propagation", () => {
       },
     );
     expect(planCode).toBe(0);
-    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runId = extractPlanRunId(planIo.getOut());
 
     const replanCode = await runCli(["replan", runId, "Keep it simple", "--thinking=xhigh"], {
       cwd: repoRoot,
@@ -376,7 +431,7 @@ describe("CLI --thinking role propagation", () => {
     );
     expect(planCode).toBe(0);
     expect(plannerOpts?.cliOverrides.thinking).toBe("high");
-    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runId = extractPlanRunId(planIo.getOut());
 
     // Seed an awaiting_approval run so approve reaches the daemon spawn.
     const runDir = join(runsDir, runId);
@@ -539,9 +594,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       stderr: planIo.stderr,
     });
     expect(planCode).toBe(0);
-    const runIdMatch = planIo.getOut().match(/Run ID:\s+(\S+)/);
-    expect(runIdMatch).not.toBeNull();
-    const runId = runIdMatch![1]!;
+    const runId = extractPlanRunId(planIo.getOut());
 
     const runDir = join(runsDir, runId);
     expect(existsSync(join(runDir, "spec.md"))).toBe(true);
@@ -980,7 +1033,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     );
     expect(code).toBe(0);
 
-    const runId = io.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runId = extractPlanRunId(io.getOut());
     const runDir = join(storageRoot, runId);
     expect(existsSync(join(runDir, "tasks.json"))).toBe(true);
     expect(existsSync(join(runDir, "state.json"))).toBe(true);
@@ -1306,7 +1359,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
           stderr: firstIo.stderr,
         }),
       ).toBe(0);
-      const firstRunId = firstIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+      const firstRunId = extractPlanRunId(firstIo.getOut());
       const firstRunDir = join(runsDir, firstRunId);
       const firstSpec = readFileSync(join(firstRunDir, "spec.md"), "utf-8");
 
@@ -1319,7 +1372,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
           stderr: secondIo.stderr,
         }),
       ).toBe(0);
-      const secondRunId = secondIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+      const secondRunId = extractPlanRunId(secondIo.getOut());
 
       expect(secondRunId).not.toBe(firstRunId);
       expect(existsSync(join(runsDir, secondRunId, "tasks.json"))).toBe(true);
@@ -1612,7 +1665,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       stderr: planIo.stderr,
     });
     expect(planCode).toBe(0);
-    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runId = extractPlanRunId(planIo.getOut());
     expect(plannerModels[0]).toBe("env-planner-model");
 
     // replan
@@ -2536,7 +2589,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
       ),
     ).toBe(1);
     expect(io.getOut()).toContain(
-      `loom pr ${runId} --draft --title 'Ship it now' --remote upstream`,
+      `loom pr ${computeRunHash(runId).slice(0, 7)} --draft --title 'Ship it now' --remote upstream`,
     );
   });
 });
@@ -2645,5 +2698,149 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
     // Unknown subcommand -> error message
     await registeredOpts!.handler("_daemon r1", ctx);
     expect(sentMessages[1]?.content).toContain('Unknown /loom subcommand "_daemon"');
+  });
+});
+
+describe("persistMergeMetadata recovery hint", () => {
+  test("re-run hint prints the caller-supplied short ID and the recovery marker is kept", () => {
+    const dir = createTempDir("loom-persist-merge-");
+    const runId = "20261228-120000-recovery-hint-run";
+    const runDir = join(dir, runId);
+    mkdirSync(runDir, { recursive: true });
+    // A regular file in the parent path makes the atomic state write fail (ENOTDIR).
+    writeFileSync(join(runDir, "blocker"), "not a directory\n", "utf-8");
+    const statePath = join(runDir, "blocker", "state.json");
+    const state: StateFileInput = {
+      run_id: runId,
+      repo_root: dir,
+      status: "completed",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {},
+    };
+    const shortId = computeRunHash(runId).slice(0, 7);
+
+    expect(() =>
+      persistMergeMetadata(
+        runId,
+        { runDir, statePath },
+        state as StateFile,
+        { merged_at: "2026-12-28T12:00:00.000Z", merge_commit: "abc1234" },
+        "Merge of this run",
+        shortId,
+      ),
+    ).toThrow(`Re-run "loom merge ${shortId}" to record the merge metadata`);
+    expect(existsSync(join(runDir, "merge-pending.json"))).toBe(true);
+  });
+});
+
+/** Writes a schema-valid `state.json` so the run is picked up by the runs-root scan. */
+function writeRunStateFixture(runDir: string, runId: string): void {
+  mkdirSync(runDir, { recursive: true });
+  const state: StateFileInput = {
+    run_id: runId,
+    repo_root: runDir,
+    status: "awaiting_approval",
+    pid: null,
+    started_at: "2026-12-28T12:00:00.000Z",
+    updated_at: "2026-12-28T12:00:00.000Z",
+    tasks: {},
+  };
+  writeFileSync(join(runDir, "state.json"), JSON.stringify(state), "utf-8");
+}
+
+describe("computeShortIdForRun", () => {
+  test("returns the collision-aware short ID computed over the stored runs plus the target run", () => {
+    const dir = createTempDir("loom-short-id-");
+    const storedRunId = "20261228-120000-stored-run";
+    const targetRunId = "20261228-120001-target-run";
+    mkdirSync(join(dir, storedRunId), { recursive: true });
+    writeFileSync(
+      join(dir, storedRunId, "state.json"),
+      JSON.stringify({ run_id: storedRunId, status: "planning", tasks: {} }),
+      "utf-8",
+    );
+
+    // The target run is not on disk yet, but it still participates in the collision check.
+    const expected = formatShortIds([storedRunId, targetRunId]).get(targetRunId);
+    expect(expected).toMatch(/^[0-9a-f]{7,}$/);
+    expect(computeShortIdForRun(dir, targetRunId)).toBe(expected!);
+  });
+
+  test("falls back to the run directory name when the runs root cannot be listed", () => {
+    const dir = createTempDir("loom-short-id-unlistable-");
+    // A regular file at the runs root path exists but cannot be read as a directory.
+    const runsRoot = join(dir, "runs-root-file");
+    writeFileSync(runsRoot, "not a directory\n", "utf-8");
+    const runId = "20261228-120002-unlistable-run";
+
+    // A hash prefix cannot be resolved without listing the root, so the directory name is the
+    // usable hint (exact directory lookup works without listing).
+    expect(computeShortIdForRun(runsRoot, runId)).toBe(runId);
+  });
+
+  test("falls back to the directory name, not the stored run_id, when the root cannot be listed", () => {
+    const dir = createTempDir("loom-short-id-renamed-");
+    // A regular file at the runs root path makes readdir fail (ENOTDIR).
+    const runsRoot = join(dir, "runs-root-file");
+    writeFileSync(runsRoot, "not a directory\n", "utf-8");
+    const storedRunId = "20261228-120003-restored-run";
+    const dirName = "restored-dir";
+
+    // A renamed or restored run: the directory name differs from the stored run_id, and only the
+    // directory name resolves by exact lookup when the root cannot be listed.
+    expect(computeShortIdForRun(runsRoot, storedRunId, dirName)).toBe(dirName);
+  });
+
+  test("hashes the stored run_id for a renamed run when the root can be listed", () => {
+    const dir = createTempDir("loom-short-id-renamed-listed-");
+    const storedRunId = "20261228-120004-renamed-run";
+    const dirName = "renamed-dir";
+    mkdirSync(join(dir, dirName), { recursive: true });
+    writeFileSync(
+      join(dir, dirName, "state.json"),
+      JSON.stringify({ run_id: storedRunId, status: "awaiting_approval", tasks: {} }),
+      "utf-8",
+    );
+
+    expect(computeShortIdForRun(dir, storedRunId, dirName)).toBe(
+      computeRunHash(storedRunId).slice(0, 7),
+    );
+  });
+
+  test("resolves a run symlinked into the runs root from a separate directory", () => {
+    const storage = createTempDir("loom-short-id-symlink-storage-");
+    const runsRoot = createTempDir("loom-short-id-symlink-root-");
+    const runId = "20261228-120005-symlinked-run";
+    const linkName = "symlinked-link";
+    const realRunDir = join(storage, runId);
+    mkdirSync(realRunDir, { recursive: true });
+    writeRunStateFixture(realRunDir, runId);
+    symlinkSync(realRunDir, join(runsRoot, linkName));
+
+    const shortId = computeShortIdForRun(runsRoot, runId, linkName);
+    expect(shortId).toBe(computeRunHash(runId).slice(0, 7));
+    // The printed short ID must resolve back to the symlinked directory name.
+    expect(resolveRunIdInDir(runsRoot, shortId)).toBe(linkName);
+    expect(computeShortIdsForRunsDir(runsRoot).get(runId)).toBe(shortId);
+    expect(findMostRecentRunId(runsRoot)).toBe(linkName);
+  });
+
+  test("ignores dangling symlinks and symlinks to regular files in the runs root", () => {
+    const runsRoot = createTempDir("loom-short-id-ignored-links-");
+    const runId = "20261228-120006-real-run";
+    writeRunStateFixture(join(runsRoot, runId), runId);
+    const plainFile = join(runsRoot, "plain.txt");
+    writeFileSync(plainFile, "not a run\n", "utf-8");
+    symlinkSync(join(runsRoot, "does-not-exist"), join(runsRoot, "dangling-link"));
+    symlinkSync(plainFile, join(runsRoot, "file-link"));
+
+    const shortIds = computeShortIdsForRunsDir(runsRoot);
+    expect([...shortIds.keys()]).toEqual([runId]);
+    expect(findMostRecentRunId(runsRoot)).toBe(runId);
+    expect(computeShortIdForRun(runsRoot, runId)).toBe(computeRunHash(runId).slice(0, 7));
+    expect(() => resolveRunIdInDir(runsRoot, "dangling-link")).toThrow();
+    expect(resolveRunIdInDir(runsRoot, runId)).toBe(runId);
   });
 });

@@ -457,13 +457,33 @@ interface StoredRun {
   state: StateFile;
 }
 
+/**
+ * `Dirent.isDirectory()` is false for symbolic links, but a run directory may be symlinked into
+ * the runs root (for example after moving it to another volume). Such links are followed so the
+ * run is listed, short-ID'd, and resolvable like any other run. Regular files, dangling links, and
+ * links to non-directories are not runs and are ignored.
+ */
+function isSymlinkedDirectory(
+  runsRoot: string,
+  entry: { name: string; isFile(): boolean },
+): boolean {
+  if (entry.isFile()) {
+    return false;
+  }
+  try {
+    return statSync(join(runsRoot, entry.name)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function* readStoredRuns(runsRoot: string): Generator<StoredRun> {
   if (!existsSync(runsRoot)) {
     return;
   }
 
   for (const entry of readdirSync(runsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
+    if (!entry.isDirectory() && !isSymlinkedDirectory(runsRoot, entry)) {
       continue;
     }
     const statePath = join(runsRoot, entry.name, "state.json");
@@ -486,6 +506,34 @@ function* readStoredRuns(runsRoot: string): Generator<StoredRun> {
 export function computeShortIdsForRunsDir(runsRoot: string): Map<string, string> {
   const runIds = [...readStoredRuns(runsRoot)].map(({ state }) => state.run_id);
   return formatShortIds(runIds);
+}
+
+/**
+ * Computes the collision-aware short ID for a single run in `runsRoot`. The run itself is
+ * always included in the collision check, so the returned ID resolves back to `runId`.
+ *
+ * `runId` is the stored canonical `run_id`; `dirName` is the run directory name (defaults to
+ * `runId`). When the runs root cannot be listed (for example EACCES on a traverse-only root),
+ * short-ID lookup is unavailable, so a hash prefix would not resolve. In that case `dirName` is
+ * returned instead: exact directory lookup resolves it even when the root cannot be listed, and
+ * it stays correct when a renamed or restored run's directory differs from its stored `run_id`.
+ */
+export function computeShortIdForRun(
+  runsRoot: string,
+  runId: string,
+  dirName: string = runId,
+): string {
+  let runIds: string[];
+  try {
+    runIds = [...readStoredRuns(runsRoot)].map(({ state }) => state.run_id);
+  } catch {
+    return dirName;
+  }
+  if (!runIds.includes(runId)) {
+    runIds.push(runId);
+  }
+  const shortIds = formatShortIds(runIds);
+  return shortIds.get(runId) ?? computeRunHash(runId).slice(0, 7);
 }
 
 type RunStart = Pick<StateFile, "started_at" | "run_id">;
@@ -965,8 +1013,8 @@ export function formatStatusTable(
   if (state.status === "awaiting_approval") {
     lines.push("");
     lines.push("Next steps:");
-    lines.push(`  loom show ${state.run_id}      View the generated plan`);
-    lines.push(`  loom approve ${state.run_id}   Approve the plan and start execution`);
+    lines.push(`  loom show ${shortId}      View the generated plan`);
+    lines.push(`  loom approve ${shortId}   Approve the plan and start execution`);
   }
 
   return `${lines.join("\n")}\n`;
@@ -1488,9 +1536,10 @@ async function handlePlan(
 
       const planMd = readFileSync(join(runDir, "plan.md"), "utf-8");
       deps.stdout(planMd);
-      deps.stdout(`\nRun ID: ${runId}\n`);
+      const shortId = computeShortIdForRun(runsRoot, runId);
+      deps.stdout(`\nRun ID: ${shortId} (${runId})\n`);
       deps.stdout(
-        `Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`,
+        `Status: awaiting_approval (run \`loom approve ${shortId}\` to start)\n`,
       );
       return 0;
     } catch (err) {
@@ -1554,11 +1603,12 @@ async function handlePlan(
     }
   }
 
-  deps.stdout(`Run ID: ${runId}\n`);
+  const shortId = computeShortIdForRun(runsRoot, runId);
+  deps.stdout(`Run ID: ${shortId} (${runId})\n`);
   deps.stdout(`Status: planning (pid ${pid})\n`);
   deps.stdout(`Logs:   ${planLogPath}\n`);
   deps.stdout(
-    `Check progress with \`loom list\` or \`loom status ${runId}\`, then view the plan with \`loom show ${runId}\`.\n`,
+    `Check progress with \`loom list\` or \`loom status ${shortId}\`, then view the plan with \`loom show ${shortId}\`.\n`,
   );
   return 0;
 }
@@ -1702,8 +1752,9 @@ async function handleApprove(
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
   }
   if (state.status !== "awaiting_approval") {
+    const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
     throw new Error(
-      `Cannot approve run "${runId}": status is "${state.status}" (expected "awaiting_approval"; use \`loom resume ${runId}\` to continue an interrupted run)`,
+      `Cannot approve run "${runId}": status is "${state.status}" (expected "awaiting_approval"; use \`loom resume ${shortId}\` to continue an interrupted run)`,
     );
   }
 
@@ -1868,9 +1919,7 @@ function handleStatus(
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   const pidAlive = isPidAlive(state.pid);
-  const shortId =
-    computeShortIdsForRunsDir(runsRoot).get(state.run_id) ??
-    computeRunHash(state.run_id).slice(0, 7);
+  const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
 
   let tasksFile: TasksFile | undefined;
   if (existsSync(paths.tasksPath)) {
@@ -1918,9 +1967,7 @@ export function handleShow(
   const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
-  const shortId =
-    computeShortIdsForRunsDir(runsRoot).get(state.run_id) ??
-    computeRunHash(state.run_id).slice(0, 7);
+  const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
 
   if (state.status === "planning") {
     const lines = [
@@ -1936,7 +1983,7 @@ export function handleShow(
     if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
       lines.push(`Plan Log:  ${state.plan_log}`);
     }
-    lines.push(`Check progress with: loom status ${runId}`);
+    lines.push(`Check progress with: loom status ${shortId}`);
     deps.stdout(`${lines.join("\n")}\n`);
     return 0;
   }
@@ -2442,12 +2489,13 @@ function clearPendingMerge(runDir: string): void {
  * the atomic write fails so a later merge invocation can record the metadata without
  * repeating the git merge.
  */
-function persistMergeMetadata(
+export function persistMergeMetadata(
   runId: string,
   paths: { runDir: string; statePath: string },
   state: StateFile,
   metadata: PendingMergeMetadata,
   context: string,
+  shortId: string = computeRunHash(runId).slice(0, 7),
 ): void {
   const pendingPath = getPendingMergePath(paths.runDir);
   let recoveryMarkerSaved = false;
@@ -2478,7 +2526,7 @@ function persistMergeMetadata(
       `but the run state could not be updated: ${detail}. The merge was not rolled back.`;
     if (recoveryMarkerSaved) {
       throw new Error(
-        `${landed} Re-run "loom merge ${runId}" to record the merge metadata without merging again, ` +
+        `${landed} Re-run "loom merge ${shortId}" to record the merge metadata without merging again, ` +
           `or set merged_at and merge_commit in ${paths.statePath}.`,
       );
     }
@@ -2692,6 +2740,9 @@ async function handlePr(
   const specContent = existsSync(paths.specPath)
     ? readFileSync(paths.specPath, "utf-8")
     : null;
+  // Resolve the short ID before publishing anything so the rerun hint is ready regardless of how
+  // the runs root behaves once branches are pushed and PRs are opened.
+  const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
   const result = await executePr({
     runId,
     state,
@@ -2711,7 +2762,7 @@ async function handlePr(
     return 0;
   }
 
-  const rerunCommand = buildPrRerunCommand(runId, { draft, titleOverride, remote });
+  const rerunCommand = buildPrRerunCommand(shortId, { draft, titleOverride, remote });
   const summary = formatPrResult(runId, result, draft, rerunCommand);
   deps.stdout(summary.text);
   return summary.hadFailures ? 1 : 0;
@@ -2750,6 +2801,9 @@ async function handleMerge(
   const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
+  // Hash the stored run_id so the short ID resolves via short-ID lookup; fall back to the
+  // directory name (`runId`) when the runs root cannot be listed.
+  const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
 
   const stateHasMergeCommits =
     state.merge_commits !== undefined &&
@@ -2762,7 +2816,14 @@ async function handleMerge(
       state.merge_commit === null &&
       !stateHasMergeCommits
     ) {
-      persistMergeMetadata(runId, paths, state, pendingMerge, "Merge of this run");
+      persistMergeMetadata(
+        runId,
+        paths,
+        state,
+        pendingMerge,
+        "Merge of this run",
+        shortId,
+      );
       deps.stdout(
         `Recorded merge metadata for run "${runId}" at commit ${pendingMerge.merge_commit} (merged at ${pendingMerge.merged_at}); no additional merge was performed.\n`,
       );
@@ -2969,7 +3030,7 @@ async function handleMerge(
     mergeTargets.length === 1
       ? `Merge of "${mergeTargets[0]!.repo.feature_branch}" into "${mergeTargets[0]!.repo.base_branch}"`
       : `Merge of run "${runId}" across ${mergeTargets.length} repositories`;
-  persistMergeMetadata(runId, paths, state, mergeMetadata, mergeContext);
+  persistMergeMetadata(runId, paths, state, mergeMetadata, mergeContext, shortId);
 
   for (const { result } of mergedBranches) {
     if (result.branchDeleteError !== undefined) {
