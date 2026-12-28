@@ -149,6 +149,31 @@ export function extractJsonCandidates(rawOutput: string): string[] {
   return candidates;
 }
 
+/** Strips the backslash from unrecognized escapes inside JSON strings. */
+function repairUnrecognizedEscapes(candidate: string): string {
+  const validEscapes = '"\\/bfnrtu';
+  let repaired = "";
+  let inString = false;
+
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i]!;
+    if (inString && ch === "\\" && i + 1 < candidate.length) {
+      // Consume both characters so escaped quotes and backslashes aren't rescanned.
+      const next = candidate[++i]!;
+      if (next === "u" && !/^[0-9a-f]{4}$/i.test(candidate.slice(i + 1, i + 5))) {
+        // Don't accidentally repair a malformed Unicode escape by removing a later backslash.
+        return candidate;
+      }
+      repaired += validEscapes.includes(next) ? ch + next : next;
+    } else {
+      if (ch === '"') inString = !inString;
+      repaired += ch;
+    }
+  }
+
+  return repaired;
+}
+
 /**
  * Extracts JSON from `rawOutput` (supporting plain JSON, fenced ```json blocks,
  * and JSON embedded in prose) and validates it against the provided Zod schema.
@@ -169,10 +194,14 @@ export function parseStructuredOutput<T>(rawOutput: string, schema: z.ZodType<T>
     let parsed: unknown;
     try {
       parsed = JSON.parse(candidate);
-      parsedAnyJson = true;
     } catch {
-      continue;
+      try {
+        parsed = JSON.parse(repairUnrecognizedEscapes(candidate));
+      } catch {
+        continue;
+      }
     }
+    parsedAnyJson = true;
 
     const result = schema.safeParse(parsed);
     if (result.success) {

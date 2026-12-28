@@ -206,6 +206,50 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
     });
   });
 
+  test("parses valid JSON containing normal escape sequences unchanged", () => {
+    const output = '{"approved": false, "issues": ["line\\nbreak", "tab\\there"]}';
+    expect(parseStructuredOutput(output, ReviewerOutputSchema)).toEqual({
+      approved: false,
+      issues: ["line\nbreak", "tab\there"],
+    });
+  });
+
+  test("repairs unrecognized escapes while preserving valid escapes in the same string", () => {
+    const output = 'Review: {"approved": false, "issues": ["see \\"\\`loom\\`\\" at \\u002Ftmp\\."]}';
+    expect(parseStructuredOutput(output, ReviewerOutputSchema)).toEqual({
+      approved: false,
+      issues: ['see "`loom`" at /tmp.'],
+    });
+  });
+
+  test("preserves a valid escaped backslash followed by a backtick, standalone and during repair", () => {
+    // Standalone: `\\` followed by a literal backtick parses without repair.
+    const standalone = '{"approved": false, "issues": ["path: C:\\\\`name`"]}';
+    expect(parseStructuredOutput(standalone, ReviewerOutputSchema)).toEqual({
+      approved: false,
+      issues: ["path: C:\\`name`"],
+    });
+
+    // During repair: an invalid escape elsewhere must not break the `\\` pair.
+    const duringRepair = '{"approved": false, "issues": ["path: C:\\\\`name`", "use \\`loom\\` to start"]}';
+    expect(parseStructuredOutput(duringRepair, ReviewerOutputSchema)).toEqual({
+      approved: false,
+      issues: ["path: C:\\`name`", "use `loom` to start"],
+    });
+  });
+
+  test("still throws for genuinely malformed JSON", () => {
+    const malformed = [
+      '{"approved": false "issues": ["use \\`loom\\`"]}', // Missing comma.
+      '{"approved": \\false, "issues": []}', // Backslash outside a string.
+      '{"approved": false, "issues": ["\\u12\\34"]}', // Malformed Unicode escape.
+    ];
+    for (const output of malformed) {
+      expect(() => parseStructuredOutput(output, ReviewerOutputSchema))
+        .toThrow(/Failed to parse valid JSON from agent output/);
+    }
+  });
+
   test("throws StructuredOutputError when JSON is missing or invalid for schema", () => {
     expect(() =>
       parseStructuredOutput("No json here at all", ReviewerOutputSchema),
