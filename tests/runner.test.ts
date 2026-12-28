@@ -26,6 +26,7 @@ import {
 import { runGit } from "../src/engine/git.ts";
 import {
   Semaphore,
+  createInitialState,
   readStateFile,
   runOrchestrator,
   writeStateAtomic,
@@ -2291,5 +2292,195 @@ describe("runOrchestrator integration", () => {
     expect(existsSync(wtPath)).toBe(false);
     const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/loom/${runId}/t1`], repoRoot);
     expect(refCheck.exitCode).not.toBe(0);
+  });
+
+  test("single-repo plans with an explicit repos map honor gatesConfigPath over repo .loom/gates.yaml", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const featureBranch = `feat/${runId}`;
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repoRoot,
+      repos: {
+        default: {
+          path: repoRoot,
+          base_branch: "main",
+          feature_branch: featureBranch,
+        },
+      },
+      tasks: [
+        {
+          id: "t1",
+          title: "Write work file",
+          repo: "default",
+          depends_on: [],
+          files: ["work.txt"],
+          instructions: "Create work.txt",
+          acceptance_criteria: ["work.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+    writeStateAtomic(
+      join(runDir, "state.json"),
+      createInitialState(tasksFile, "awaiting_approval", null),
+    );
+
+    // Conflicting repo-local gates that would fail every task and E2E gate if loaded.
+    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    writeFileSync(
+      join(repoRoot, ".loom", "gates.yaml"),
+      [
+        "worktree_setup:",
+        '  - "echo default-setup > default-setup.txt"',
+        "gates:",
+        '  "*.txt":',
+        '    - "exit 1"',
+        "e2e_gates:",
+        '  - "exit 1"',
+      ].join("\n"),
+      "utf-8",
+    );
+
+    const configDir = makeTempDir("loom-runner-custom-gates-");
+    const globalConfigPath = join(configDir, "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      JSON.stringify({
+        engine: { worktree_root: worktreeRoot },
+        defaults: {
+          harness: "mock",
+          max_turns: 10,
+          idle_timeout_sec: 30,
+          context_files: [],
+        },
+        roles: {
+          builder: { max_retries: 0 },
+          investigator: { max_steered_attempts: 0 },
+        },
+      }),
+      "utf-8",
+    );
+    const customGatesPath = join(configDir, "custom-gates.yaml");
+    writeFileSync(
+      customGatesPath,
+      [
+        "worktree_setup:",
+        '  - "echo custom-setup > custom-setup.txt"',
+        "gates:",
+        '  "*.txt":',
+        '    - "test -f custom-setup.txt"',
+        "e2e_gates:",
+        '  - "test -f custom-setup.txt"',
+      ].join("\n"),
+      "utf-8",
+    );
+
+    let observedSetup = "none";
+    const adapters = new AdapterRegistry([
+      {
+        name: "mock",
+        async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+          const { role } = detectRoleFromLogPath(opts.logPath);
+          if (role === "builder") {
+            if (existsSync(join(opts.cwd, "custom-setup.txt"))) {
+              observedSetup = "custom";
+            } else if (existsSync(join(opts.cwd, "default-setup.txt"))) {
+              observedSetup = "default";
+            }
+            writeFileSync(join(opts.cwd, "work.txt"), "work\n", "utf-8");
+            return { rawOutput: "implemented", exitCode: 0, timedOut: false };
+          }
+          if (role === "reviewer") {
+            return {
+              rawOutput: JSON.stringify({ approved: true, issues: [] }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          throw new Error(`Unexpected role ${role}`);
+        },
+      },
+    ]);
+
+    let stdout = "";
+    let stderr = "";
+    const code = await runCli(["approve", runId, "--foreground"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      gatesConfigPath: customGatesPath,
+      adapters,
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: (text) => {
+        stderr += text;
+      },
+    });
+    expect(stderr).not.toContain("failed");
+    expect(code).toBe(0);
+    expect(stdout).toContain("completed");
+
+    const state = readStateFile(join(runDir, "state.json"));
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(observedSetup).toBe("custom");
+    expect(state.e2e_gates.status).toBe("passed");
+    expect(state.e2e_gates.results).toEqual([
+      {
+        command: "test -f custom-setup.txt",
+        exit_code: 0,
+        output: "",
+      },
+    ]);
+  });
+
+  test("reruns E2E gates when the recorded E2E worktree directory was deleted but still registered", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-stale-e2e";
+    const featureBranch = `feat/${runId}`;
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repoRoot,
+      tasks: [],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    await runGit(["branch", featureBranch, "main"], repoRoot);
+    mkdirSync(worktreeRoot, { recursive: true });
+    const e2eWorktreePath = join(worktreeRoot, `${runId}-e2e`);
+    const addRes = await runGit(
+      ["worktree", "add", "--detach", e2eWorktreePath, featureBranch],
+      repoRoot,
+    );
+    expect(addRes.exitCode).toBe(0);
+    // Simulate an interrupted run whose E2E checkout directory was deleted externally,
+    // leaving a stale worktree registration in Git.
+    rmSync(e2eWorktreePath, { recursive: true, force: true });
+    expect(existsSync(e2eWorktreePath)).toBe(false);
+    const beforeList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+    expect(beforeList.stdout).toContain(e2eWorktreePath);
+
+    const config = makeTestConfig(worktreeRoot, {
+      e2eGates: ["test -f README.md"],
+    });
+    const { state, e2eResult } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+    });
+
+    expect(state.status).toBe("completed");
+    expect(state.e2e_gates.status).toBe("passed");
+    expect(state.e2e_gates.results).toHaveLength(1);
+    expect(state.e2e_gates.results[0]?.exit_code).toBe(0);
+    expect(e2eResult?.passed).toBe(true);
+    expect(existsSync(e2eWorktreePath)).toBe(false);
+    const afterList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+    expect(afterList.stdout).not.toContain(e2eWorktreePath);
   });
 });

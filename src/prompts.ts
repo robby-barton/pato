@@ -154,6 +154,14 @@ export function buildReplanPrompt(options: BuildReplanPromptOptions): string {
   return sections.join("\n\n");
 }
 
+export interface CrossRepoUpstreamChange {
+  taskId: string;
+  taskTitle?: string;
+  repoAlias: string;
+  commitSha: string;
+  diff: string;
+}
+
 export interface BuildBuilderPromptOptions {
   task: Task;
   spec: string;
@@ -164,7 +172,37 @@ export interface BuildBuilderPromptOptions {
     guidance: string;
   };
   reviewIssues?: string[];
+  crossRepoChanges?: CrossRepoUpstreamChange[];
   attempt: number;
+}
+
+function createDiffFence(diff: string): string {
+  let maxBacktickRun = 0;
+  for (const match of diff.matchAll(/`+/g)) {
+    maxBacktickRun = Math.max(maxBacktickRun, match[0].length);
+  }
+  return "`".repeat(Math.max(3, maxBacktickRun + 1));
+}
+
+function formatCrossRepoChangesSection(
+  changes: CrossRepoUpstreamChange[],
+): string {
+  const rendered = changes
+    .filter((change) => change.diff.trim().length > 0)
+    .map((change) => {
+      const shortSha = change.commitSha.slice(0, 7);
+      const title = change.taskTitle?.trim();
+      const heading = `### Upstream Task: ${change.taskId} (repo: \`${change.repoAlias}\`, commit: \`${shortSha}\`)${title ? ` — ${title}` : ""}`;
+      const fence = createDiffFence(change.diff);
+      const diffBody = change.diff.endsWith("\n") ? change.diff : `${change.diff}\n`;
+      return `${heading}\n\n${fence}diff\n${diffBody}${fence}`;
+    });
+
+  if (rendered.length === 0) {
+    return "";
+  }
+
+  return `## Cross-Repo Upstream Changes\n\nUpstream tasks in other repositories changed code that this task depends on. Use the following diffs as the source of truth for cross-repo contracts and APIs.\n\n${rendered.join("\n\n")}`;
 }
 
 export function buildBuilderPrompt(options: BuildBuilderPromptOptions): string {
@@ -188,6 +226,13 @@ export function buildBuilderPrompt(options: BuildBuilderPromptOptions): string {
 
   if (spec.trim().length > 0) {
     sections.push(`## Overall Specification (Context Only)\n\n${spec.trim()}`);
+  }
+
+  if (options.crossRepoChanges && options.crossRepoChanges.length > 0) {
+    const crossRepoSection = formatCrossRepoChangesSection(options.crossRepoChanges);
+    if (crossRepoSection) {
+      sections.push(crossRepoSection);
+    }
   }
 
   const contextSection = formatContextFilesSection(options.contextFiles ?? []);

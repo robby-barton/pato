@@ -11,7 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { branchExists, getCurrentBranch, getHeadSha, runGit } from "../src/engine/git.ts";
+import {
+  branchExists,
+  getCurrentBranch,
+  getGitCommonDir,
+  getHeadSha,
+  runGit,
+} from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 
@@ -541,6 +547,110 @@ describe("loom merge", () => {
     const state = readStateFile(statePath);
     expect(state.merged_at).not.toBeNull();
     expect(state.merge_commit).toBe(await getHeadSha(repoRoot));
+  });
+
+  test("rejects multi-repo targets sharing a Git common directory via linked worktrees without mutating either repo", async () => {
+    const mainRepo = await initRepo();
+    const runId = "20261228-101100-merge-shared-common-dir";
+    const featureBranch = `feat/${runId}`;
+    expect((await git(mainRepo, ["branch", "release"])).exitCode).toBe(0);
+    await addFeatureCommits(mainRepo, featureBranch, { "shared.txt": "feature\n" });
+
+    const linkedParent = createTempDir("loom-merge-linked-");
+    const linkedRepo = join(linkedParent, "release-wt");
+    expect((await git(mainRepo, ["worktree", "add", linkedRepo, "release"])).exitCode).toBe(0);
+    const linkedReal = realpathSync(linkedRepo);
+    expect(await getGitCommonDir(mainRepo)).toBe(await getGitCommonDir(linkedReal));
+
+    const mainHeadBefore = await getHeadSha(mainRepo);
+    const releaseHeadBefore = await getHeadSha(linkedReal);
+    const featureHeadBefore = (
+      await git(mainRepo, ["rev-parse", featureBranch])
+    ).stdout.trim();
+
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const repos = {
+      api: {
+        path: mainRepo,
+        base_branch: "main",
+        feature_branch: featureBranch,
+      },
+      web: {
+        path: linkedReal,
+        base_branch: "release",
+        feature_branch: featureBranch,
+      },
+    };
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      `${JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: featureBranch,
+          repos,
+          tasks: [
+            {
+              id: "t1",
+              title: "API task",
+              repo: "api",
+              depends_on: [],
+              files: [],
+              instructions: "API work",
+              acceptance_criteria: [],
+            },
+            {
+              id: "t2",
+              title: "Web task",
+              repo: "web",
+              depends_on: [],
+              files: [],
+              instructions: "Web work",
+              acceptance_criteria: [],
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf-8",
+    );
+    const statePath = join(runDir, "state.json");
+    const startedAt = "2026-12-28T00:00:00.000Z";
+    writeStateAtomic(statePath, {
+      run_id: runId,
+      repos,
+      status: "completed",
+      stage: "done",
+      error: null,
+      pid: null,
+      started_at: startedAt,
+      updated_at: startedAt,
+      tasks: {},
+    });
+
+    const result = await merge(runId, [], mainRepo);
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("share the same Git directory");
+    expect(result.err).toContain('"api"');
+    expect(result.err).toContain('"web"');
+    expect(result.err).toContain(runId);
+
+    // Neither base branch nor the shared feature branch was modified.
+    expect(await getHeadSha(mainRepo)).toBe(mainHeadBefore);
+    expect(await getHeadSha(linkedReal)).toBe(releaseHeadBefore);
+    expect(await branchExists(mainRepo, featureBranch)).toBe(true);
+    expect(
+      (await git(mainRepo, ["rev-parse", featureBranch])).stdout.trim(),
+    ).toBe(featureHeadBefore);
+    expect((await git(mainRepo, ["status", "--porcelain"])).stdout.trim()).toBe("");
+    expect((await git(linkedReal, ["status", "--porcelain"])).stdout.trim()).toBe("");
+
+    const state = readStateFile(statePath);
+    expect(state.merged_at).toBeNull();
+    expect(state.merge_commit).toBeNull();
+    expect(state.merge_commits).toBeUndefined();
   });
 
   test("legacy state.json without merged_at/merge_commit fields merges cleanly", async () => {

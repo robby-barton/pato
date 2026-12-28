@@ -33,12 +33,15 @@ import {
   validateDag,
 } from "./engine/dag.ts";
 import {
+  GitError,
   branchExists,
+  checkMergePreflight,
+  cleanupRunRefs,
   ensureFeatureBranch,
   getCurrentBranch,
+  getGitCommonDir,
   getRepoRoot,
   getTaskBranchName,
-  isWorkingTreeClean,
   mergeFeatureBranch,
   removeWorktree,
 } from "./engine/git.ts";
@@ -60,6 +63,7 @@ import {
   TasksFileBaseSchema,
   TasksFileSchema,
   type ReposMap,
+  type RepoTarget,
   type RunStatus,
   type StateFile,
   type TaskStatus,
@@ -631,9 +635,27 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
   const isMultiRepo = repoEntries.length > 1;
   const repoRoot =
     state.repo_root ?? tasksFile?.repo_root ?? repoEntries[0]?.[1].path;
-  const isMerged = state.merged_at !== null || state.merge_commit !== null;
+  const mergeCommitEntries = state.merge_commits
+    ? Object.entries(state.merge_commits)
+    : [];
+  const isMerged =
+    state.merged_at !== null ||
+    state.merge_commit !== null ||
+    mergeCommitEntries.length > 0;
+  let mergeCommitSummary: string | undefined;
+  if (mergeCommitEntries.length > 1) {
+    mergeCommitSummary = mergeCommitEntries
+      .map(([alias, sha]) => `${alias} ${sha.slice(0, 7)}`)
+      .join(", ");
+  } else if (mergeCommitEntries.length === 1) {
+    const [alias, sha] = mergeCommitEntries[0]!;
+    mergeCommitSummary =
+      alias === "default" ? sha.slice(0, 7) : `${alias} ${sha.slice(0, 7)}`;
+  } else if (state.merge_commit !== null) {
+    mergeCommitSummary = state.merge_commit.slice(0, 7);
+  }
   const mergedLine = isMerged
-    ? `Merged:    ${state.merged_at ?? "unknown"}${state.merge_commit !== null ? ` (${state.merge_commit.slice(0, 7)})` : ""}`
+    ? `Merged:    ${state.merged_at ?? "unknown"}${mergeCommitSummary !== undefined ? ` (${mergeCommitSummary})` : ""}`
     : state.status === "completed"
       ? "Merged:    no"
       : null;
@@ -803,20 +825,25 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   try {
     // The daemon changes cwd to repoRoot, so every path passed through the environment
     // must already be resolved against the invoking process's cwd.
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    if (opts.runsDir) {
+      childEnv.LOOM_RUNS_DIR = resolve(opts.runsDir);
+    }
+    if (opts.globalConfigPath) {
+      childEnv.LOOM_GLOBAL_CONFIG = resolve(opts.globalConfigPath);
+    }
+    if (opts.gatesConfigPath) {
+      childEnv.LOOM_GATES_CONFIG = resolve(opts.gatesConfigPath);
+    } else {
+      // Multi-repo runs must let each repo load its own `.loom/gates.yaml`; do not
+      // leak a parent-provided single-repo gates override into the daemon.
+      delete childEnv.LOOM_GATES_CONFIG;
+    }
     const child = spawn(process.execPath, daemonArgs, {
       cwd: opts.repoRoot,
       detached: true,
       stdio: ["ignore", logFd, logFd],
-      env: {
-        ...process.env,
-        ...(opts.runsDir ? { LOOM_RUNS_DIR: resolve(opts.runsDir) } : {}),
-        ...(opts.globalConfigPath
-          ? { LOOM_GLOBAL_CONFIG: resolve(opts.globalConfigPath) }
-          : {}),
-        ...(opts.gatesConfigPath
-          ? { LOOM_GATES_CONFIG: resolve(opts.gatesConfigPath) }
-          : {}),
-      },
+      env: childEnv,
     });
     child.unref();
 
@@ -851,40 +878,6 @@ function ensureRunExists(runsRoot: string, runId: string): {
 }
 
 /**
- * Rejects runs that require multi-repo execution. Multi-repo runs are planned and
- * persisted but cannot yet be executed by the single-repo orchestrator.
- */
-export function assertSingleRepoRunExecutable(
-  action: string,
-  runId: string,
-  state: StateFile,
-  tasksFile: TasksFile,
-): void {
-  const recordedRepoRoot = state.repo_root ?? tasksFile.repo_root;
-  const repoAliases = new Set([
-    ...Object.keys(tasksFile.repos ?? {}),
-    ...Object.keys(state.repos ?? {}),
-  ]);
-  const hasReposMetadata =
-    tasksFile.repos !== undefined || state.repos !== undefined;
-  if (
-    hasReposMetadata &&
-    (repoAliases.size > 1 || recordedRepoRoot === undefined)
-  ) {
-    const aliasList = Array.from(repoAliases).join(", ");
-    const suffix =
-      action === "approve"
-        ? ". Only single-repository runs can be approved."
-        : ". Only single-repository runs can be executed.";
-    throw new Error(
-      `Cannot ${action} run "${runId}": multi-repo execution is not yet supported` +
-        (aliasList.length > 0 ? ` (repositories: ${aliasList})` : "") +
-        suffix,
-    );
-  }
-}
-
-/**
  * Resolves the target repository root for a run from recorded metadata, falling back to
  * detecting the git repo containing `fallbackCwd` only for legacy runs lacking `repo_root`.
  */
@@ -904,6 +897,84 @@ async function resolveRunRepoRoot(
     );
   }
   return detected;
+}
+
+export interface ResolvedRunRepos {
+  repos: ReposMap;
+  isMultiRepo: boolean;
+  primaryRepoRoot: string;
+}
+
+/**
+ * Resolves every repo targeted by a run. Prefers recorded `repos` metadata
+ * (`tasks.json` then `state.json`) and falls back to the legacy single-repo
+ * `repo_root` resolution for older runs.
+ */
+export async function resolveRunRepos(
+  runId: string,
+  state: Pick<StateFile, "repo_root" | "repos">,
+  tasksFile: Pick<TasksFile, "repo_root" | "repos" | "base_branch" | "feature_branch">,
+  fallbackCwd: string,
+): Promise<ResolvedRunRepos> {
+  const recordedRepos = tasksFile.repos ?? state.repos;
+  if (recordedRepos !== undefined && Object.keys(recordedRepos).length > 0) {
+    const entries = Object.entries(recordedRepos);
+    const primary = recordedRepos.default ?? entries[0]![1];
+    return {
+      repos: recordedRepos,
+      isMultiRepo: entries.length > 1,
+      primaryRepoRoot: primary.path,
+    };
+  }
+
+  const repoRoot = await resolveRunRepoRoot(
+    runId,
+    state.repo_root ?? tasksFile.repo_root,
+    fallbackCwd,
+  );
+  return {
+    repos: {
+      default: {
+        path: repoRoot,
+        base_branch: tasksFile.base_branch,
+        feature_branch: tasksFile.feature_branch,
+      },
+    },
+    isMultiRepo: false,
+    primaryRepoRoot: repoRoot,
+  };
+}
+
+/**
+ * Returns the repos touched by a run's tasks (or every repo when no tasks exist).
+ * Untouched repos are left alone unless they explicitly have a feature branch.
+ */
+function getTouchedRepoEntries(
+  tasksFile: Pick<TasksFile, "tasks">,
+  repos: ReposMap,
+): Array<[string, RepoTarget]> {
+  const entries = Object.entries(repos);
+  if (tasksFile.tasks.length === 0) {
+    return entries;
+  }
+  const touchedAliases = new Set(
+    tasksFile.tasks.map((task) => task.repo ?? "default"),
+  );
+  const touched = entries.filter(([alias]) => touchedAliases.has(alias));
+  return touched.length > 0 ? touched : entries;
+}
+
+async function ensureRunFeatureBranches(
+  tasksFile: Pick<TasksFile, "tasks">,
+  repos: ReposMap,
+): Promise<void> {
+  for (const [, repo] of getTouchedRepoEntries(tasksFile, repos)) {
+    await ensureFeatureBranch(
+      repo.path,
+      repo.feature_branch,
+      repo.base_branch,
+    );
+  }
 }
 
 /**
@@ -930,6 +1001,46 @@ function resolveConfigPath(
     return relativeToCwd;
   }
   return resolve(expanded);
+}
+
+/**
+ * Loads the base configuration used to start or resume execution of a run.
+ *
+ * Single-repo runs preserve their existing behavior (repo-local `.loom/gates.yaml`
+ * plus an optional explicit gates config override). Multi-repo runs must start from
+ * global + built-in defaults only: the orchestrator resolves each repository's own
+ * `.loom/gates.yaml` on top of this base, and loading the primary repo's gates file
+ * here would leak its engine/default/role settings into every other repository.
+ */
+function loadRunConfig(options: {
+  repoRoot: string;
+  runDir: string;
+  isMultiRepo: boolean;
+  globalConfigPath?: string;
+  gatesConfigPath?: string;
+  cliOverrides: CliConfigOverrides;
+  warn: (message: string) => void;
+}): ReturnType<typeof loadConfig> {
+  if (!options.isMultiRepo) {
+    return loadConfig({
+      repoRoot: options.repoRoot,
+      globalConfigPath: options.globalConfigPath,
+      gatesConfigPath: options.gatesConfigPath,
+      cliOverrides: options.cliOverrides,
+      warn: options.warn,
+    });
+  }
+  // Point loadConfig at a path inside the run directory that cannot be a repo-local
+  // gates file so only global + built-in defaults are loaded. The missing-file warning
+  // is expected here and intentionally suppressed; each repo's gates are resolved by
+  // the orchestrator.
+  return loadConfig({
+    repoRoot: options.repoRoot,
+    globalConfigPath: options.globalConfigPath,
+    gatesConfigPath: join(options.runDir, ".loom-global-only-gates.yaml"),
+    cliOverrides: options.cliOverrides,
+    warn: () => {},
+  });
 }
 
 function syncStateTasksWithTasksFile(state: StateFile, tasksFile: TasksFile): StateFile {
@@ -1134,9 +1245,7 @@ async function handlePlan(
   deps.stdout(planMd);
   deps.stdout(`\nRun ID: ${runId}\n`);
   deps.stdout(
-    isSingleRepo
-      ? `Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`
-      : "Status: awaiting_approval (multi-repo execution is not yet supported)\n",
+    `Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`,
   );
   return 0;
 }
@@ -1286,16 +1395,17 @@ async function handleApprove(
   const diskTasksFile = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
-  assertSingleRepoRunExecutable("approve", runId, state, diskTasksFile);
-  const repoRoot = await resolveRunRepoRoot(
+  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
     runId,
-    state.repo_root ?? diskTasksFile.repo_root,
+    state,
+    diskTasksFile,
     deps.cwd,
   );
   const prepared = prepareDag(diskTasksFile.tasks);
+  const { repo_root: _diskRepoRoot, ...tasksWithoutRepoRoot } = diskTasksFile;
   const validatedTasksFile: TasksFile = {
-    ...diskTasksFile,
-    repo_root: repoRoot,
+    ...tasksWithoutRepoRoot,
+    ...(isMultiRepo ? {} : { repo_root: primaryRepoRoot }),
     tasks: prepared.tasks,
   };
 
@@ -1312,28 +1422,31 @@ async function handleApprove(
   );
 
   state = syncStateTasksWithTasksFile(state, validatedTasksFile);
-  state.repo_root = repoRoot;
+  if (isMultiRepo) {
+    delete state.repo_root;
+  } else {
+    state.repo_root = primaryRepoRoot;
+  }
 
-  // Ensure feature branch exists from base_branch
-  await ensureFeatureBranch(
-    repoRoot,
-    validatedTasksFile.feature_branch,
-    validatedTasksFile.base_branch,
-  );
+  // Ensure feature branch exists from base_branch in every touched repo
+  await ensureRunFeatureBranches(validatedTasksFile, repos);
 
+  const repoRootPatch = isMultiRepo ? {} : { repo_root: primaryRepoRoot };
   const foreground = flags.get("--foreground") === true;
   if (foreground) {
     writeStateAtomic(paths.statePath, {
       ...state,
-      repo_root: repoRoot,
+      ...repoRootPatch,
       status: "running",
       stage: "executing",
       error: null,
       pid: process.pid,
     });
 
-    const config = loadConfig({
-      repoRoot,
+    const config = loadRunConfig({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      isMultiRepo,
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
@@ -1341,12 +1454,15 @@ async function handleApprove(
     });
 
     const result = await runOrchestrator({
-      repoRoot,
+      repoRoot: primaryRepoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
       pid: process.pid,
       log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      cliOverrides,
     });
 
     deps.stdout(`Run "${runId}" finished with status: ${result.state.status}\n`);
@@ -1354,18 +1470,18 @@ async function handleApprove(
   }
 
   const pid = deps.spawnDaemon({
-    repoRoot,
+    repoRoot: primaryRepoRoot,
     runDir: paths.runDir,
     runId,
     runsDir: runsRoot,
     cliOverrides,
     globalConfigPath: deps.globalConfigPath,
-    gatesConfigPath: deps.gatesConfigPath,
+    gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
   });
 
   writeStateAtomic(paths.statePath, {
     ...state,
-    repo_root: repoRoot,
+    ...repoRootPatch,
     status: "running",
     stage: "executing",
     error: null,
@@ -1490,29 +1606,42 @@ async function handleResume(
     readFileSync(paths.tasksPath, "utf-8"),
   ) as Record<string, unknown>;
   const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
-  assertSingleRepoRunExecutable("resume", runId, state, parsedTasksFile);
   // Validate and resolve the repository before touching tasks.json so a rejected
   // resume leaves the user-edited file (including extra annotations) untouched.
   validateDag(parsedTasksFile.tasks);
-  const repoRoot = await resolveRunRepoRoot(
+  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
     runId,
-    state.repo_root ?? parsedTasksFile.repo_root,
+    state,
+    parsedTasksFile,
     deps.cwd,
   );
+  const { repo_root: _parsedRepoRoot, ...parsedWithoutRepoRoot } = parsedTasksFile;
   const tasksFile: TasksFile = {
-    ...parsedTasksFile,
-    repo_root: repoRoot,
+    ...parsedWithoutRepoRoot,
+    ...(isMultiRepo ? {} : { repo_root: primaryRepoRoot }),
   };
-  if (rawTasksJson.repo_root !== repoRoot) {
+  if (isMultiRepo && rawTasksJson.repo_root !== undefined) {
+    // Multi-repo runs record repo_root only under repos, never at the top level.
+    const { repo_root: _droppedRepoRoot, ...rest } = rawTasksJson;
+    writeFileSync(
+      paths.tasksPath,
+      `${JSON.stringify(rest, null, 2)}\n`,
+      "utf-8",
+    );
+  } else if (!isMultiRepo && rawTasksJson.repo_root !== primaryRepoRoot) {
     // Preserve extra user annotations that the schema does not surface.
     writeFileSync(
       paths.tasksPath,
-      `${JSON.stringify({ ...rawTasksJson, repo_root: repoRoot }, null, 2)}\n`,
+      `${JSON.stringify({ ...rawTasksJson, repo_root: primaryRepoRoot }, null, 2)}\n`,
       "utf-8",
     );
   }
   state = syncStateTasksWithTasksFile(state, tasksFile);
-  state.repo_root = repoRoot;
+  if (isMultiRepo) {
+    delete state.repo_root;
+  } else {
+    state.repo_root = primaryRepoRoot;
+  }
 
   let resetCount = 0;
   for (const [taskId, taskState] of Object.entries(state.tasks)) {
@@ -1526,17 +1655,14 @@ async function handleResume(
     }
   }
 
-  await ensureFeatureBranch(
-    repoRoot,
-    tasksFile.feature_branch,
-    tasksFile.base_branch,
-  );
+  await ensureRunFeatureBranches(tasksFile, repos);
 
+  const repoRootPatch = isMultiRepo ? {} : { repo_root: primaryRepoRoot };
   const foreground = flags.get("--foreground") === true;
   if (foreground) {
     writeStateAtomic(paths.statePath, {
       ...state,
-      repo_root: repoRoot,
+      ...repoRootPatch,
       status: "running",
       stage: "executing",
       error: null,
@@ -1544,8 +1670,10 @@ async function handleResume(
       pid: process.pid,
     });
 
-    const config = loadConfig({
-      repoRoot,
+    const config = loadRunConfig({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      isMultiRepo,
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
@@ -1553,12 +1681,15 @@ async function handleResume(
     });
 
     const result = await runOrchestrator({
-      repoRoot,
+      repoRoot: primaryRepoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
       pid: process.pid,
       log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      cliOverrides,
     });
 
     deps.stdout(`Resumed run "${runId}" finished with status: ${result.state.status}\n`);
@@ -1566,18 +1697,18 @@ async function handleResume(
   }
 
   const pid = deps.spawnDaemon({
-    repoRoot,
+    repoRoot: primaryRepoRoot,
     runDir: paths.runDir,
     runId,
     runsDir: runsRoot,
     cliOverrides,
     globalConfigPath: deps.globalConfigPath,
-    gatesConfigPath: deps.gatesConfigPath,
+    gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
   });
 
   writeStateAtomic(paths.statePath, {
     ...state,
-    repo_root: repoRoot,
+    ...repoRootPatch,
     status: "running",
     stage: "executing",
     error: null,
@@ -1624,7 +1755,6 @@ async function handleRetry(
     readFileSync(paths.tasksPath, "utf-8"),
   ) as Record<string, unknown>;
   const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
-  assertSingleRepoRunExecutable("retry", runId, state, parsedTasksFile);
   validateDag(parsedTasksFile.tasks);
 
   const targetTask = parsedTasksFile.tasks.find((task) => task.id === taskId);
@@ -1638,36 +1768,51 @@ async function handleRetry(
     );
   }
 
-  const repoRoot = await resolveRunRepoRoot(
+  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
     runId,
-    state.repo_root ?? parsedTasksFile.repo_root,
+    state,
+    parsedTasksFile,
     deps.cwd,
   );
+  const targetRepoAlias = targetTask.repo ?? "default";
+  const targetRepo =
+    repos[targetRepoAlias] ?? repos.default ?? Object.values(repos)[0]!;
+  const targetRepoRoot = targetRepo.path;
+
+  const { repo_root: _parsedRepoRoot, ...parsedWithoutRepoRoot } = parsedTasksFile;
   const tasksFile: TasksFile = {
-    ...parsedTasksFile,
-    repo_root: repoRoot,
+    ...parsedWithoutRepoRoot,
+    ...(isMultiRepo ? {} : { repo_root: primaryRepoRoot }),
   };
-  if (rawTasksJson.repo_root !== repoRoot) {
+  if (isMultiRepo && rawTasksJson.repo_root !== undefined) {
+    // Multi-repo runs record repo_root only under repos, never at the top level.
+    const { repo_root: _droppedRepoRoot, ...rest } = rawTasksJson;
+    writeFileSync(
+      paths.tasksPath,
+      `${JSON.stringify(rest, null, 2)}\n`,
+      "utf-8",
+    );
+  } else if (!isMultiRepo && rawTasksJson.repo_root !== primaryRepoRoot) {
     // Preserve extra user annotations that the schema does not surface.
     writeFileSync(
       paths.tasksPath,
-      `${JSON.stringify({ ...rawTasksJson, repo_root: repoRoot }, null, 2)}\n`,
+      `${JSON.stringify({ ...rawTasksJson, repo_root: primaryRepoRoot }, null, 2)}\n`,
       "utf-8",
     );
   }
 
   state = syncStateTasksWithTasksFile(state, tasksFile);
-  state.repo_root = repoRoot;
+  if (isMultiRepo) {
+    delete state.repo_root;
+  } else {
+    state.repo_root = primaryRepoRoot;
+  }
 
-  await ensureFeatureBranch(
-    repoRoot,
-    tasksFile.feature_branch,
-    tasksFile.base_branch,
-  );
+  await ensureRunFeatureBranches(tasksFile, repos);
 
   const preservedWorktree =
     existingTaskState.worktree !== null &&
-    existsSync(resolve(repoRoot, existingTaskState.worktree))
+    existsSync(resolve(targetRepoRoot, existingTaskState.worktree))
       ? existingTaskState.worktree
       : null;
 
@@ -1716,9 +1861,10 @@ async function handleRetry(
     }
   }
 
+  const repoRootPatch = isMultiRepo ? {} : { repo_root: primaryRepoRoot };
   const resetState: StateFile = {
     ...state,
-    repo_root: repoRoot,
+    ...repoRootPatch,
     status: "running",
     stage: "executing",
     error: null,
@@ -1730,8 +1876,10 @@ async function handleRetry(
   if (foreground) {
     // Load config before persisting the reset so an invalid config leaves the run
     // untouched and the same retry can be retried after the config is fixed.
-    const config = loadConfig({
-      repoRoot,
+    const config = loadRunConfig({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      isMultiRepo,
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
@@ -1744,12 +1892,15 @@ async function handleRetry(
     });
 
     const result = await runOrchestrator({
-      repoRoot,
+      repoRoot: primaryRepoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
       pid: process.pid,
       log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      cliOverrides,
     });
 
     deps.stdout(
@@ -1767,13 +1918,13 @@ async function handleRetry(
   let pid: number;
   try {
     pid = deps.spawnDaemon({
-      repoRoot,
+      repoRoot: primaryRepoRoot,
       runDir: paths.runDir,
       runId,
       runsDir: runsRoot,
       cliOverrides,
       globalConfigPath: deps.globalConfigPath,
-      gatesConfigPath: deps.gatesConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
     });
   } catch (err) {
     writeStateAtomic(paths.statePath, previousState);
@@ -1796,6 +1947,7 @@ interface PendingMergeMetadata {
   run_id?: string;
   merged_at: string;
   merge_commit: string;
+  merge_commits?: Record<string, string>;
 }
 
 function getPendingMergePath(runDir: string): string {
@@ -1812,6 +1964,7 @@ function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata |
       run_id?: unknown;
       merged_at?: unknown;
       merge_commit?: unknown;
+      merge_commits?: unknown;
     };
     if (
       typeof parsed.run_id === "string" &&
@@ -1827,16 +1980,38 @@ function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata |
       typeof parsed.merge_commit === "string" &&
       parsed.merge_commit.length > 0
     ) {
+      const mergeCommits = parseMergeCommitsMetadata(parsed.merge_commits);
       return {
         ...(typeof parsed.run_id === "string" ? { run_id: parsed.run_id } : {}),
         merged_at: parsed.merged_at,
         merge_commit: parsed.merge_commit,
+        ...(mergeCommits !== undefined ? { merge_commits: mergeCommits } : {}),
       };
     }
   } catch {
     // Ignore malformed recovery metadata.
   }
   return null;
+}
+
+function parseMergeCommitsMetadata(
+  value: unknown,
+): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) {
+    return undefined;
+  }
+  const result: Record<string, string> = {};
+  for (const [alias, sha] of entries) {
+    if (alias.length === 0 || typeof sha !== "string" || sha.length === 0) {
+      return undefined;
+    }
+    result[alias] = sha;
+  }
+  return result;
 }
 
 function clearPendingMerge(runDir: string): void {
@@ -1877,6 +2052,9 @@ function persistMergeMetadata(
       ...state,
       merged_at: metadata.merged_at,
       merge_commit: metadata.merge_commit,
+      ...(metadata.merge_commits !== undefined
+        ? { merge_commits: metadata.merge_commits }
+        : {}),
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -1932,12 +2110,16 @@ async function handleMerge(
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 
+  const stateHasMergeCommits =
+    state.merge_commits !== undefined &&
+    Object.keys(state.merge_commits).length > 0;
   const pendingMerge = readPendingMerge(paths.runDir, runId);
   if (pendingMerge !== null) {
     if (
       state.status === "completed" &&
       state.merged_at === null &&
-      state.merge_commit === null
+      state.merge_commit === null &&
+      !stateHasMergeCommits
     ) {
       persistMergeMetadata(runId, paths, state, pendingMerge, "Merge of this run");
       deps.stdout(
@@ -1953,7 +2135,11 @@ async function handleMerge(
       `Cannot merge run "${runId}": status is "${state.status}" (must be "completed")`,
     );
   }
-  if (state.merged_at !== null || state.merge_commit !== null) {
+  if (
+    state.merged_at !== null ||
+    state.merge_commit !== null ||
+    stateHasMergeCommits
+  ) {
     throw new Error(
       `Cannot merge run "${runId}": run is already merged` +
         (state.merged_at !== null ? ` at ${state.merged_at}` : "") +
@@ -1964,76 +2150,225 @@ async function handleMerge(
   const tasksFile = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
-  const repoRoot = await resolveRunRepoRoot(
+  const { repos, isMultiRepo } = await resolveRunRepos(
     runId,
-    state.repo_root ?? tasksFile.repo_root,
+    state,
+    tasksFile,
     deps.cwd,
   );
-  const { base_branch: baseBranch, feature_branch: featureBranch } = tasksFile;
+  const hasReposMetadata =
+    tasksFile.repos !== undefined || state.repos !== undefined;
 
-  if (!(await isWorkingTreeClean(repoRoot))) {
+  const touchedAliases = new Set(
+    tasksFile.tasks.map((task) => task.repo ?? "default"),
+  );
+  const targetRepoEntries: Array<[string, RepoTarget]> = [];
+  for (const [alias, repo] of Object.entries(repos)) {
+    const isTouched =
+      tasksFile.tasks.length === 0 || touchedAliases.has(alias);
+    if (isTouched) {
+      targetRepoEntries.push([alias, repo]);
+    } else if (await branchExists(repo.path, repo.feature_branch)) {
+      targetRepoEntries.push([alias, repo]);
+    }
+  }
+  if (targetRepoEntries.length === 0) {
     throw new Error(
-      `Cannot merge run "${runId}": working tree at ${repoRoot} is not clean; commit or stash local changes first`,
+      `Cannot merge run "${runId}": no repositories with a feature branch to merge`,
     );
   }
-  if (!(await branchExists(repoRoot, baseBranch))) {
-    throw new Error(
-      `Cannot merge run "${runId}": base branch "${baseBranch}" does not exist in ${repoRoot}`,
-    );
+
+  // Multiple aliases may point at the same git checkout (for example, different
+  // directories inside one repository, or duplicate path entries). Collapse those
+  // into a single merge target before touching Git so the second alias cannot fail
+  // after the first merge already moved the base branch and deleted the feature branch.
+  //
+  // Deduplicate by Git common directory, not just by the working-tree top-level:
+  // a main checkout and a linked worktree have different roots but share branch refs,
+  // so merging one would delete a feature branch the other still needs. Only collapse
+  // aliases that resolve to the exact same checkout with the same target branches;
+  // reject any other combination before mutating either repository.
+  interface MergeTarget {
+    aliases: string[];
+    repo: RepoTarget;
+    canonicalRoot: string;
+    canonicalCommonDir: string;
+  }
+  const targetsByCommonDir = new Map<string, MergeTarget>();
+  const mergeTargets: MergeTarget[] = [];
+  for (const [alias, repo] of targetRepoEntries) {
+    const gitRoot = (await getRepoRoot(repo.path)) ?? repo.path;
+    const canonicalRoot = canonicalizePath(gitRoot);
+    const commonDir = (await getGitCommonDir(repo.path)) ?? gitRoot;
+    const canonicalCommonDir = canonicalizePath(commonDir);
+    const existing = targetsByCommonDir.get(canonicalCommonDir);
+    if (existing !== undefined) {
+      const sameCheckout = existing.canonicalRoot === canonicalRoot;
+      const sameBranches =
+        existing.repo.base_branch === repo.base_branch &&
+        existing.repo.feature_branch === repo.feature_branch;
+      if (sameCheckout && sameBranches) {
+        existing.aliases.push(alias);
+        continue;
+      }
+      const conflictingAliases = [...existing.aliases, alias]
+        .map((name) => `"${name}"`)
+        .join(", ");
+      if (!sameCheckout) {
+        throw new Error(
+          `Cannot merge run "${runId}": repositories ${conflictingAliases} share the same Git directory at ${canonicalCommonDir} but point at different checkouts (${existing.canonicalRoot} and ${canonicalRoot}). Merging one would modify branches shared with the other, so neither repository was changed.`,
+        );
+      }
+      throw new Error(
+        `Cannot merge run "${runId}": repositories ${conflictingAliases} share the same Git directory at ${canonicalCommonDir} and checkout ${canonicalRoot} but have conflicting merge targets.`,
+      );
+    }
+    const target: MergeTarget = {
+      aliases: [alias],
+      repo,
+      canonicalRoot,
+      canonicalCommonDir,
+    };
+    targetsByCommonDir.set(canonicalCommonDir, target);
+    mergeTargets.push(target);
+  }
+
+  // Run pre-flight checks across every target repo before mutating any of them.
+  for (const target of mergeTargets) {
+    const { repo } = target;
+    const aliasLabel = target.aliases.map((alias) => `"${alias}"`).join(", ");
+    try {
+      await checkMergePreflight({
+        repoRoot: repo.path,
+        baseBranch: repo.base_branch,
+        featureBranch: repo.feature_branch,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      let reason = detail;
+      if (err instanceof GitError) {
+        if (err.code === "DIRTY_WORKING_TREE") {
+          reason = detail.includes("another git operation is in progress")
+            ? `working tree at ${repo.path} is not clean; ${detail}`
+            : `working tree at ${repo.path} is not clean; commit or stash local changes first`;
+        } else if (err.code === "BRANCH_NOT_FOUND" && detail.length > 0) {
+          reason = detail[0]!.toLowerCase() + detail.slice(1);
+        }
+      }
+      throw new Error(
+        `Cannot merge run "${runId}": repository ${aliasLabel} failed pre-flight checks: ${reason}`,
+      );
+    }
   }
 
   const specContent = existsSync(paths.specPath)
     ? readFileSync(paths.specPath, "utf-8")
     : null;
-  const message =
-    customMessage ??
-    buildDefaultMergeMessage(runId, featureBranch, specContent, tasksFile);
+  const mergedCommits: Record<string, string> = {};
+  const mergedBranches: Array<{
+    aliases: string[];
+    repo: RepoTarget;
+    result: Awaited<ReturnType<typeof mergeFeatureBranch>>;
+  }> = [];
 
-  if (!(await branchExists(repoRoot, featureBranch))) {
-    // A missing feature branch is only recoverable via the run-specific recovery
-    // marker handled above; an unrelated commit whose subject matches the merge
-    // message is not proof that this run was merged.
-    throw new Error(
-      `Cannot merge run "${runId}": feature branch "${featureBranch}" does not exist in ${repoRoot}`,
+  for (const target of mergeTargets) {
+    const { repo } = target;
+    const aliasLabel = target.aliases.map((alias) => `"${alias}"`).join(", ");
+    const message =
+      customMessage ??
+      buildDefaultMergeMessage(
+        runId,
+        repo.feature_branch,
+        specContent,
+        tasksFile,
+      );
+    try {
+      const result = await mergeFeatureBranch({
+        repoRoot: repo.path,
+        baseBranch: repo.base_branch,
+        featureBranch: repo.feature_branch,
+        message,
+        squash,
+        keepBranch,
+      });
+      for (const alias of target.aliases) {
+        mergedCommits[alias] = result.mergeCommit;
+      }
+      mergedBranches.push({ aliases: target.aliases, repo, result });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const alreadyMerged =
+        Object.entries(mergedCommits)
+          .map(([mergedAlias, sha]) => `${mergedAlias} (${sha})`)
+          .join(", ") || "(none)";
+      throw new Error(
+        `Failed to merge run "${runId}" in repository ${aliasLabel}: ${detail}\n` +
+          `Already merged repositories: ${alreadyMerged}\n` +
+          `Failed repository: ${target.aliases.join(", ")} (${detail})`,
+      );
+    }
+  }
+
+  const primaryAlias = Object.prototype.hasOwnProperty.call(repos, "default")
+    ? "default"
+    : Object.keys(repos)[0]!;
+  const mergeCommit =
+    mergedCommits[primaryAlias] ??
+    Object.values(mergedCommits)[0] ??
+    "";
+  const mergedAt = new Date().toISOString();
+  const mergeMetadata: PendingMergeMetadata = {
+    merged_at: mergedAt,
+    merge_commit: mergeCommit,
+    ...(hasReposMetadata || isMultiRepo
+      ? { merge_commits: mergedCommits }
+      : {}),
+  };
+  const mergeContext =
+    mergeTargets.length === 1
+      ? `Merge of "${mergeTargets[0]!.repo.feature_branch}" into "${mergeTargets[0]!.repo.base_branch}"`
+      : `Merge of run "${runId}" across ${mergeTargets.length} repositories`;
+  persistMergeMetadata(runId, paths, state, mergeMetadata, mergeContext);
+
+  for (const { result } of mergedBranches) {
+    if (result.branchDeleteError !== undefined) {
+      deps.stderr(`[warn] ${result.branchDeleteError}\n`);
+    }
+  }
+
+  const branchStatusFor = (
+    result: Awaited<ReturnType<typeof mergeFeatureBranch>>,
+  ): string =>
+    result.branchDeleted
+      ? "deleted"
+      : keepBranch
+        ? "kept (--keep-branch)"
+        : result.branchDeleteError !== undefined
+          ? "kept (deletion failed)"
+          : "kept";
+  const mergeKind = squash ? "squash merge" : "no-ff merge";
+
+  if (mergedBranches.length === 1) {
+    const { repo, result } = mergedBranches[0]!;
+    const branchStatus = branchStatusFor(result);
+    deps.stdout(
+      `Merged run "${runId}": ${repo.feature_branch} into ${repo.base_branch} (${mergeKind}).\n` +
+        `Merge commit:   ${result.mergeCommit}\n` +
+        `Merged at:      ${mergedAt}\n` +
+        `Feature branch: ${repo.feature_branch} (${branchStatus})\n`,
+    );
+  } else {
+    const repoLines = mergedBranches.map(({ aliases, repo, result }) => {
+      const branchStatus = branchStatusFor(result);
+      return `  ${aliases.join(", ")}: ${repo.feature_branch} into ${repo.base_branch} (${mergeKind}) - merge commit ${result.mergeCommit}, feature branch ${branchStatus}`;
+    });
+    deps.stdout(
+      `Merged run "${runId}" across ${mergedBranches.length} repositories (${mergeKind}).\n` +
+        `${repoLines.join("\n")}\n` +
+        `Merge commit:   ${mergeCommit}\n` +
+        `Merged at:      ${mergedAt}\n`,
     );
   }
-
-  const result = await mergeFeatureBranch({
-    repoRoot,
-    baseBranch,
-    featureBranch,
-    message,
-    squash,
-    keepBranch,
-  });
-
-  const mergedAt = new Date().toISOString();
-  persistMergeMetadata(
-    runId,
-    paths,
-    state,
-    { merged_at: mergedAt, merge_commit: result.mergeCommit },
-    `Merge of "${featureBranch}" into "${baseBranch}"`,
-  );
-
-  if (result.branchDeleteError !== undefined) {
-    deps.stderr(`[warn] ${result.branchDeleteError}\n`);
-  }
-
-  const branchStatus = result.branchDeleted
-    ? "deleted"
-    : keepBranch
-      ? "kept (--keep-branch)"
-      : result.branchDeleteError !== undefined
-        ? "kept (deletion failed)"
-        : "kept";
-
-  deps.stdout(
-    `Merged run "${runId}": ${featureBranch} into ${baseBranch} (${squash ? "squash merge" : "no-ff merge"}).\n` +
-      `Merge commit:   ${result.mergeCommit}\n` +
-      `Merged at:      ${mergedAt}\n` +
-      `Feature branch: ${featureBranch} (${branchStatus})\n`,
-  );
   return 0;
 }
 
@@ -2054,19 +2389,56 @@ async function handleAbort(
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 
-  // Resolve the repository before signaling the daemon so a failed legacy resolution
+  // Resolve all repositories before signaling the daemon so a failed legacy resolution
   // cannot leave a stopped daemon behind a run still marked running.
   const activeWorktreeTasks = Object.entries(state.tasks).filter(
     ([, taskState]) => taskState.worktree !== null,
   );
-  let repoRoot: string | undefined;
-  let repoResolutionError: string | undefined;
-  if (activeWorktreeTasks.length > 0) {
+  const taskRepoAliases = new Map<string, string>();
+  if (existsSync(paths.tasksPath)) {
     try {
-      const recordedRepoRoot = readRunRepoMetadata(paths.runDir, state).repoRoot;
-      repoRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, deps.cwd);
+      const parsedTasks = TasksFileSchema.parse(
+        JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
+      );
+      for (const task of parsedTasks.tasks) {
+        taskRepoAliases.set(task.id, task.repo ?? "default");
+      }
+    } catch {
+      // Invalid tasks.json is tolerated here; metadata resolution still handles
+      // legacy runs that only record repo_root in tasks.json.
+    }
+  }
+
+  const metadata = readRunRepoMetadata(paths.runDir, state);
+  let repos: ReposMap | undefined =
+    metadata.repos !== undefined && Object.keys(metadata.repos).length > 0
+      ? metadata.repos
+      : undefined;
+  let repoResolutionError: string | undefined;
+  if (repos === undefined) {
+    try {
+      // Always attempt legacy resolution (recorded repo_root, then git-root
+      // discovery from cwd) so ref cleanup can still run for runs with no
+      // recorded repo metadata, even when all task worktree fields are null.
+      const recordedRepoRoot = metadata.repoRoot;
+      const resolvedRoot = await resolveRunRepoRoot(
+        runId,
+        recordedRepoRoot,
+        deps.cwd,
+      );
+      repos = {
+        default: {
+          path: resolvedRoot,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+        },
+      };
     } catch (err) {
-      repoResolutionError = err instanceof Error ? err.message : String(err);
+      // Preserve existing behavior when no repository can be resolved: only warn if
+      // active worktrees actually needed a repository for cleanup.
+      if (activeWorktreeTasks.length > 0) {
+        repoResolutionError = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -2095,17 +2467,26 @@ async function handleAbort(
     if (!taskState.worktree) {
       continue;
     }
-    if (repoRoot === undefined) {
+    if (repos === undefined) {
       // Keep the recorded worktree path so a later abort from inside the repo can still
       // locate and clean it up.
       continue;
     }
+    const alias =
+      taskState.repo ?? taskRepoAliases.get(taskId) ?? "default";
+    const targetRepo = repos[alias];
+    if (targetRepo === undefined) {
+      deps.stderr(
+        `[warn] Failed to remove worktree ${taskState.worktree}: unknown repo alias "${alias}"\n`,
+      );
+      continue;
+    }
     try {
       await removeWorktree({
-        repoRoot,
+        repoRoot: targetRepo.path,
         // Legacy runs may store a repo-relative worktree path; resolve it against the
         // recorded repo rather than the invoking process cwd.
-        worktreePath: resolve(repoRoot, taskState.worktree),
+        worktreePath: resolve(targetRepo.path, taskState.worktree),
         branch: getTaskBranchName(runId, taskId),
       });
       cleanedWorktrees++;
@@ -2117,6 +2498,21 @@ async function handleAbort(
       deps.stderr(
         `[warn] Failed to remove worktree ${taskState.worktree}: ${err instanceof Error ? err.message : String(err)}\n`,
       );
+    }
+  }
+
+  if (repos !== undefined) {
+    const repoRoots = new Set(
+      Object.values(repos).map((repo) => repo.path),
+    );
+    for (const repoRoot of repoRoots) {
+      try {
+        await cleanupRunRefs(repoRoot, runId);
+      } catch (err) {
+        deps.stderr(
+          `[warn] Failed to clean up runner refs in ${repoRoot}: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
     }
   }
 
@@ -2153,19 +2549,44 @@ async function handleDaemon(
 
   try {
     const state = readStateFile(paths.statePath);
-    // Parse tasks.json strictly so corrupt task files surface as their own error and
-    // multi-repo runs are rejected before touching the filesystem or git branches.
-    const tasksFile = TasksFileSchema.parse(
-      JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-    );
-    assertSingleRepoRunExecutable("start daemon for", runId, state, tasksFile);
-    const repoRoot = await resolveRunRepoRoot(
+    // Parse tasks.json strictly so corrupt task files surface as their own error.
+    const rawTasksJson = JSON.parse(
+      readFileSync(paths.tasksPath, "utf-8"),
+    ) as Record<string, unknown>;
+    const tasksFile = TasksFileSchema.parse(rawTasksJson);
+    const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
       runId,
-      state.repo_root ?? tasksFile.repo_root,
+      state,
+      tasksFile,
       deps.cwd,
     );
-    const config = loadConfig({
-      repoRoot,
+    if (isMultiRepo) {
+      // Multi-repo runs record repo_root only under repos, never at the top level.
+      let stateChanged = false;
+      if (state.repo_root !== undefined) {
+        delete state.repo_root;
+        stateChanged = true;
+      }
+      if (stateChanged) {
+        writeStateAtomic(paths.statePath, state);
+      }
+      if (rawTasksJson.repo_root !== undefined) {
+        const { repo_root: _droppedRepoRoot, ...rest } = rawTasksJson;
+        writeFileSync(
+          paths.tasksPath,
+          `${JSON.stringify(rest, null, 2)}\n`,
+          "utf-8",
+        );
+      }
+    } else if (state.repo_root !== primaryRepoRoot) {
+      state.repo_root = primaryRepoRoot;
+      writeStateAtomic(paths.statePath, state);
+    }
+    await ensureRunFeatureBranches(tasksFile, repos);
+    const config = loadRunConfig({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      isMultiRepo,
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
@@ -2174,12 +2595,15 @@ async function handleDaemon(
 
     log(`Daemon started for run "${runId}" (pid ${process.pid})`);
     const result = await runOrchestrator({
-      repoRoot,
+      repoRoot: primaryRepoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
       pid: process.pid,
       log,
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      cliOverrides,
     });
     log(`Daemon finished for run "${runId}" with status: ${result.state.status}`);
     return 0;

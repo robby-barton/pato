@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -14,13 +15,21 @@ import {
   buildReviewerPrompt,
   getSystemPrompt,
   loadContextFiles,
+  type CrossRepoUpstreamChange,
 } from "../prompts.ts";
+import {
+  resolveRepoConfig,
+  type CliConfigOverrides,
+} from "../config.ts";
 import {
   InvestigatorOutputSchema,
   ReviewerOutputSchema,
   StateFileSchema,
   TasksFileSchema,
+  type E2eGateResult,
+  type E2eGateStatus,
   type LoomConfig,
+  type ReposMap,
   type RunStage,
   type RunStatus,
   type StateFile,
@@ -48,6 +57,7 @@ import {
   detachWorktreeHead,
   ensureFeatureBranch,
   getChangedFiles,
+  getCommitDiffSummary,
   getCurrentBranch,
   getDiff,
   getTaskBranchName,
@@ -207,11 +217,270 @@ export interface RunOrchestratorOptions {
   pid?: number;
   /** Optional logger for orchestrator lifecycle events. */
   log?: (message: string) => void;
+  /** Optional path to global config YAML (retained for caller compatibility). */
+  globalConfigPath?: string;
+  /** Optional path to a repo-local gates YAML for single-repo runs. */
+  gatesConfigPath?: string;
+  /** Optional CLI flag overrides re-applied to per-repo config resolution. */
+  cliOverrides?: CliConfigOverrides;
+  /** Optional pre-resolved per-repo configurations keyed by repo alias. */
+  repoConfigs?: Record<string, LoomConfig>;
 }
 
 export interface OrchestratorResult {
   state: StateFile;
   e2eResult?: GateRunResult;
+  /** Per-repo E2E gate results keyed by repo alias for multi-repo runs. */
+  e2eResultsByRepo?: Record<string, GateRunResult>;
+}
+
+const MAX_CROSS_REPO_DIFF_CHARS = 8_000;
+const MAX_CROSS_REPO_TOTAL_CHARS = 24_000;
+const CROSS_REPO_SECTION_PREAMBLE =
+  "## Cross-Repo Upstream Changes\n\nUpstream tasks in other repositories changed code that this task depends on. Use the following diffs as the source of truth for cross-repo contracts and APIs.";
+const TRUNCATED_SUFFIX = "\n...[truncated]";
+
+function sanitizeRepoAliasForWorktree(alias: string): string {
+  // Percent-encode every path-unsafe character instead of collapsing runs to "-".
+  // This is injective: distinct aliases such as "api/v2" and "api-v2" map to
+  // distinct ("api%2Fv2" vs "api-v2") suffixes and can never share a worktree path.
+  const encoded = alias.replace(/[^A-Za-z0-9._-]/gu, (char) =>
+    Array.from(Buffer.from(char, "utf8"), (byte) =>
+      `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
+    ).join(""),
+  );
+  const base = encoded.length > 0 ? encoded : "repo";
+  if (base.length <= 80) {
+    return base;
+  }
+  // Keep filenames within filesystem limits while staying collision-resistant.
+  const hash = createHash("sha256").update(alias).digest("hex").slice(0, 10);
+  return `${base.slice(0, 40)}-${hash}`;
+}
+
+function applyCliOverridesToConfig(
+  config: LoomConfig,
+  cliOverrides: CliConfigOverrides | undefined,
+): LoomConfig {
+  if (!cliOverrides) {
+    return config;
+  }
+  const engine = { ...config.engine };
+  if (cliOverrides.maxAgents !== undefined) {
+    engine.max_concurrent_agents = cliOverrides.maxAgents;
+  }
+  if (cliOverrides.maxGates !== undefined) {
+    engine.max_concurrent_gates = cliOverrides.maxGates;
+  }
+  if (
+    engine.max_concurrent_agents === config.engine.max_concurrent_agents &&
+    engine.max_concurrent_gates === config.engine.max_concurrent_gates
+  ) {
+    return config;
+  }
+  return { ...config, engine };
+}
+
+function canonicalizePath(inputPath: string): string {
+  try {
+    return realpathSync(inputPath);
+  } catch {
+    return resolve(inputPath);
+  }
+}
+
+async function isRegisteredLinkedWorktree(
+  repoRoot: string,
+  resolvedPath: string,
+): Promise<boolean> {
+  // Verify the path's `.git` metadata is a linked-worktree pointer file, not a
+  // standalone checkout (whose `.git` is a directory) or an unrelated directory.
+  const dotGitPath = join(resolvedPath, ".git");
+  try {
+    if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  let dotGitContent: string;
+  try {
+    dotGitContent = readFileSync(dotGitPath, "utf-8");
+  } catch {
+    return false;
+  }
+  const gitdirMatch = dotGitContent.match(/^gitdir:\s*(.+)$/m);
+  if (!gitdirMatch?.[1]) {
+    return false;
+  }
+  const linkedGitDir = canonicalizePath(
+    resolve(resolvedPath, gitdirMatch[1].trim()),
+  );
+  try {
+    if (!statSync(linkedGitDir).isDirectory()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  const commonDirRes = await runGit(["rev-parse", "--git-common-dir"], repoRoot);
+  if (commonDirRes.exitCode !== 0) {
+    return false;
+  }
+  const commonDirRaw = commonDirRes.stdout.trim();
+  if (commonDirRaw.length === 0) {
+    return false;
+  }
+  const repoCommonDir = canonicalizePath(resolve(repoRoot, commonDirRaw));
+  if (dirname(linkedGitDir) !== canonicalizePath(join(repoCommonDir, "worktrees"))) {
+    return false;
+  }
+
+  const backlinkPath = join(linkedGitDir, "gitdir");
+  try {
+    if (!existsSync(backlinkPath) || !statSync(backlinkPath).isFile()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  let backlinkContent: string;
+  try {
+    backlinkContent = readFileSync(backlinkPath, "utf-8").trim();
+  } catch {
+    return false;
+  }
+  if (backlinkContent.length === 0) {
+    return false;
+  }
+  if (
+    canonicalizePath(resolve(linkedGitDir, backlinkContent)) !==
+    canonicalizePath(dotGitPath)
+  ) {
+    return false;
+  }
+
+  const listRes = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+  if (listRes.exitCode !== 0) {
+    return false;
+  }
+  const registeredPaths = listRes.stdout
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => line.slice("worktree ".length).trim())
+    .filter((line) => line.length > 0)
+    .map((line) => canonicalizePath(line));
+  const target = canonicalizePath(resolvedPath);
+  const primary = canonicalizePath(repoRoot);
+  // The first entry is the repository's primary worktree; only accept linked worktrees
+  // registered to this repository, never the primary checkout itself.
+  const index = registeredPaths.indexOf(target);
+  return index > 0 && target !== primary;
+}
+
+function createDiffFence(diff: string): string {
+  let maxBacktickRun = 0;
+  for (const match of diff.matchAll(/`+/g)) {
+    maxBacktickRun = Math.max(maxBacktickRun, match[0].length);
+  }
+  return "`".repeat(Math.max(3, maxBacktickRun + 1));
+}
+
+/** Mirrors `formatCrossRepoChangesSection` in `src/prompts.ts` exactly. */
+function formatCrossRepoEntry(change: CrossRepoUpstreamChange): string {
+  const shortSha = change.commitSha.slice(0, 7);
+  const title = change.taskTitle?.trim();
+  const heading = `### Upstream Task: ${change.taskId} (repo: \`${change.repoAlias}\`, commit: \`${shortSha}\`)${title ? ` — ${title}` : ""}`;
+  const fence = createDiffFence(change.diff);
+  const diffBody = change.diff.endsWith("\n") ? change.diff : `${change.diff}\n`;
+  return `${heading}\n\n${fence}diff\n${diffBody}${fence}`;
+}
+
+function formatCrossRepoEntryWithMeta(
+  base: Omit<CrossRepoUpstreamChange, "diff">,
+  diff: string,
+): string {
+  return formatCrossRepoEntry({ ...base, diff });
+}
+
+/**
+ * Truncates `diff` until its fully rendered prompt entry (heading, fences, and
+ * separators included) fits within `maxEntryChars`. Returns `null` when even a
+ * minimal non-empty entry cannot fit.
+ */
+function fitCrossRepoDiffToBudget(
+  base: Omit<CrossRepoUpstreamChange, "diff">,
+  diff: string,
+  maxEntryChars: number,
+): string | null {
+  if (diff.trim().length === 0) {
+    return null;
+  }
+  if (formatCrossRepoEntryWithMeta(base, diff).length <= maxEntryChars) {
+    return diff;
+  }
+
+  const fits = (candidate: string): boolean =>
+    candidate.trim().length > 0 &&
+    formatCrossRepoEntryWithMeta(base, candidate).length <= maxEntryChars;
+
+  // Prefer a prefix that keeps a complete truncation marker.
+  let lo = 1;
+  let hi = diff.length;
+  let withMarker: string | null = null;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const prefix = diff.slice(0, mid);
+    const candidate = `${prefix}${TRUNCATED_SUFFIX}`;
+    if (prefix.trim().length > 0 && fits(candidate)) {
+      withMarker = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (withMarker !== null) {
+    return withMarker;
+  }
+
+  lo = 0;
+  hi = diff.length;
+  let plain: string | null = null;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = diff.slice(0, mid);
+    if (fits(candidate)) {
+      plain = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return plain;
+}
+
+function createE2eInfrastructureFailure(
+  command: string,
+  error: unknown,
+): GateRunResult {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    passed: false,
+    matchedGroups: [],
+    results: [
+      {
+        command,
+        exitCode: 1,
+        stdout: "",
+        stderr: message,
+        passed: false,
+        durationMs: 0,
+        timedOut: false,
+      },
+    ],
+  };
 }
 
 /**
@@ -250,11 +519,75 @@ export async function runOrchestrator(
     state = createInitialState(tasksFile, "running", options.pid ?? process.pid);
   }
 
-  const repoRoot = options.repoRoot ?? state.repo_root ?? tasksFile.repo_root;
-  if (repoRoot === undefined) {
-    throw new Error(
-      "Missing repo_root: provide options.repoRoot or record repo_root in state.json/tasks.json",
-    );
+  const stateRepos =
+    state.repos !== undefined && Object.keys(state.repos).length > 0
+      ? state.repos
+      : undefined;
+  const tasksRepos =
+    tasksFile.repos !== undefined && Object.keys(tasksFile.repos).length > 0
+      ? tasksFile.repos
+      : undefined;
+  const explicitRepos = tasksRepos ?? stateRepos;
+
+  let resolvedRepos: ReposMap;
+  let legacyRepoRoot: string | undefined;
+
+  if (explicitRepos !== undefined) {
+    resolvedRepos = explicitRepos;
+  } else {
+    const repoRoot = options.repoRoot ?? state.repo_root ?? tasksFile.repo_root;
+    if (repoRoot === undefined) {
+      throw new Error(
+        "Missing repo_root: provide options.repoRoot or record repo_root in state.json/tasks.json",
+      );
+    }
+    legacyRepoRoot = repoRoot;
+    resolvedRepos = {
+      default: {
+        path: resolve(repoRoot),
+        base_branch: tasksFile.base_branch,
+        feature_branch: tasksFile.feature_branch,
+      },
+    };
+  }
+
+  const isMultiRepo = Object.keys(resolvedRepos).length > 1;
+
+  for (const task of tasksFile.tasks) {
+    const alias = task.repo ?? "default";
+    if (!Object.prototype.hasOwnProperty.call(resolvedRepos, alias)) {
+      const available = Object.keys(resolvedRepos).join(", ");
+      throw new Error(
+        `Task "${task.id}" references repo alias "${alias}" which is not defined in repos. Available aliases: ${available}`,
+      );
+    }
+  }
+
+  const usedRepoAliases = new Set(
+    tasksFile.tasks.map((task) => task.repo ?? "default"),
+  );
+  let touchedRepoAliases = Object.keys(resolvedRepos).filter((alias) =>
+    usedRepoAliases.has(alias),
+  );
+  if (touchedRepoAliases.length === 0) {
+    touchedRepoAliases = Object.keys(resolvedRepos);
+  }
+
+  const repoConfigs = new Map<string, LoomConfig>();
+  for (const alias of touchedRepoAliases) {
+    const repo = resolvedRepos[alias];
+    if (!repo) {
+      continue;
+    }
+    const repoConfig =
+      options.repoConfigs?.[alias] ??
+      resolveRepoConfig(config, repo.path, {
+        gatesConfigPath: isMultiRepo ? undefined : options.gatesConfigPath,
+        cliOverrides: options.cliOverrides,
+        warn: (msg) => log(`[warn] ${msg}`),
+        inheritBaseGatesIfMissing: !isMultiRepo,
+      });
+    repoConfigs.set(alias, repoConfig);
   }
 
   const persistState = () => {
@@ -287,7 +620,12 @@ export async function runOrchestrator(
     }
   };
 
-  state.repo_root = state.repo_root ?? tasksFile.repo_root ?? resolve(repoRoot);
+  if (explicitRepos !== undefined) {
+    state.repos = resolvedRepos;
+  } else {
+    state.repo_root =
+      state.repo_root ?? tasksFile.repo_root ?? resolve(legacyRepoRoot!);
+  }
   state.status = "running";
   state.stage = "executing";
   state.error = null;
@@ -298,9 +636,15 @@ export async function runOrchestrator(
   }
   persistState();
 
-  // Ensure feature branch exists before launching any worktrees
+  // Ensure each touched repo's feature branch exists before launching any worktrees
   try {
-    await ensureFeatureBranch(repoRoot, tasksFile.feature_branch, tasksFile.base_branch);
+    for (const alias of touchedRepoAliases) {
+      const repo = resolvedRepos[alias];
+      if (!repo) {
+        continue;
+      }
+      await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch);
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     state.status = "partial_failure";
@@ -318,117 +662,47 @@ export async function runOrchestrator(
     }
   }
 
-  const agentSem = new Semaphore(config.engine.max_concurrent_agents);
-  const gateSem = new Semaphore(config.engine.max_concurrent_gates);
-  const mergeLock = new MergeLock();
-
-  // Git interprets relative worktree paths against repoRoot, while filesystem and agent
-  // operations use them relative to the process cwd. Normalize once so they always agree.
-  const worktreeRoot = resolve(repoRoot, config.engine.worktree_root);
-
-  const builderAdapter = adapters.get(config.roles.builder.harness);
-  const investigatorAdapter = adapters.get(config.roles.investigator.harness);
-  const reviewerAdapter = adapters.get(config.roles.reviewer.harness);
+  // CLI concurrency overrides apply to execution semaphores as well as to
+  // per-repo configs; otherwise a lower `--max-agents`/`--max-gates` would not cap
+  // work launched by the scheduler.
+  const executionConfig = applyCliOverridesToConfig(config, options.cliOverrides);
+  const agentSem = new Semaphore(executionConfig.engine.max_concurrent_agents);
+  const gateSem = new Semaphore(executionConfig.engine.max_concurrent_gates);
+  const mergeLocks = new Map<string, MergeLock>();
+  const getMergeLock = (repoAlias: string): MergeLock => {
+    let lock = mergeLocks.get(repoAlias);
+    if (!lock) {
+      lock = new MergeLock();
+      mergeLocks.set(repoAlias, lock);
+    }
+    return lock;
+  };
 
   const executeTask = async (task: Task): Promise<"merged" | "blocked"> => {
+    const taskRepoAlias = task.repo ?? "default";
+    const taskRepo = resolvedRepos[taskRepoAlias];
+    if (!taskRepo) {
+      const msg = `Task "${task.id}" references unknown repo alias "${taskRepoAlias}"`;
+      updateTaskState(task.id, {
+        status: "blocked",
+        last_error: truncateText(msg),
+      });
+      log(`[${task.id}] ${msg}`);
+      return "blocked";
+    }
+    const taskConfig = repoConfigs.get(taskRepoAlias) ?? config;
+    // Git interprets relative worktree paths against the target repo, while filesystem
+    // and agent operations use them relative to the process cwd. Normalize per repo.
+    const taskWorktreeRoot = resolve(
+      taskRepo.path,
+      taskConfig.engine.worktree_root,
+    );
+    const builderAdapter = adapters.get(taskConfig.roles.builder.harness);
+    const investigatorAdapter = adapters.get(taskConfig.roles.investigator.harness);
+    const reviewerAdapter = adapters.get(taskConfig.roles.reviewer.harness);
+
     log(`[${task.id}] Starting task: ${task.title}`);
     updateTaskState(task.id, { status: "running", last_error: null });
-
-    const canonicalizePath = (inputPath: string): string => {
-      try {
-        return realpathSync(inputPath);
-      } catch {
-        return resolve(inputPath);
-      }
-    };
-
-    const isRegisteredLinkedWorktree = async (resolvedPath: string): Promise<boolean> => {
-      // Verify the path's `.git` metadata is a linked-worktree pointer file, not a
-      // standalone checkout (whose `.git` is a directory) or an unrelated directory.
-      const dotGitPath = join(resolvedPath, ".git");
-      try {
-        if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) {
-          return false;
-        }
-      } catch {
-        return false;
-      }
-
-      let dotGitContent: string;
-      try {
-        dotGitContent = readFileSync(dotGitPath, "utf-8");
-      } catch {
-        return false;
-      }
-      const gitdirMatch = dotGitContent.match(/^gitdir:\s*(.+)$/m);
-      if (!gitdirMatch?.[1]) {
-        return false;
-      }
-      const linkedGitDir = canonicalizePath(
-        resolve(resolvedPath, gitdirMatch[1].trim()),
-      );
-      try {
-        if (!statSync(linkedGitDir).isDirectory()) {
-          return false;
-        }
-      } catch {
-        return false;
-      }
-
-      const commonDirRes = await runGit(["rev-parse", "--git-common-dir"], repoRoot);
-      if (commonDirRes.exitCode !== 0) {
-        return false;
-      }
-      const commonDirRaw = commonDirRes.stdout.trim();
-      if (commonDirRaw.length === 0) {
-        return false;
-      }
-      const repoCommonDir = canonicalizePath(resolve(repoRoot, commonDirRaw));
-      if (dirname(linkedGitDir) !== canonicalizePath(join(repoCommonDir, "worktrees"))) {
-        return false;
-      }
-
-      const backlinkPath = join(linkedGitDir, "gitdir");
-      try {
-        if (!existsSync(backlinkPath) || !statSync(backlinkPath).isFile()) {
-          return false;
-        }
-      } catch {
-        return false;
-      }
-      let backlinkContent: string;
-      try {
-        backlinkContent = readFileSync(backlinkPath, "utf-8").trim();
-      } catch {
-        return false;
-      }
-      if (backlinkContent.length === 0) {
-        return false;
-      }
-      if (
-        canonicalizePath(resolve(linkedGitDir, backlinkContent)) !==
-        canonicalizePath(dotGitPath)
-      ) {
-        return false;
-      }
-
-      const listRes = await runGit(["worktree", "list", "--porcelain"], repoRoot);
-      if (listRes.exitCode !== 0) {
-        return false;
-      }
-      const registeredPaths = listRes.stdout
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("worktree "))
-        .map((line) => line.slice("worktree ".length).trim())
-        .filter((line) => line.length > 0)
-        .map((line) => canonicalizePath(line));
-      const target = canonicalizePath(resolvedPath);
-      const primary = canonicalizePath(repoRoot);
-      // The first entry is the repository's primary worktree; only accept linked worktrees
-      // registered to this repository, never the primary checkout itself.
-      const index = registeredPaths.indexOf(target);
-      return index > 0 && target !== primary;
-    };
 
     type ResolvedWorktree = Omit<WorktreeInfo, "branch"> & { branch: string | null };
 
@@ -437,7 +711,7 @@ export async function runOrchestrator(
       if (!existingWorktree) {
         return null;
       }
-      const resolvedPath = resolve(repoRoot, existingWorktree);
+      const resolvedPath = resolve(taskRepo.path, existingWorktree);
       if (!existsSync(resolvedPath) || !existsSync(join(resolvedPath, ".git"))) {
         return null;
       }
@@ -445,7 +719,7 @@ export async function runOrchestrator(
       if (insideRes.exitCode !== 0 || insideRes.stdout.trim() !== "true") {
         return null;
       }
-      if (!(await isRegisteredLinkedWorktree(resolvedPath))) {
+      if (!(await isRegisteredLinkedWorktree(taskRepo.path, resolvedPath))) {
         return null;
       }
       const taskBranch = getTaskBranchName(tasksFile.run_id, task.id);
@@ -484,13 +758,13 @@ export async function runOrchestrator(
       log(`[${task.id}] Reusing existing worktree at ${worktree.path}`);
     } else {
       const targetWorktreePath = getWorktreePath(
-        worktreeRoot,
+        taskWorktreeRoot,
         tasksFile.run_id,
         task.id,
       );
       if (
         existsSync(targetWorktreePath) &&
-        !(await isRegisteredLinkedWorktree(targetWorktreePath))
+        !(await isRegisteredLinkedWorktree(taskRepo.path, targetWorktreePath))
       ) {
         // Force-creating over a standalone checkout or unrelated directory would let
         // removeWorktree recursively delete it after git refuses to remove it.
@@ -504,12 +778,12 @@ export async function runOrchestrator(
       }
       try {
         worktree = await createWorktree({
-          repoRoot,
-          worktreeRoot,
+          repoRoot: taskRepo.path,
+          worktreeRoot: taskWorktreeRoot,
           runId: tasksFile.run_id,
           taskId: task.id,
-          featureBranch: tasksFile.feature_branch,
-          worktreeSetup: config.worktree_setup,
+          featureBranch: taskRepo.feature_branch,
+          worktreeSetup: taskConfig.worktree_setup,
           force: true,
         });
         updateTaskState(task.id, { worktree: worktree.path });
@@ -524,13 +798,16 @@ export async function runOrchestrator(
     }
     const skipReview = state.tasks[task.id]?.skip_review ?? false;
     const resolveDiffBaseRef = async (): Promise<string> => {
-      const res = await runGit(["merge-base", tasksFile.feature_branch, "HEAD"], worktree.path);
+      const res = await runGit(["merge-base", taskRepo.feature_branch, "HEAD"], worktree.path);
       const ref = res.stdout.trim();
       return res.exitCode === 0 && ref.length > 0 ? ref : "HEAD";
     };
 
-    const contextFiles = loadContextFiles(worktree.path, config.defaults.context_files);
-    const maxNormalAttempts = 1 + config.roles.builder.max_retries;
+    const contextFiles = loadContextFiles(
+      worktree.path,
+      taskConfig.defaults.context_files,
+    );
+    const maxNormalAttempts = 1 + taskConfig.roles.builder.max_retries;
     let normalAttemptsUsed = 0;
     let steeredAttemptsRemaining = 0;
     let investigated = state.tasks[task.id]?.investigated ?? false;
@@ -586,20 +863,20 @@ export async function runOrchestrator(
         const invResult = await agentSem.runExclusive(() =>
           investigatorAdapter.run({
             cwd: worktree.path,
-            model: config.roles.investigator.model,
-            tools: config.roles.investigator.tools,
-            mcpTools: config.roles.investigator.mcp_tools,
+            model: taskConfig.roles.investigator.model,
+            tools: taskConfig.roles.investigator.tools,
+            mcpTools: taskConfig.roles.investigator.mcp_tools,
             systemPrompt: getSystemPrompt("investigator"),
             prompt: invPrompt,
-            maxTurns: config.roles.investigator.max_turns,
-            idleTimeoutSec: config.roles.investigator.idle_timeout_sec,
+            maxTurns: taskConfig.roles.investigator.max_turns,
+            idleTimeoutSec: taskConfig.roles.investigator.idle_timeout_sec,
             logPath: invLogPath,
           }),
         );
 
         if (invResult.timedOut || invResult.exitCode !== 0) {
           const reason = invResult.timedOut
-            ? `Investigator timed out after ${config.roles.investigator.idle_timeout_sec}s`
+            ? `Investigator timed out after ${taskConfig.roles.investigator.idle_timeout_sec}s`
             : `Investigator exited with code ${invResult.exitCode}`;
           updateTaskState(task.id, {
             status: "blocked",
@@ -622,7 +899,7 @@ export async function runOrchestrator(
 
         if (
           parsedInv.action === "block" ||
-          config.roles.investigator.max_steered_attempts <= 0
+          taskConfig.roles.investigator.max_steered_attempts <= 0
         ) {
           updateTaskState(task.id, {
             status: "blocked",
@@ -632,7 +909,7 @@ export async function runOrchestrator(
         }
 
         // Investigator steered the builder for final steered attempt(s)
-        steeredAttemptsRemaining = config.roles.investigator.max_steered_attempts;
+        steeredAttemptsRemaining = taskConfig.roles.investigator.max_steered_attempts;
         investigatorGuidance = {
           rootCause: parsedInv.root_cause,
           guidance: parsedInv.guidance,
@@ -649,6 +926,69 @@ export async function runOrchestrator(
       });
       return "block";
     };
+
+    const crossRepoChanges: CrossRepoUpstreamChange[] = [];
+    // Budget against the rendered prompt section (preamble, headings, fences, and
+    // separators included) so both the per-upstream and total caps are respected.
+    let remainingCrossRepoBudget =
+      MAX_CROSS_REPO_TOTAL_CHARS - CROSS_REPO_SECTION_PREAMBLE.length - 2;
+    for (const depId of task.depends_on) {
+      const depTask = tasksFile.tasks.find((candidate) => candidate.id === depId);
+      const depRepoAlias = depTask?.repo ?? "default";
+      if (depRepoAlias === taskRepoAlias) {
+        continue;
+      }
+      const depCommitSha = state.tasks[depId]?.commit_sha;
+      if (!depCommitSha) {
+        continue;
+      }
+      const depRepo = resolvedRepos[depRepoAlias];
+      if (!depRepo) {
+        log(
+          `[warn] [${task.id}] Cannot include upstream diff from task "${depId}": unknown repo alias "${depRepoAlias}"`,
+        );
+        continue;
+      }
+      const separatorChars = crossRepoChanges.length > 0 ? 2 : 0;
+      const entryBudget = Math.min(
+        MAX_CROSS_REPO_DIFF_CHARS,
+        remainingCrossRepoBudget - separatorChars,
+      );
+      if (entryBudget <= 0) {
+        log(
+          `[warn] [${task.id}] Skipping cross-repo diff for upstream task "${depId}": total prompt budget exhausted`,
+        );
+        continue;
+      }
+      const changeBase: Omit<CrossRepoUpstreamChange, "diff"> = {
+        taskId: depId,
+        taskTitle: depTask?.title,
+        repoAlias: depRepoAlias,
+        commitSha: depCommitSha,
+      };
+      try {
+        const rawDiff = await getCommitDiffSummary(depRepo.path, depCommitSha, {
+          maxChars: entryBudget,
+          maxStatChars: Math.min(2_000, entryBudget),
+        });
+        const diff = fitCrossRepoDiffToBudget(changeBase, rawDiff, entryBudget);
+        if (diff === null) {
+          log(
+            `[warn] [${task.id}] Skipping cross-repo diff for upstream task "${depId}": prompt budget too small after formatting`,
+          );
+          continue;
+        }
+        const change: CrossRepoUpstreamChange = { ...changeBase, diff };
+        crossRepoChanges.push(change);
+        remainingCrossRepoBudget -=
+          separatorChars + formatCrossRepoEntry(change).length;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(
+          `[warn] [${task.id}] Failed to extract cross-repo diff for upstream task "${depId}" in repo "${depRepoAlias}": ${msg}`,
+        );
+      }
+    }
 
     while (true) {
       if (normalAttemptsUsed < maxNormalAttempts) {
@@ -673,6 +1013,7 @@ export async function runOrchestrator(
         previousError,
         reviewIssues,
         investigatorGuidance,
+        crossRepoChanges,
         attempt: builderCallCount,
       });
       // Consume feedback for this attempt
@@ -684,13 +1025,13 @@ export async function runOrchestrator(
       const builderResult = await agentSem.runExclusive(() =>
         builderAdapter.run({
           cwd: worktree.path,
-          model: config.roles.builder.model,
-          tools: config.roles.builder.tools,
-          mcpTools: config.roles.builder.mcp_tools,
+          model: taskConfig.roles.builder.model,
+          tools: taskConfig.roles.builder.tools,
+          mcpTools: taskConfig.roles.builder.mcp_tools,
           systemPrompt: getSystemPrompt("builder"),
           prompt: builderPrompt,
-          maxTurns: config.roles.builder.max_turns,
-          idleTimeoutSec: config.roles.builder.idle_timeout_sec,
+          maxTurns: taskConfig.roles.builder.max_turns,
+          idleTimeoutSec: taskConfig.roles.builder.idle_timeout_sec,
           logPath: builderLogPath,
         }),
       );
@@ -698,7 +1039,7 @@ export async function runOrchestrator(
       if (builderResult.timedOut || builderResult.exitCode !== 0) {
         previousReviewIssues = undefined;
         const msg = builderResult.timedOut
-          ? `Builder timed out after ${config.roles.builder.idle_timeout_sec}s`
+          ? `Builder timed out after ${taskConfig.roles.builder.idle_timeout_sec}s`
           : `Builder exited with code ${builderResult.exitCode}${
               builderResult.rawOutput.trim()
                 ? `: ${truncateText(builderResult.rawOutput, 2_000)}`
@@ -719,7 +1060,7 @@ export async function runOrchestrator(
         runGates({
           cwd: worktree.path,
           changedFiles,
-          gates: config.gates,
+          gates: taskConfig.gates,
         }),
       );
 
@@ -754,13 +1095,13 @@ export async function runOrchestrator(
       const reviewResult = await agentSem.runExclusive(() =>
         reviewerAdapter.run({
           cwd: worktree.path,
-          model: config.roles.reviewer.model,
-          tools: config.roles.reviewer.tools,
-          mcpTools: config.roles.reviewer.mcp_tools,
+          model: taskConfig.roles.reviewer.model,
+          tools: taskConfig.roles.reviewer.tools,
+          mcpTools: taskConfig.roles.reviewer.mcp_tools,
           systemPrompt: getSystemPrompt("reviewer"),
           prompt: reviewPrompt,
-          maxTurns: config.roles.reviewer.max_turns,
-          idleTimeoutSec: config.roles.reviewer.idle_timeout_sec,
+          maxTurns: taskConfig.roles.reviewer.max_turns,
+          idleTimeoutSec: taskConfig.roles.reviewer.idle_timeout_sec,
           logPath: reviewLogPath,
         }),
       );
@@ -768,7 +1109,7 @@ export async function runOrchestrator(
       if (reviewResult.timedOut || reviewResult.exitCode !== 0) {
         previousReviewIssues = undefined;
         const msg = reviewResult.timedOut
-          ? `Reviewer timed out after ${config.roles.reviewer.idle_timeout_sec}s`
+          ? `Reviewer timed out after ${taskConfig.roles.reviewer.idle_timeout_sec}s`
           : `Reviewer exited with code ${reviewResult.exitCode}`;
         const decision = await handleFailure(msg, [msg]);
         if (decision === "block") {
@@ -828,13 +1169,13 @@ export async function runOrchestrator(
       });
 
       const mergeResult = await mergeWorktree({
-        repoRoot,
+        repoRoot: taskRepo.path,
         worktreePath: worktree.path,
         ...(isRunnerOwnedTaskBranch
           ? { taskBranch: expectedTaskBranch }
           : { mergeRef: getTaskMergeRefName(tasksFile.run_id, task.id) }),
-        featureBranch: tasksFile.feature_branch,
-        mergeLock,
+        featureBranch: taskRepo.feature_branch,
+        mergeLock: getMergeLock(taskRepoAlias),
         removeAfterMerge: true,
       });
 
@@ -908,27 +1249,15 @@ export async function runOrchestrator(
   );
 
   let e2eResult: GateRunResult | undefined;
+  let e2eResultsByRepo: Record<string, GateRunResult> | undefined = isMultiRepo
+    ? {}
+    : undefined;
   let finalStatus: RunStatus = allMerged ? "completed" : "partial_failure";
 
-  if (allMerged && config.e2e_gates.length > 0) {
-    state.stage = "e2e_gates";
-    state.e2e_gates = {
-      status: "running",
-      results: [],
-    };
-    persistState();
-
-    log(`Running ${config.e2e_gates.length} e2e gate(s) on ${tasksFile.feature_branch}`);
-    e2eResult = await runE2eGates({
-      repoRoot,
-      worktreeRoot,
-      runId: tasksFile.run_id,
-      featureBranch: tasksFile.feature_branch,
-      worktreeSetup: config.worktree_setup,
-      e2eGates: config.e2e_gates,
-    });
-
-    const recordedResults = e2eResult.results.map((r) => {
+  const recordE2eResults = (
+    result: GateRunResult,
+  ): Array<{ command: string; exit_code: number; output: string }> =>
+    result.results.map((r) => {
       const combinedOutput = [r.stdout.trim(), r.stderr.trim()]
         .filter((part) => part.length > 0)
         .join("\n");
@@ -944,28 +1273,199 @@ export async function runOrchestrator(
       };
     });
 
-    if (e2eResult.passed) {
-      state.e2e_gates = {
-        status: "passed",
-        results: recordedResults,
-      };
+  if (allMerged) {
+    if (!isMultiRepo) {
+      const singleAlias =
+        touchedRepoAliases[0] ?? Object.keys(resolvedRepos)[0];
+      const singleRepo =
+        singleAlias !== undefined ? resolvedRepos[singleAlias] : undefined;
+      const singleConfig =
+        singleAlias !== undefined
+          ? (repoConfigs.get(singleAlias) ?? config)
+          : config;
+
+      if (singleRepo && singleConfig.e2e_gates.length > 0) {
+        state.stage = "e2e_gates";
+        state.e2e_gates = {
+          status: "running",
+          results: [],
+        };
+        persistState();
+
+        log(
+          `Running ${singleConfig.e2e_gates.length} e2e gate(s) on ${singleRepo.feature_branch}`,
+        );
+        const singleAliasLabel = singleAlias ?? "default";
+        let singleE2eResult: GateRunResult;
+        try {
+          singleE2eResult = await runE2eGates({
+            repoRoot: singleRepo.path,
+            worktreeRoot: resolve(
+              singleRepo.path,
+              singleConfig.engine.worktree_root,
+            ),
+            runId: tasksFile.run_id,
+            featureBranch: singleRepo.feature_branch,
+            worktreeSetup: singleConfig.worktree_setup,
+            e2eGates: singleConfig.e2e_gates,
+            usePrimaryCheckout: true,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          log(
+            `[warn] E2E gates for repo "${singleAliasLabel}" failed to run: ${msg}`,
+          );
+          singleE2eResult = createE2eInfrastructureFailure(
+            `run E2E gates for repo "${singleAliasLabel}"`,
+            err,
+          );
+        }
+        e2eResult = singleE2eResult;
+
+        const recordedResults = recordE2eResults(singleE2eResult);
+
+        if (singleE2eResult.passed) {
+          state.e2e_gates = {
+            status: "passed",
+            results: recordedResults,
+          };
+        } else {
+          state.e2e_gates = {
+            status: "failed",
+            results: recordedResults,
+          };
+          const failedSummary = formatGateFailures(singleE2eResult);
+          state.error =
+            failedSummary ||
+            recordedResults
+              .filter((r) => r.exit_code !== 0)
+              .map(
+                (r) =>
+                  `E2E gate failed (exit ${r.exit_code}): ${r.command}${r.output ? `\n${r.output}` : ""}`,
+              )
+              .join("\n\n") ||
+            "E2E gates failed";
+          finalStatus = "partial_failure";
+        }
+      } else {
+        state.e2e_gates = {
+          status: "skipped",
+          results: [],
+        };
+      }
     } else {
-      state.e2e_gates = {
-        status: "failed",
-        results: recordedResults,
-      };
-      const failedSummary = formatGateFailures(e2eResult);
-      state.error =
-        failedSummary ||
-        recordedResults
-          .filter((r) => r.exit_code !== 0)
-          .map(
-            (r) =>
-              `E2E gate failed (exit ${r.exit_code}): ${r.command}${r.output ? `\n${r.output}` : ""}`,
-          )
-          .join("\n\n") ||
-        "E2E gates failed";
-      finalStatus = "partial_failure";
+      const repoStates: Record<
+        string,
+        { status: E2eGateStatus; results: E2eGateResult[] }
+      > = {};
+      const aggregatedResults: E2eGateResult[] = [];
+      const failureDetails: string[] = [];
+
+      const reposWithGates = touchedRepoAliases.filter(
+        (alias) => (repoConfigs.get(alias) ?? config).e2e_gates.length > 0,
+      );
+      if (reposWithGates.length > 0) {
+        state.stage = "e2e_gates";
+        state.e2e_gates = {
+          status: "running",
+          results: [],
+          repos: {},
+        };
+        persistState();
+      }
+
+      for (const alias of touchedRepoAliases) {
+        const repo = resolvedRepos[alias];
+        if (!repo) {
+          continue;
+        }
+        const repoConfig = repoConfigs.get(alias) ?? config;
+        const gates = repoConfig.e2e_gates;
+        if (gates.length === 0) {
+          repoStates[alias] = { status: "skipped", results: [] };
+          continue;
+        }
+
+        log(
+          `Running ${gates.length} e2e gate(s) for repo "${alias}" on ${repo.feature_branch}`,
+        );
+        let repoE2eResult: GateRunResult;
+        try {
+          repoE2eResult = await runE2eGates({
+            repoRoot: repo.path,
+            worktreeRoot: resolve(repo.path, repoConfig.engine.worktree_root),
+            runId: tasksFile.run_id,
+            featureBranch: repo.feature_branch,
+            worktreeSetup: repoConfig.worktree_setup,
+            e2eGates: gates,
+            worktreeSuffix: `e2e-${sanitizeRepoAliasForWorktree(alias)}`,
+            usePrimaryCheckout: false,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          log(
+            `[warn] E2E gates for repo "${alias}" failed to run: ${msg}`,
+          );
+          repoE2eResult = createE2eInfrastructureFailure(
+            `run E2E gates for repo "${alias}"`,
+            err,
+          );
+        }
+        if (!e2eResultsByRepo) {
+          e2eResultsByRepo = {};
+        }
+        e2eResultsByRepo[alias] = repoE2eResult;
+
+        const recorded = recordE2eResults(repoE2eResult);
+        repoStates[alias] = {
+          status: repoE2eResult.passed ? "passed" : "failed",
+          results: recorded,
+        };
+        for (const item of recorded) {
+          aggregatedResults.push({ repo: alias, ...item });
+        }
+
+        if (!repoE2eResult.passed) {
+          const failedSummary =
+            formatGateFailures(repoE2eResult) ||
+            recorded
+              .filter((r) => r.exit_code !== 0)
+              .map(
+                (r) =>
+                  `E2E gate failed (exit ${r.exit_code}): ${r.command}${r.output ? `\n${r.output}` : ""}`,
+              )
+              .join("\n\n") ||
+            "E2E gates failed";
+          failureDetails.push(
+            `Repo "${alias}" E2E gates failed:\n${failedSummary}`,
+          );
+        }
+      }
+
+      const anyExecuted = Object.values(repoStates).some(
+        (repoState) => repoState.status !== "skipped",
+      );
+      if (!anyExecuted) {
+        state.e2e_gates = {
+          status: "skipped",
+          results: [],
+          repos: repoStates,
+        };
+      } else if (failureDetails.length > 0) {
+        state.e2e_gates = {
+          status: "failed",
+          results: aggregatedResults,
+          repos: repoStates,
+        };
+        state.error = failureDetails.join("\n\n");
+        finalStatus = "partial_failure";
+      } else {
+        state.e2e_gates = {
+          status: "passed",
+          results: aggregatedResults,
+          repos: repoStates,
+        };
+      }
     }
   } else {
     state.e2e_gates = {
@@ -979,7 +1479,11 @@ export async function runOrchestrator(
   state.pid = null;
   persistState();
 
-  return { state, e2eResult };
+  return {
+    state,
+    e2eResult,
+    ...(isMultiRepo ? { e2eResultsByRepo: e2eResultsByRepo ?? {} } : {}),
+  };
 }
 
 async function runE2eGates(options: {
@@ -989,15 +1493,49 @@ async function runE2eGates(options: {
   featureBranch: string;
   worktreeSetup: string[];
   e2eGates: string[];
+  /** Worktree suffix to disambiguate per-repo E2E checkouts (default: "e2e"). */
+  worktreeSuffix?: string;
+  /**
+   * Legacy single-repo shortcut: when true and the primary checkout is on the
+   * feature branch, run gates directly there. Multi-repo runs disable this so
+   * repo-scoped worktree setup always executes in an isolated worktree.
+   */
+  usePrimaryCheckout?: boolean;
 }): Promise<GateRunResult> {
-  const { repoRoot, worktreeRoot, runId, featureBranch, worktreeSetup, e2eGates } = options;
-  const currentBranch = await getCurrentBranch(repoRoot);
-
-  if (currentBranch === featureBranch) {
-    return runCommands(e2eGates, { cwd: repoRoot });
+  const {
+    repoRoot,
+    worktreeRoot,
+    runId,
+    featureBranch,
+    worktreeSetup,
+    e2eGates,
+    worktreeSuffix = "e2e",
+    usePrimaryCheckout = true,
+  } = options;
+  if (usePrimaryCheckout) {
+    const currentBranch = await getCurrentBranch(repoRoot);
+    if (currentBranch === featureBranch) {
+      return runCommands(e2eGates, { cwd: repoRoot });
+    }
   }
 
-  const e2eWorktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, "e2e");
+  const e2eWorktreePath = getWorktreePath(
+    resolve(repoRoot, worktreeRoot),
+    runId,
+    worktreeSuffix,
+  );
+  if (
+    existsSync(e2eWorktreePath) &&
+    !(await isRegisteredLinkedWorktree(repoRoot, e2eWorktreePath))
+  ) {
+    // Only remove an existing linked worktree registered to this repository; never
+    // delete an unrelated directory or another repository's checkout on a path collision.
+    throw new Error(
+      `Refusing to remove existing path "${e2eWorktreePath}": it is not a registered linked worktree for repository ${repoRoot}`,
+    );
+  }
+  // Always prune stale worktree registrations (even when the directory is already
+  // gone) before creating the E2E checkout.
   await removeWorktree({ repoRoot, worktreePath: e2eWorktreePath });
   mkdirSync(dirname(e2eWorktreePath), { recursive: true });
 

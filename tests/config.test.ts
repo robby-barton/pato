@@ -9,6 +9,7 @@ import {
   getDefaultRunsDir,
   loadConfig,
   loadWorkspaces,
+  resolveRepoConfig,
   resolveRunsDir,
   resolveWorkspace,
   resolveWorkspacePaths,
@@ -341,6 +342,329 @@ engine:
     });
 
     expect(config.gates).toEqual({ "src/**": ["bun test"] });
+  });
+});
+
+describe("resolveRepoConfig", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+  let baseRepoRoot: string;
+  let targetRepoRoot: string;
+  let baseGatesPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "loom-resolve-repo-config-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+    baseRepoRoot = join(tempDir, "base-repo");
+    targetRepoRoot = join(tempDir, "target-repo");
+    mkdirSync(baseRepoRoot, { recursive: true });
+    mkdirSync(targetRepoRoot, { recursive: true });
+
+    writeFileSync(
+      globalConfigPath,
+      `
+engine:
+  worktree_root: "/tmp/custom-worktrees"
+  max_concurrent_agents: 7
+defaults:
+  harness: "claude"
+workspaces:
+  acme:
+    api: repos/api
+`,
+      "utf-8",
+    );
+
+    baseGatesPath = join(baseRepoRoot, ".loom", "gates.yaml");
+    mkdirSync(join(baseRepoRoot, ".loom"), { recursive: true });
+    writeFileSync(
+      baseGatesPath,
+      `
+worktree_setup:
+  - "base setup"
+gates:
+  "base/**":
+    - "base-gate"
+e2e_gates:
+  - "base-e2e"
+`,
+      "utf-8",
+    );
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function makeBaseConfig() {
+    return loadConfig({
+      globalConfigPath,
+      repoRoot: baseRepoRoot,
+      warn: () => {},
+    });
+  }
+
+  function writeTargetGates(contents: string) {
+    mkdirSync(join(targetRepoRoot, ".loom"), { recursive: true });
+    writeFileSync(join(targetRepoRoot, ".loom", "gates.yaml"), contents, "utf-8");
+  }
+
+  test("loads per-repo .loom/gates.yaml onto baseConfig and preserves worktree_root", () => {
+    const baseConfig = makeBaseConfig();
+    expect(baseConfig.engine.worktree_root).toBe("/tmp/custom-worktrees");
+    expect(baseConfig.gates).toEqual({ "base/**": ["base-gate"] });
+
+    writeTargetGates(`
+worktree_setup:
+  - "bun install --frozen-lockfile"
+gates:
+  "src/**":
+    - "bun test"
+e2e_gates:
+  - "bun run test:e2e"
+engine:
+  max_concurrent_agents: 3
+defaults:
+  harness: "pi"
+  max_turns: 30
+  idle_timeout_sec: 240
+roles:
+  builder:
+    model: "openrouter/anthropic/claude-sonnet-4"
+    max_retries: 4
+  reviewer:
+    harness: "codex"
+`);
+
+    const warnings: string[] = [];
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      warn: (msg) => warnings.push(msg),
+    });
+
+    expect(warnings).toEqual([]);
+    expect(resolved.engine.worktree_root).toBe("/tmp/custom-worktrees");
+    expect(resolved.engine.max_concurrent_agents).toBe(3);
+    expect(resolved.engine.max_concurrent_gates).toBe(4);
+    expect(resolved.worktree_setup).toEqual(["bun install --frozen-lockfile"]);
+    expect(resolved.gates).toEqual({ "src/**": ["bun test"] });
+    expect(resolved.e2e_gates).toEqual(["bun run test:e2e"]);
+    expect(resolved.defaults.harness).toBe("pi");
+    expect(resolved.defaults.max_turns).toBe(30);
+    expect(resolved.defaults.idle_timeout_sec).toBe(240);
+    expect(resolved.roles.builder.model).toBe(
+      "openrouter/anthropic/claude-sonnet-4",
+    );
+    expect(resolved.roles.builder.max_retries).toBe(4);
+    expect(resolved.roles.builder.tools).toEqual(["read", "write", "edit", "bash"]);
+    expect(resolved.roles.builder.mcp_tools).toEqual([]);
+
+    // Roles that inherited baseConfig defaults pick up the merged defaults
+    expect(resolved.roles.builder.harness).toBe("pi");
+    expect(resolved.roles.builder.max_turns).toBe(30);
+    expect(resolved.roles.builder.idle_timeout_sec).toBe(240);
+    expect(resolved.roles.planner.harness).toBe("pi");
+    expect(resolved.roles.planner.idle_timeout_sec).toBe(240);
+    expect(resolved.roles.investigator.harness).toBe("pi");
+    expect(resolved.roles.investigator.idle_timeout_sec).toBe(240);
+
+    // Explicit role overrides are preserved over merged defaults
+    expect(resolved.roles.planner.max_turns).toBe(20);
+    expect(resolved.roles.investigator.max_turns).toBe(15);
+    expect(resolved.roles.reviewer.max_turns).toBe(10);
+    expect(resolved.roles.reviewer.harness).toBe("codex");
+    expect(resolved.roles.reviewer.idle_timeout_sec).toBe(240);
+    expect(resolved.workspaces).toEqual(baseConfig.workspaces);
+  });
+
+  test("preserves explicit role overrides that match the base default when repo defaults change", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+defaults:
+  harness: "claude"
+  max_turns: 25
+  idle_timeout_sec: 180
+roles:
+  reviewer:
+    harness: "claude"
+    max_turns: 25
+`,
+      "utf-8",
+    );
+
+    const baseConfig = makeBaseConfig();
+    expect(baseConfig.defaults.harness).toBe("claude");
+    expect(baseConfig.roles.reviewer.harness).toBe("claude");
+    expect(baseConfig.roles.reviewer.max_turns).toBe(25);
+
+    writeTargetGates(`
+defaults:
+  harness: "pi"
+  max_turns: 30
+  idle_timeout_sec: 240
+`);
+
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      warn: () => {},
+    });
+
+    // Explicit reviewer overrides remain intact even though they matched the
+    // base default values before the repo-local defaults changed.
+    expect(resolved.defaults.harness).toBe("pi");
+    expect(resolved.defaults.max_turns).toBe(30);
+    expect(resolved.roles.reviewer.harness).toBe("claude");
+    expect(resolved.roles.reviewer.max_turns).toBe(25);
+
+    // Roles that inherited from defaults follow the repo-local defaults.
+    expect(resolved.roles.planner.harness).toBe("pi");
+    expect(resolved.roles.planner.idle_timeout_sec).toBe(240);
+    expect(resolved.roles.builder.harness).toBe("pi");
+    expect(resolved.roles.builder.max_turns).toBe(30);
+    expect(resolved.roles.investigator.harness).toBe("pi");
+    expect(resolved.roles.reviewer.idle_timeout_sec).toBe(240);
+  });
+
+  test("preserves explicit role overrides after caller shallow-copies baseConfig", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+defaults:
+  harness: "claude"
+  max_turns: 25
+  idle_timeout_sec: 180
+roles:
+  reviewer:
+    harness: "claude"
+    max_turns: 25
+`,
+      "utf-8",
+    );
+
+    const loaded = makeBaseConfig();
+    // Callers commonly customize engine.worktree_root via a shallow copy, which
+    // must not lose role-inheritance provenance metadata.
+    const baseConfig = {
+      ...loaded,
+      engine: { ...loaded.engine, worktree_root: "/tmp/caller-worktrees" },
+    };
+
+    writeTargetGates(`
+defaults:
+  harness: "pi"
+  max_turns: 30
+  idle_timeout_sec: 240
+`);
+
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      warn: () => {},
+    });
+
+    expect(resolved.engine.worktree_root).toBe("/tmp/caller-worktrees");
+    // Explicit reviewer overrides matching the base defaults stay intact.
+    expect(resolved.roles.reviewer.harness).toBe("claude");
+    expect(resolved.roles.reviewer.max_turns).toBe(25);
+    // Truly inherited role fields pick up repo-local defaults.
+    expect(resolved.roles.reviewer.idle_timeout_sec).toBe(240);
+    expect(resolved.roles.planner.harness).toBe("pi");
+    expect(resolved.roles.planner.max_turns).toBe(20);
+    expect(resolved.roles.builder.harness).toBe("pi");
+    expect(resolved.roles.builder.max_turns).toBe(30);
+    expect(resolved.roles.investigator.harness).toBe("pi");
+  });
+
+  test("uses an explicit gatesConfigPath instead of the repo default", () => {
+    const baseConfig = makeBaseConfig();
+    const customPath = join(tempDir, "custom-gates.yaml");
+    writeFileSync(
+      customPath,
+      `gates:\n  "custom/**":\n    - "custom-gate"\n`,
+      "utf-8",
+    );
+
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      gatesConfigPath: customPath,
+      warn: () => {},
+    });
+
+    expect(resolved.gates).toEqual({ "custom/**": ["custom-gate"] });
+    expect(resolved.worktree_setup).toEqual([]);
+    expect(resolved.e2e_gates).toEqual([]);
+  });
+
+  test("keeps cliOverrides higher precedence than repo-local engine overrides", () => {
+    const baseConfig = makeBaseConfig();
+    writeTargetGates(`
+engine:
+  max_concurrent_agents: 3
+  max_concurrent_gates: 2
+  worktree_root: "/repo/worktrees"
+`);
+
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      cliOverrides: { maxAgents: 1, maxGates: 5 },
+      warn: () => {},
+    });
+
+    expect(resolved.engine.max_concurrent_agents).toBe(1);
+    expect(resolved.engine.max_concurrent_gates).toBe(5);
+    // Repo-local override still applies when not overridden by CLI
+    expect(resolved.engine.worktree_root).toBe("/repo/worktrees");
+  });
+
+  test("clears gates when .loom/gates.yaml is missing and inheritBaseGatesIfMissing is false", () => {
+    const baseConfig = makeBaseConfig();
+    expect(baseConfig.gates).toEqual({ "base/**": ["base-gate"] });
+    expect(baseConfig.e2e_gates).toEqual(["base-e2e"]);
+    expect(baseConfig.worktree_setup).toEqual(["base setup"]);
+
+    const warnings: string[] = [];
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      warn: (msg) => warnings.push(msg),
+    });
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("gates.yaml");
+    expect(resolved.worktree_setup).toEqual([]);
+    expect(resolved.gates).toEqual({});
+    expect(resolved.e2e_gates).toEqual([]);
+    // Non-gate config from baseConfig is preserved
+    expect(resolved.engine).toEqual(baseConfig.engine);
+    expect(resolved.defaults).toEqual(baseConfig.defaults);
+    expect(resolved.roles).toEqual(baseConfig.roles);
+    expect(resolved.workspaces).toEqual(baseConfig.workspaces);
+  });
+
+  test("preserves baseConfig gates when .loom/gates.yaml is missing and inheritBaseGatesIfMissing is true", () => {
+    const baseConfig = makeBaseConfig();
+    const warnings: string[] = [];
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
+      warn: (msg) => warnings.push(msg),
+      inheritBaseGatesIfMissing: true,
+    });
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("gates.yaml");
+    expect(resolved).toEqual(baseConfig);
+    expect(resolved.worktree_setup).toEqual(["base setup"]);
+    expect(resolved.gates).toEqual({ "base/**": ["base-gate"] });
+    expect(resolved.e2e_gates).toEqual(["base-e2e"]);
+  });
+
+  test("does not warn when warn is not provided and gates file exists", () => {
+    const baseConfig = makeBaseConfig();
+    writeTargetGates(`gates:\n  "src/**":\n    - "bun test"\n`);
+
+    const resolved = resolveRepoConfig(baseConfig, targetRepoRoot);
+    expect(resolved.gates).toEqual({ "src/**": ["bun test"] });
+  });
+
+  test("throws a clear error for invalid repo-local gates config", () => {
+    const baseConfig = makeBaseConfig();
+    writeTargetGates(`engine:\n  max_concurrent_agents: -5\n`);
+
+    expect(() =>
+      resolveRepoConfig(baseConfig, targetRepoRoot, { warn: () => {} }),
+    ).toThrow(/Invalid repo gates config/);
   });
 });
 

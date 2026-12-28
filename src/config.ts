@@ -285,6 +285,93 @@ export function resolveWorkspace(
   return workspaces[name]!;
 }
 
+const ROLE_NAMES = ["planner", "builder", "investigator", "reviewer"] as const;
+type RoleName = (typeof ROLE_NAMES)[number];
+
+const ROLE_DEFAULT_FALLBACK_FIELDS = [
+  "harness",
+  "max_turns",
+  "idle_timeout_sec",
+] as const;
+type RoleDefaultFallbackField = (typeof ROLE_DEFAULT_FALLBACK_FIELDS)[number];
+
+type InheritedRoleFields = Record<RoleName, Set<RoleDefaultFallbackField>>;
+
+// Tracks which resolved role fields were inherited from `defaults` rather than
+// explicitly configured, keyed per role object. Keying on each role object
+// (instead of the top-level config) keeps metadata intact when callers
+// shallow-copy a loaded config (e.g. to customize engine.worktree_root).
+const roleFieldInheritance = new WeakMap<
+  object,
+  ReadonlySet<RoleDefaultFallbackField>
+>();
+
+function createInheritedRoleFields(): InheritedRoleFields {
+  return {
+    planner: new Set<RoleDefaultFallbackField>(),
+    builder: new Set<RoleDefaultFallbackField>(),
+    investigator: new Set<RoleDefaultFallbackField>(),
+    reviewer: new Set<RoleDefaultFallbackField>(),
+  };
+}
+
+function computeInheritedRoleFields(
+  ...roleSources: Array<
+    GlobalConfigInput["roles"] | RepoGatesConfig["roles"] | undefined
+  >
+): InheritedRoleFields {
+  const inherited = createInheritedRoleFields();
+  for (const roleName of ROLE_NAMES) {
+    const builtInRole = DEFAULT_ROLE_INPUTS[roleName] as Record<string, unknown>;
+    for (const field of ROLE_DEFAULT_FALLBACK_FIELDS) {
+      const explicitlySet =
+        builtInRole[field] !== undefined ||
+        roleSources.some((source) => {
+          const sourceRole = source?.[roleName] as
+            | Record<string, unknown>
+            | undefined;
+          return sourceRole?.[field] !== undefined;
+        });
+      if (!explicitlySet) {
+        inherited[roleName].add(field);
+      }
+    }
+  }
+  return inherited;
+}
+
+function getInheritedFieldsForRole(
+  role: Record<string, unknown>,
+  defaults: DefaultsConfig,
+): Set<RoleDefaultFallbackField> {
+  const tracked = roleFieldInheritance.get(role);
+  const inherited = new Set<RoleDefaultFallbackField>();
+  const defaultsRecord = defaults as Record<string, unknown>;
+  for (const field of ROLE_DEFAULT_FALLBACK_FIELDS) {
+    if (tracked) {
+      // Only treat a field as inherited when it was originally inherited and
+      // still matches the defaults (protects against in-place mutations).
+      if (tracked.has(field) && role[field] === defaultsRecord[field]) {
+        inherited.add(field);
+      }
+    } else if (role[field] === defaultsRecord[field]) {
+      // Hand-constructed LoomConfig objects have no provenance metadata.
+      inherited.add(field);
+    }
+  }
+  return inherited;
+}
+
+function setInheritedRoleFields<T extends LoomConfig>(
+  config: T,
+  inherited: InheritedRoleFields,
+): T {
+  for (const roleName of ROLE_NAMES) {
+    roleFieldInheritance.set(config.roles[roleName], new Set(inherited[roleName]));
+  }
+  return config;
+}
+
 function loadRepoGatesFile(
   filePath: string,
   warn: (message: string) => void,
@@ -402,5 +489,159 @@ export function loadConfig(options: LoadConfigOptions = {}): LoomConfig {
     workspaces: resolveWorkspacePaths(globalInput.workspaces, globalConfigPath),
   };
 
-  return ResolvedConfigSchema.parse(candidate);
+  const resolved = ResolvedConfigSchema.parse(candidate);
+  return setInheritedRoleFields(
+    resolved,
+    computeInheritedRoleFields(globalInput.roles, repoInput.roles),
+  );
+}
+
+export interface ResolveRepoConfigOptions {
+  /** Override path to repo-local gates YAML (defaults to <repoRoot>/.loom/gates.yaml) */
+  gatesConfigPath?: string;
+  /** CLI flag overrides (--max-agents, --max-gates) re-applied on top of repo-local config */
+  cliOverrides?: CliConfigOverrides;
+  /** Logger for non-fatal warnings such as missing .loom/gates.yaml */
+  warn?: (message: string) => void;
+  /**
+   * When true, a missing gates file returns baseConfig unchanged (preserves in-memory
+   * gates for backwards-compatible single-repo runs). When false (default), gates are
+   * cleared so one repo's gates never leak into another repo.
+   */
+  inheritBaseGatesIfMissing?: boolean;
+}
+
+function applyCliEngineOverrides(
+  engine: EngineConfig,
+  cliOverrides: CliConfigOverrides | undefined,
+): EngineConfig {
+  if (!cliOverrides) {
+    return engine;
+  }
+  const next = { ...engine };
+  if (cliOverrides.maxAgents !== undefined) {
+    next.max_concurrent_agents = cliOverrides.maxAgents;
+  }
+  if (cliOverrides.maxGates !== undefined) {
+    next.max_concurrent_gates = cliOverrides.maxGates;
+  }
+  return next;
+}
+
+function applyRoleFallbacks(
+  role: Record<string, unknown>,
+  defaults: DefaultsConfig,
+): Record<string, unknown> {
+  return {
+    ...role,
+    harness: role.harness ?? defaults.harness,
+    max_turns: role.max_turns ?? defaults.max_turns,
+    idle_timeout_sec: role.idle_timeout_sec ?? defaults.idle_timeout_sec,
+  };
+}
+
+/**
+ * Resolves configuration for a single target repository on top of an already
+ * resolved base config:
+ * baseConfig -> repo-local (.loom/gates.yaml) -> CLI overrides.
+ *
+ * - Preserves baseConfig settings (e.g. engine.worktree_root, workspaces) unless
+ *   overridden by the repo's gates file or CLI overrides.
+ * - When the repo's gates file is missing, warns and either returns baseConfig
+ *   as-is (`inheritBaseGatesIfMissing: true`) or clears gates/worktree_setup so
+ *   gates do not leak across repos in multi-repo runs.
+ */
+export function resolveRepoConfig(
+  baseConfig: LoomConfig,
+  repoRoot: string,
+  options: ResolveRepoConfigOptions = {},
+): LoomConfig {
+  const gatesPath = options.gatesConfigPath ?? getDefaultGatesConfigPath(repoRoot);
+
+  if (!existsSync(gatesPath)) {
+    options.warn?.(
+      `Repo gates config not found at ${gatesPath}; defaulting to empty gates.`,
+    );
+    if (options.inheritBaseGatesIfMissing) {
+      return baseConfig;
+    }
+    // Shallow copy keeps the original role object references, so per-role
+    // inheritance metadata remains available for subsequent resolutions.
+    return {
+      ...baseConfig,
+      worktree_setup: [],
+      gates: {},
+      e2e_gates: [],
+    };
+  }
+
+  const repoInput = loadRepoGatesFile(gatesPath, () => {});
+
+  // Merge engine: baseConfig -> repo-local -> CLI flags
+  let engine = deepMerge(
+    { ...baseConfig.engine },
+    repoInput.engine as Record<string, unknown> | undefined,
+  );
+  engine = applyCliEngineOverrides(engine, options.cliOverrides);
+
+  // Merge defaults: baseConfig -> repo-local
+  const defaults = deepMerge(
+    {
+      ...baseConfig.defaults,
+      context_files: [...baseConfig.defaults.context_files],
+    },
+    repoInput.defaults as Record<string, unknown> | undefined,
+  );
+
+  // Merge roles: baseConfig -> repo-local, then re-apply defaults fallbacks.
+  // Only fields that actually inherited from defaults in baseConfig are updated
+  // to the merged defaults; explicit role overrides are preserved even when
+  // they happen to equal the base default value.
+  const mergedRoles = {} as Record<RoleName, Record<string, unknown>>;
+  const inheritedByRole = createInheritedRoleFields();
+
+  for (const roleName of ROLE_NAMES) {
+    const baseRoleInput = baseConfig.roles[roleName] as Record<string, unknown>;
+    const baseInherited = getInheritedFieldsForRole(
+      baseRoleInput,
+      baseConfig.defaults,
+    );
+    const baseRole = {
+      ...baseConfig.roles[roleName],
+      tools: [...baseConfig.roles[roleName].tools],
+      mcp_tools: [...baseConfig.roles[roleName].mcp_tools],
+    } as Record<string, unknown>;
+    const repoRoleOverride = repoInput.roles?.[roleName] as
+      | Record<string, unknown>
+      | undefined;
+    const adjusted: Record<string, unknown> = { ...baseRole };
+
+    for (const field of ROLE_DEFAULT_FALLBACK_FIELDS) {
+      const overrideProvided = repoRoleOverride?.[field] !== undefined;
+      if (!overrideProvided && baseInherited.has(field)) {
+        adjusted[field] = defaults[field];
+        inheritedByRole[roleName].add(field);
+      }
+    }
+
+    const merged = deepMerge(adjusted, repoRoleOverride);
+    mergedRoles[roleName] = applyRoleFallbacks(merged, defaults);
+  }
+
+  const candidate = {
+    engine,
+    defaults,
+    roles: mergedRoles,
+    worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
+    gates: repoInput.gates
+      ? Object.fromEntries(
+          Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]),
+        )
+      : {},
+    e2e_gates: repoInput.e2e_gates ? [...repoInput.e2e_gates] : [],
+    workspaces: baseConfig.workspaces,
+  };
+
+  const resolved = ResolvedConfigSchema.parse(candidate);
+  return setInheritedRoleFields(resolved, inheritedByRole);
 }

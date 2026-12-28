@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { buildPlannerPrompt, buildReviewerPrompt } from "../src/prompts.ts";
+import {
+  buildBuilderPrompt,
+  buildPlannerPrompt,
+  buildReviewerPrompt,
+} from "../src/prompts.ts";
+import type { CrossRepoUpstreamChange } from "../src/prompts.ts";
 import type { ReposMap, Task } from "../src/schemas.ts";
 
 const task: Task = {
@@ -104,6 +109,122 @@ describe("buildPlannerPrompt", () => {
     const example = JSON.parse(match![1]!);
     expect(example.tasks[0].repo).toBe("team\\api");
     expect(example.repos["team\\api"].path).toBe("/tmp/repos/api");
+  });
+});
+
+describe("buildBuilderPrompt", () => {
+  const builderBaseOptions = {
+    task,
+    spec: "Implement the feature across repositories.",
+    attempt: 1,
+  };
+
+  test("preserves the existing single-repo prompt when crossRepoChanges is omitted", () => {
+    const prompt = buildBuilderPrompt(builderBaseOptions);
+
+    expect(prompt).toContain("# Assigned Task: t1 — Test task (Attempt 1)");
+    expect(prompt).toContain("## Task Instructions");
+    expect(prompt).toContain("## Overall Specification (Context Only)");
+    expect(prompt).not.toContain("## Cross-Repo Upstream Changes");
+  });
+
+  test("preserves the existing single-repo prompt when crossRepoChanges is empty", () => {
+    const omitted = buildBuilderPrompt(builderBaseOptions);
+    const empty = buildBuilderPrompt({ ...builderBaseOptions, crossRepoChanges: [] });
+
+    expect(empty).toBe(omitted);
+    expect(empty).not.toContain("## Cross-Repo Upstream Changes");
+  });
+
+  test("renders a single cross-repo upstream diff with task ID, repo alias, short SHA, and diff", () => {
+    const changes: CrossRepoUpstreamChange[] = [
+      {
+        taskId: "t1",
+        taskTitle: "Add API endpoint",
+        repoAlias: "api",
+        commitSha: "abcdef1234567890",
+        diff: "diff --git a/src/api.ts b/src/api.ts\n+export const version = 2;",
+      },
+    ];
+    const prompt = buildBuilderPrompt({ ...builderBaseOptions, crossRepoChanges: changes });
+
+    expect(prompt).toContain("## Cross-Repo Upstream Changes");
+    expect(prompt).toContain("### Upstream Task: t1 (repo: `api`, commit: `abcdef1`) — Add API endpoint");
+    expect(prompt).toContain("```diff\ndiff --git a/src/api.ts b/src/api.ts\n+export const version = 2;\n```");
+    expect(prompt).not.toContain("abcdef1234567890");
+  });
+
+  test("preserves the original diff text, including trailing whitespace and blank context lines", () => {
+    const diff =
+      "diff --git a/src/api.ts b/src/api.ts\n" +
+      "@@ -1,2 +1,2 @@\n" +
+      " \n" +
+      "-export const version = 1;\n" +
+      "+export const version = 2;  \n";
+    const prompt = buildBuilderPrompt({
+      ...builderBaseOptions,
+      crossRepoChanges: [
+        {
+          taskId: "t1",
+          repoAlias: "api",
+          commitSha: "abcdef1234567890",
+          diff,
+        },
+      ],
+    });
+
+    expect(prompt).toContain(`\`\`\`diff\n${diff}\`\`\``);
+  });
+
+  test("uses a fence longer than any backtick run in the diff", () => {
+    const diff =
+      "diff --git a/README.md b/README.md\n" +
+      "\n" +
+      " ```ts\n" +
+      "+const value = 1;\n" +
+      " ```\n";
+    const prompt = buildBuilderPrompt({
+      ...builderBaseOptions,
+      crossRepoChanges: [
+        {
+          taskId: "t1",
+          repoAlias: "docs",
+          commitSha: "abcdef1234567890",
+          diff,
+        },
+      ],
+    });
+
+    expect(prompt).toContain(`\`\`\`\`diff\n${diff}\`\`\`\``);
+    expect(prompt).not.toContain(`\`\`\`diff\n${diff}\`\`\`\n`);
+  });
+
+  test("renders multiple upstream cross-repo diffs in order", () => {
+    const changes: CrossRepoUpstreamChange[] = [
+      {
+        taskId: "t1",
+        repoAlias: "api",
+        commitSha: "1111111aaaaaaa",
+        diff: "diff --git a/api.ts b/api.ts\n+api change",
+      },
+      {
+        taskId: "t2",
+        taskTitle: "Update shared types",
+        repoAlias: "shared",
+        commitSha: "2222222bbbbbbb",
+        diff: "diff --git a/types.ts b/types.ts\n+type change",
+      },
+    ];
+    const prompt = buildBuilderPrompt({ ...builderBaseOptions, crossRepoChanges: changes });
+
+    expect(prompt).toContain("## Cross-Repo Upstream Changes");
+    const firstIndex = prompt.indexOf("### Upstream Task: t1 (repo: `api`, commit: `1111111`)");
+    const secondIndex = prompt.indexOf("### Upstream Task: t2 (repo: `shared`, commit: `2222222`) — Update shared types");
+    expect(firstIndex).toBeGreaterThan(-1);
+    expect(secondIndex).toBeGreaterThan(firstIndex);
+    expect(prompt).toContain("commit: `1111111`");
+    expect(prompt).toContain("+api change");
+    expect(prompt).toContain("+type change");
   });
 });
 

@@ -7,6 +7,8 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,10 +17,13 @@ import {
   GitError,
   MergeLock,
   branchExists,
+  checkMergePreflight,
+  cleanupRunRefs,
   commitWorktreeChanges,
   createWorktree,
   ensureFeatureBranch,
   getChangedFiles,
+  getCommitDiffSummary,
   getDiff,
   getCurrentBranch,
   getHeadSha,
@@ -61,6 +66,95 @@ afterEach(() => {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("getCommitDiffSummary", () => {
+  test("returns stat and patch for a small commit", async () => {
+    const { repoRoot } = await initTempRepo();
+    await commitFile(repoRoot, "small.txt", "hello\nworld\n", "add small file");
+    const sha = await getHeadSha(repoRoot);
+
+    const summary = await getCommitDiffSummary(repoRoot, sha);
+    expect(summary).toContain("small.txt");
+    expect(summary).toContain("insertion");
+    expect(summary).toContain("diff --git");
+    expect(summary).toContain("+hello");
+    expect(summary).not.toContain("...[truncated]");
+  });
+
+  test("truncates a large patch while preserving the diffstat", async () => {
+    const { repoRoot } = await initTempRepo();
+    const content = `${Array.from(
+      { length: 1000 },
+      (_, i) => `line ${i} ${"x".repeat(20)}`,
+    ).join("\n")}\n`;
+    await commitFile(repoRoot, "big.txt", content, "add big file");
+    const sha = await getHeadSha(repoRoot);
+
+    const summary = await getCommitDiffSummary(repoRoot, sha, {
+      maxChars: 1200,
+      maxStatChars: 300,
+    });
+
+    expect(summary.length).toBeLessThanOrEqual(1200);
+    expect(summary).toContain("big.txt");
+    expect(summary).toContain("insertion");
+    expect(summary).toContain("diff --git");
+    expect(summary.endsWith("\n...[truncated]")).toBe(true);
+    expect(summary.indexOf("diff --git")).toBeGreaterThan(summary.indexOf("big.txt"));
+  });
+
+  test("reserves room for the complete truncation marker when little patch space remains", async () => {
+    const { repoRoot } = await initTempRepo();
+    const content = `${Array.from(
+      { length: 400 },
+      (_, i) => `line ${i} ${"y".repeat(20)}`,
+    ).join("\n")}\n`;
+    await commitFile(repoRoot, "medium.txt", content, "add medium file");
+    const sha = await getHeadSha(repoRoot);
+
+    const statRes = await runGit(
+      ["show", "--stat", "--format=", "--no-color", sha],
+      repoRoot,
+    );
+    const statLength = statRes.stdout.trimEnd().length;
+    // Enough room for the full diffstat plus only a handful of patch characters.
+    const maxChars = statLength + 1 + 5;
+
+    const summary = await getCommitDiffSummary(repoRoot, sha, {
+      maxChars,
+      maxStatChars: statLength + 100,
+    });
+
+    expect(summary.length).toBeLessThanOrEqual(maxChars);
+    expect(summary).toContain("medium.txt");
+    expect(summary.endsWith("\n...[truncated]")).toBe(true);
+  });
+
+  test("bounds output without a partial marker when maxChars is smaller than the marker", async () => {
+    const { repoRoot } = await initTempRepo();
+    const content = `${Array.from(
+      { length: 100 },
+      (_, i) => `line ${i} ${"z".repeat(20)}`,
+    ).join("\n")}\n`;
+    await commitFile(repoRoot, "tiny.txt", content, "add tiny file");
+    const sha = await getHeadSha(repoRoot);
+
+    const summary = await getCommitDiffSummary(repoRoot, sha, {
+      maxChars: 10,
+      maxStatChars: 100,
+    });
+
+    expect(summary.length).toBeLessThanOrEqual(10);
+    expect(summary).not.toContain("\n...[");
+  });
+
+  test("throws GitError when the commit cannot be inspected", async () => {
+    const { repoRoot } = await initTempRepo();
+    await expect(
+      getCommitDiffSummary(repoRoot, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+    ).rejects.toBeInstanceOf(GitError);
+  });
 });
 
 describe("getRepoRoot", () => {
@@ -471,6 +565,290 @@ async function createFeatureWithCommit(
   await commitFile(repoRoot, file, content, message);
   await runGit(["checkout", "main"], repoRoot);
 }
+
+describe("checkMergePreflight", () => {
+  test("passes for a clean repo with both branches without mutating state", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/preflight-ok";
+    await createFeatureWithCommit(repoRoot, featureBranch, "ok.txt", "ok\n");
+    const headBefore = await getHeadSha(repoRoot);
+    const branchBefore = await getCurrentBranch(repoRoot);
+
+    await expect(
+      checkMergePreflight({ repoRoot, baseBranch: "main", featureBranch }),
+    ).resolves.toBeUndefined();
+
+    expect(await getHeadSha(repoRoot)).toBe(headBefore);
+    expect(await getCurrentBranch(repoRoot)).toBe(branchBefore);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+  });
+
+  test("checks cleanliness without refreshing or writing the index", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/preflight-readonly";
+    await createFeatureWithCommit(repoRoot, featureBranch, "feature.txt", "feature\n");
+
+    const indexPath = join(repoRoot, ".git", "index");
+    const oldDate = new Date("2001-01-01T00:00:00.000Z");
+    // Touch a tracked file without changing its content so git would normally
+    // refresh the stat cache in the index.
+    utimesSync(
+      join(repoRoot, "README.md"),
+      new Date("2002-01-01T00:00:00.000Z"),
+      new Date("2002-01-01T00:00:00.000Z"),
+    );
+    utimesSync(indexPath, oldDate, oldDate);
+
+    await checkMergePreflight({ repoRoot, baseBranch: "main", featureBranch });
+
+    expect(Math.trunc(statSync(indexPath).mtimeMs)).toBe(oldDate.getTime());
+  });
+
+  test("rejects a dirty working tree without modifying the repo", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/preflight-dirty";
+    await createFeatureWithCommit(repoRoot, featureBranch, "clean.txt", "clean\n");
+    const headBefore = await getHeadSha(repoRoot);
+    writeFileSync(join(repoRoot, "dirty.txt"), "dirty\n", "utf-8");
+
+    await expect(
+      checkMergePreflight({ repoRoot, baseBranch: "main", featureBranch }),
+    ).rejects.toMatchObject({ name: "GitError", code: "DIRTY_WORKING_TREE" });
+
+    expect(await getHeadSha(repoRoot)).toBe(headBefore);
+    expect(existsSync(join(repoRoot, "dirty.txt"))).toBe(true);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+  });
+
+  test("rejects an in-progress merge marker even when the tree is clean", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/preflight-in-progress";
+    await createFeatureWithCommit(repoRoot, featureBranch, "README.md", "# Feature\n");
+    await commitFile(repoRoot, "README.md", "# Main\n", "main edit");
+    const baseBefore = await getHeadSha(repoRoot);
+
+    await runGit(["merge", "--no-ff", featureBranch, "-m", "user merge"], repoRoot);
+    writeFileSync(join(repoRoot, "README.md"), "# Main\n", "utf-8");
+    await runGit(["add", "README.md"], repoRoot);
+
+    const mergeHeadPath = join(repoRoot, ".git", "MERGE_HEAD");
+    expect(existsSync(mergeHeadPath)).toBe(true);
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+
+    await expect(
+      checkMergePreflight({ repoRoot, baseBranch: "main", featureBranch }),
+    ).rejects.toMatchObject({ name: "GitError", code: "DIRTY_WORKING_TREE" });
+
+    expect(existsSync(mergeHeadPath)).toBe(true);
+    expect(await getHeadSha(repoRoot)).toBe(baseBefore);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+  });
+
+  test("rejects a missing base branch with BRANCH_NOT_FOUND", async () => {
+    const { repoRoot } = await initTempRepo();
+    const featureBranch = "feat/preflight-missing-base";
+    await createFeatureWithCommit(repoRoot, featureBranch, "f.txt", "f\n");
+    const headBefore = await getHeadSha(repoRoot);
+
+    await expect(
+      checkMergePreflight({ repoRoot, baseBranch: "no-such-base", featureBranch }),
+    ).rejects.toMatchObject({ name: "GitError", code: "BRANCH_NOT_FOUND" });
+
+    expect(await getHeadSha(repoRoot)).toBe(headBefore);
+    expect(await getCurrentBranch(repoRoot)).toBe("main");
+  });
+
+  test("rejects a missing feature branch with BRANCH_NOT_FOUND", async () => {
+    const { repoRoot } = await initTempRepo();
+    const headBefore = await getHeadSha(repoRoot);
+
+    await expect(
+      checkMergePreflight({
+        repoRoot,
+        baseBranch: "main",
+        featureBranch: "feat/preflight-missing-feature",
+      }),
+    ).rejects.toMatchObject({ name: "GitError", code: "BRANCH_NOT_FOUND" });
+
+    expect(await getHeadSha(repoRoot)).toBe(headBefore);
+    expect(await getCurrentBranch(repoRoot)).toBe("main");
+  });
+});
+
+describe("cleanupRunRefs", () => {
+  test("removes linked task worktrees and run refs without touching unrelated branches or refs", async () => {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    mkdirSync(worktreeRoot, { recursive: true });
+    const runId = "20261227-120000-cleanup";
+    const featureBranch = `feat/${runId}`;
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+
+    // Unrelated branch, ref, and linked worktree must survive cleanup.
+    await runGit(["branch", "unrelated-branch"], repoRoot);
+    await runGit(["branch", "loom/other-run/t1"], repoRoot);
+    await runGit(["update-ref", "refs/loom/other-run/t1", "HEAD"], repoRoot);
+    const unrelatedWorktree = join(worktreeRoot, "unrelated-wt");
+    await runGit(["worktree", "add", unrelatedWorktree, "unrelated-branch"], repoRoot);
+
+    const wt1 = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t1",
+      featureBranch,
+    });
+    const wt2 = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t2",
+      featureBranch,
+    });
+    await runGit(["update-ref", `refs/loom/${runId}/t1`, "HEAD"], repoRoot);
+    await runGit(["update-ref", `refs/loom/${runId}/t2`, "HEAD"], repoRoot);
+
+    const result = await cleanupRunRefs(repoRoot, runId);
+    expect(result).toEqual({ removedWorktrees: 2, deletedRefs: 4 });
+
+    expect(existsSync(wt1.path)).toBe(false);
+    expect(existsSync(wt2.path)).toBe(false);
+    expect(existsSync(unrelatedWorktree)).toBe(true);
+
+    expect(await branchExists(repoRoot, `loom/${runId}/t1`)).toBe(false);
+    expect(await branchExists(repoRoot, `loom/${runId}/t2`)).toBe(false);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(true);
+    expect(await branchExists(repoRoot, "unrelated-branch")).toBe(true);
+    expect(await branchExists(repoRoot, "loom/other-run/t1")).toBe(true);
+
+    const runRefs = await runGit(
+      [
+        "for-each-ref",
+        "--format=%(refname)",
+        `refs/loom/${runId}`,
+        `refs/heads/loom/${runId}`,
+      ],
+      repoRoot,
+    );
+    expect(runRefs.stdout.trim()).toBe("");
+
+    const otherRef = await runGit(
+      ["show-ref", "--verify", "refs/loom/other-run/t1"],
+      repoRoot,
+    );
+    expect(otherRef.exitCode).toBe(0);
+
+    const worktreeList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+    // Git reports canonical worktree paths (e.g. /private/var on macOS while
+    // tmpdir() may return /var), so compare against the resolved path.
+    expect(worktreeList.stdout).toContain(realpathSync(unrelatedWorktree));
+    expect(worktreeList.stdout).toContain("branch refs/heads/unrelated-branch");
+    expect(worktreeList.stdout).not.toContain(`${runId}-t1`);
+    expect(worktreeList.stdout).not.toContain(`${runId}-t2`);
+  });
+
+  test("removes linked worktrees whose paths require C-quoting", async () => {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    const runId = "20261227-120000-quoted";
+    const featureBranch = `feat/${runId}`;
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+
+    const weirdWorktreeRoot = join(worktreeRoot, 'wéird "dir"-日本語');
+    const wt = await createWorktree({
+      repoRoot,
+      worktreeRoot: weirdWorktreeRoot,
+      runId,
+      taskId: "t1",
+      featureBranch,
+    });
+
+    const result = await cleanupRunRefs(repoRoot, runId);
+    expect(result).toEqual({ removedWorktrees: 1, deletedRefs: 1 });
+    expect(existsSync(wt.path)).toBe(false);
+    expect(await branchExists(repoRoot, wt.branch)).toBe(false);
+    const worktreeList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+    expect(worktreeList.stdout).not.toContain(runId);
+  });
+
+  test("removes locked linked worktrees via Git instead of leaving registrations behind", async () => {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    const runId = "20261227-120000-locked";
+    const featureBranch = `feat/${runId}`;
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    const wt = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t1",
+      featureBranch,
+    });
+    await runGit(
+      ["worktree", "lock", "--reason", "cleanup test", wt.path],
+      repoRoot,
+    );
+    const canonicalWtPath = realpathSync(wt.path);
+
+    const result = await cleanupRunRefs(repoRoot, runId);
+    expect(result).toEqual({ removedWorktrees: 1, deletedRefs: 1 });
+    expect(existsSync(wt.path)).toBe(false);
+    expect(await branchExists(repoRoot, wt.branch)).toBe(false);
+    const worktreeList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+    expect(worktreeList.stdout).not.toContain(canonicalWtPath);
+  });
+
+  test("cleans up when repoRoot itself is a matching linked worktree", async () => {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    const runId = "20261227-120000-linked-root";
+    const featureBranch = `feat/${runId}`;
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    const wt1 = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t1",
+      featureBranch,
+    });
+    const wt2 = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t2",
+      featureBranch,
+    });
+    await runGit(["update-ref", `refs/loom/${runId}/t1`, "HEAD"], repoRoot);
+
+    const result = await cleanupRunRefs(wt1.path, runId);
+    expect(result).toEqual({ removedWorktrees: 2, deletedRefs: 3 });
+    expect(existsSync(wt1.path)).toBe(false);
+    expect(existsSync(wt2.path)).toBe(false);
+    expect(existsSync(repoRoot)).toBe(true);
+    expect(await branchExists(repoRoot, wt1.branch)).toBe(false);
+    expect(await branchExists(repoRoot, wt2.branch)).toBe(false);
+    const otherRef = await runGit(
+      ["show-ref", "--verify", `refs/loom/${runId}/t1`],
+      repoRoot,
+    );
+    expect(otherRef.exitCode).not.toBe(0);
+  });
+
+  test("deletes symbolic run refs without dereferencing unrelated target branches", async () => {
+    const { repoRoot } = await initTempRepo();
+    const runId = "20261227-120000-symbolic";
+    await runGit(["branch", "unrelated-target"], repoRoot);
+    await runGit(
+      ["symbolic-ref", `refs/loom/${runId}/sym`, "refs/heads/unrelated-target"],
+      repoRoot,
+    );
+
+    const result = await cleanupRunRefs(repoRoot, runId);
+    expect(result).toEqual({ removedWorktrees: 0, deletedRefs: 1 });
+    expect(await branchExists(repoRoot, "unrelated-target")).toBe(true);
+    const symRes = await runGit(
+      ["symbolic-ref", "-q", `refs/loom/${runId}/sym`],
+      repoRoot,
+    );
+    expect(symRes.exitCode).not.toBe(0);
+  });
+});
 
 describe("mergeFeatureBranch", () => {
   test("performs a standard --no-ff merge, deletes feature branch with -d, and checks out base branch", async () => {

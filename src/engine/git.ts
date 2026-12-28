@@ -137,6 +137,24 @@ export interface MergeFeatureBranchResult {
   branchDeleteError?: string;
 }
 
+export interface CommitDiffSummaryOptions {
+  /** Maximum number of characters in the combined stat + patch output (default: 8000). */
+  maxChars?: number;
+  /** Maximum number of characters reserved for the diffstat summary (default: 2000). */
+  maxStatChars?: number;
+}
+
+export interface MergePreflightOptions {
+  repoRoot: string;
+  baseBranch: string;
+  featureBranch: string;
+}
+
+export interface CleanupRunRefsResult {
+  removedWorktrees: number;
+  deletedRefs: number;
+}
+
 export interface MergeWorktreeOptions {
   repoRoot: string;
   worktreePath: string;
@@ -252,8 +270,10 @@ export async function branchExists(repoRoot: string, branch: string): Promise<bo
 export async function isWorkingTreeClean(repoRoot: string): Promise<boolean> {
   // Explicitly request normal untracked-file reporting: a repository config
   // (`status.showUntrackedFiles=no`) must not mask untracked changes.
+  // `--no-optional-locks` keeps the check read-only: without it a clean `git status`
+  // may refresh and rewrite the index, which is not acceptable for pre-flight checks.
   const res = await execGitOrThrow(
-    ["status", "--porcelain", "--untracked-files=normal"],
+    ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"],
     repoRoot,
   );
   return res.stdout.trim().length === 0;
@@ -275,6 +295,21 @@ export async function getRepoRoot(cwd: string): Promise<string | null> {
   }
   const root = res.stdout.trim();
   return root.length > 0 ? root : null;
+}
+
+/**
+ * Returns the absolute path to the shared Git common directory (`.git`) for the
+ * repository containing `cwd`, or `null` when `cwd` is not inside a git repository.
+ * Linked worktrees of the same repository share a common directory even though their
+ * working-tree top-level paths differ.
+ */
+export async function getGitCommonDir(cwd: string): Promise<string | null> {
+  const res = await runGit(["rev-parse", "--git-common-dir"], cwd);
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  const commonDir = res.stdout.trim();
+  return commonDir.length > 0 ? resolve(cwd, commonDir) : null;
 }
 
 export async function getCurrentBranch(cwd: string): Promise<string | null> {
@@ -422,6 +457,86 @@ export async function getChangedFiles(
   }
 
   return [...files].sort();
+}
+
+const TRUNCATED_SUFFIX = "\n...[truncated]";
+
+/**
+ * Returns a bounded `git show` diff summary for `commitSha` in `repoRoot`.
+ *
+ * The diffstat is emitted first and capped at `maxStatChars` so it is preserved even
+ * when the patch is truncated to satisfy `maxChars`. Whenever any part is truncated the
+ * output ends with `\n...[truncated]`; when `maxChars` is too small to fit that suffix
+ * the content is simply sliced to `maxChars` rather than ending with a partial marker.
+ */
+export async function getCommitDiffSummary(
+  repoRoot: string,
+  commitSha: string,
+  options: CommitDiffSummaryOptions = {},
+): Promise<string> {
+  const maxChars = Math.max(0, Math.floor(options.maxChars ?? 8_000));
+  const maxStatChars = Math.max(0, Math.floor(options.maxStatChars ?? 2_000));
+
+  const statRes = await runGit(
+    ["show", "--stat", "--format=", "--no-color", commitSha],
+    repoRoot,
+  );
+  if (statRes.exitCode !== 0) {
+    const detail = (statRes.stderr || statRes.stdout).trim();
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Failed to inspect commit "${commitSha}" in ${repoRoot}${detail ? `: ${detail}` : ""}`,
+      statRes,
+    );
+  }
+
+  const patchRes = await runGit(
+    ["show", "--patch", "--format=", "--no-color", commitSha],
+    repoRoot,
+  );
+  if (patchRes.exitCode !== 0) {
+    const detail = (patchRes.stderr || patchRes.stdout).trim();
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Failed to inspect commit "${commitSha}" in ${repoRoot}${detail ? `: ${detail}` : ""}`,
+      patchRes,
+    );
+  }
+
+  const statRaw = statRes.stdout.trimEnd();
+  const patchRaw = patchRes.stdout.trimEnd();
+
+  const separator = statRaw.length > 0 && patchRaw.length > 0 ? "\n" : "";
+  const fullOutput = `${statRaw}${separator}${patchRaw}`;
+
+  const statNeedsTruncation = statRaw.length > maxStatChars;
+  const combinedNeedsTruncation = fullOutput.length > maxChars;
+  if (!statNeedsTruncation && !combinedNeedsTruncation) {
+    return fullOutput;
+  }
+
+  if (maxChars >= TRUNCATED_SUFFIX.length) {
+    // Reserve room for the complete truncation marker up front so a cut patch can
+    // never be emitted without a marker (or with only a partial one).
+    const contentLimit = maxChars - TRUNCATED_SUFFIX.length;
+    const statBudget = Math.min(maxStatChars, contentLimit);
+    const statPart = statRaw.slice(0, Math.max(0, statBudget)).trimEnd();
+
+    const sep = statPart.length > 0 && patchRaw.length > 0 ? "\n" : "";
+    const remaining = contentLimit - statPart.length - sep.length;
+    const patchPart =
+      patchRaw.length > 0 && remaining > 0
+        ? patchRaw.slice(0, remaining).trimEnd()
+        : "";
+
+    const content = patchPart.length > 0
+      ? `${statPart}${sep}${patchPart}`
+      : statPart;
+    return `${content}${TRUNCATED_SUFFIX}`;
+  }
+
+  // Not enough room for even the marker; return a plain bounded prefix.
+  return fullOutput.slice(0, maxChars);
 }
 
 /**
@@ -648,23 +763,14 @@ async function findInProgressGitOperation(repoRoot: string): Promise<string | nu
 }
 
 /**
- * Merges `featureBranch` into `baseBranch` inside `repoRoot`, either as a standard
- * `--no-ff` merge commit or (with `squash: true`) a squash merge + commit, then
- * deletes `featureBranch` unless `keepBranch` is true or it is the base branch.
- * On failure the repository is restored to its pre-merge `HEAD` and left clean
- * without `MERGE_HEAD` / `SQUASH_MSG` artifacts before throwing `GitError`.
+ * Validates all pre-flight conditions for merging `featureBranch` into `baseBranch`
+ * in `repoRoot` without mutating repository state: no in-progress git operation,
+ * a clean working tree, and both branches present.
  */
-export async function mergeFeatureBranch(
-  options: MergeFeatureBranchOptions,
-): Promise<MergeFeatureBranchResult> {
-  const {
-    repoRoot,
-    baseBranch,
-    featureBranch,
-    message,
-    squash = false,
-    keepBranch = false,
-  } = options;
+export async function checkMergePreflight(
+  options: MergePreflightOptions,
+): Promise<void> {
+  const { repoRoot, baseBranch, featureBranch } = options;
 
   // An in-progress merge/squash/rebase/cherry-pick/revert can leave `git status
   // --porcelain` clean (for example, when conflicts were resolved by keeping the
@@ -699,6 +805,28 @@ export async function mergeFeatureBranch(
       `Feature branch "${featureBranch}" does not exist in ${repoRoot}`,
     );
   }
+}
+
+/**
+ * Merges `featureBranch` into `baseBranch` inside `repoRoot`, either as a standard
+ * `--no-ff` merge commit or (with `squash: true`) a squash merge + commit, then
+ * deletes `featureBranch` unless `keepBranch` is true or it is the base branch.
+ * On failure the repository is restored to its pre-merge `HEAD` and left clean
+ * without `MERGE_HEAD` / `SQUASH_MSG` artifacts before throwing `GitError`.
+ */
+export async function mergeFeatureBranch(
+  options: MergeFeatureBranchOptions,
+): Promise<MergeFeatureBranchResult> {
+  const {
+    repoRoot,
+    baseBranch,
+    featureBranch,
+    message,
+    squash = false,
+    keepBranch = false,
+  } = options;
+
+  await checkMergePreflight({ repoRoot, baseBranch, featureBranch });
 
   const previousBranch = await getCurrentBranch(repoRoot);
   if (previousBranch !== baseBranch) {
@@ -893,4 +1021,169 @@ export async function mergeFeatureBranch(
   return branchDeleteError
     ? { mergeCommit, branchDeleted, branchDeleteError }
     : { mergeCommit, branchDeleted };
+}
+
+interface WorktreeListEntry {
+  path: string;
+  branch: string | null;
+}
+
+/**
+ * Parses `git worktree list --porcelain -z`. NUL-delimited fields avoid Git's
+ * C-style path quoting (e.g. for non-ASCII or special characters) so paths are
+ * preserved verbatim. Records are separated by an empty field.
+ */
+function parseWorktreeListPorcelainZ(output: string): WorktreeListEntry[] {
+  const entries: WorktreeListEntry[] = [];
+  let current: WorktreeListEntry | null = null;
+
+  const flush = () => {
+    if (current !== null) {
+      entries.push(current);
+      current = null;
+    }
+  };
+
+  for (const token of output.split("\0")) {
+    if (token.length === 0) {
+      flush();
+      continue;
+    }
+    if (token.startsWith("worktree ")) {
+      flush();
+      current = { path: token.slice("worktree ".length), branch: null };
+      continue;
+    }
+    if (current === null) {
+      continue;
+    }
+    if (token.startsWith("branch ")) {
+      current.branch = token.slice("branch ".length);
+    }
+  }
+  flush();
+
+  return entries;
+}
+
+async function removeLinkedWorktreeForCleanup(
+  worktreePath: string,
+  commandCwd: string,
+): Promise<void> {
+  let res = await runGit(
+    ["worktree", "remove", "--force", "--", worktreePath],
+    commandCwd,
+  );
+  if (res.exitCode === 0) {
+    return;
+  }
+
+  // A single `--force` cannot remove a locked worktree. Unlock it and retry so
+  // Git removes the registration instead of leaving it behind after a prune.
+  const unlockRes = await runGit(
+    ["worktree", "unlock", "--", worktreePath],
+    commandCwd,
+  );
+  if (unlockRes.exitCode === 0) {
+    res = await runGit(
+      ["worktree", "remove", "--force", "--", worktreePath],
+      commandCwd,
+    );
+    if (res.exitCode === 0) {
+      return;
+    }
+  }
+
+  // Newer Git accepts `-f -f` to override a lock directly.
+  const doubleForceRes = await runGit(
+    ["worktree", "remove", "--force", "--force", "--", worktreePath],
+    commandCwd,
+  );
+  if (doubleForceRes.exitCode === 0) {
+    return;
+  }
+
+  const detail = (doubleForceRes.stderr || doubleForceRes.stdout || res.stderr || res.stdout).trim();
+  throw new GitError(
+    "GIT_COMMAND_FAILED",
+    `Failed to remove worktree "${worktreePath}"${detail ? `: ${detail}` : ""}`,
+    doubleForceRes,
+  );
+}
+
+/**
+ * Removes linked worktrees checked out on `loom/<runId>/*` branches (never the
+ * primary checkout), prunes worktree metadata, and deletes all runner-owned refs
+ * under `refs/loom/<runId>` and `refs/heads/loom/<runId>`.
+ *
+ * All mutating commands run from the primary worktree so `repoRoot` can itself be
+ * a linked task worktree that gets removed during cleanup.
+ */
+export async function cleanupRunRefs(
+  repoRoot: string,
+  runId: string,
+): Promise<CleanupRunRefsResult> {
+  const worktreeListRes = await execGitOrThrow(
+    ["worktree", "list", "--porcelain", "-z"],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    "Failed to list worktrees",
+  );
+
+  const worktrees = parseWorktreeListPorcelainZ(worktreeListRes.stdout);
+  const branchPrefix = `refs/heads/loom/${runId}/`;
+  // `git worktree list` reports the primary worktree first; never remove it.
+  const primaryWorktreePath = worktrees[0]?.path;
+  const commandCwd =
+    primaryWorktreePath && existsSync(primaryWorktreePath)
+      ? primaryWorktreePath
+      : repoRoot;
+  let removedWorktrees = 0;
+
+  for (let i = 1; i < worktrees.length; i += 1) {
+    const entry = worktrees[i];
+    if (!entry) {
+      continue;
+    }
+    if (!entry.branch || !entry.branch.startsWith(branchPrefix)) {
+      continue;
+    }
+
+    await removeLinkedWorktreeForCleanup(entry.path, commandCwd);
+    removedWorktrees += 1;
+  }
+
+  await execGitOrThrow(
+    ["worktree", "prune"],
+    commandCwd,
+    "GIT_COMMAND_FAILED",
+    "Failed to prune worktrees",
+  );
+
+  const refPrefixes = [`refs/loom/${runId}`, `refs/heads/loom/${runId}`];
+  const refsRes = await execGitOrThrow(
+    ["for-each-ref", "--format=%(refname)", ...refPrefixes],
+    commandCwd,
+    "GIT_COMMAND_FAILED",
+    "Failed to list runner refs",
+  );
+
+  let deletedRefs = 0;
+  for (const rawRef of refsRes.stdout.split(/\r?\n/)) {
+    const ref = rawRef.trim();
+    if (ref.length === 0) {
+      continue;
+    }
+    // `--no-deref` deletes only the listed ref; a symbolic ref in the run namespace
+    // must not cause its (possibly unrelated) target branch to be deleted.
+    await execGitOrThrow(
+      ["update-ref", "--no-deref", "-d", ref],
+      commandCwd,
+      "GIT_COMMAND_FAILED",
+      `Failed to delete runner ref "${ref}"`,
+    );
+    deletedRefs += 1;
+  }
+
+  return { removedWorktrees, deletedRefs };
 }

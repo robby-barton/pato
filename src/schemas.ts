@@ -216,14 +216,21 @@ export const E2eGateStatusSchema = z.enum([
 ]);
 
 export const E2eGateResultSchema = z.object({
+  repo: z.string().min(1).optional(),
   command: z.string(),
   exit_code: z.number().int(),
   output: z.string(),
 });
 
+export const RepoE2eGatesStateSchema = z.object({
+  status: E2eGateStatusSchema,
+  results: z.array(E2eGateResultSchema),
+});
+
 export const E2eGatesStateSchema = z.object({
   status: E2eGateStatusSchema,
   results: z.array(E2eGateResultSchema),
+  repos: z.record(z.string().min(1), RepoE2eGatesStateSchema).optional(),
 });
 
 export const TaskStatusSchema = z.enum([
@@ -263,6 +270,7 @@ export const StateFileSchema = z.object({
   updated_at: z.string(),
   merged_at: z.string().nullable().default(null),
   merge_commit: z.string().nullable().default(null),
+  merge_commits: z.record(z.string().min(1), z.string().min(1)).optional(),
   tasks: z.record(z.string(), TaskStateSchema),
 });
 
@@ -272,6 +280,7 @@ export type RunStatus = z.infer<typeof RunStatusSchema>;
 export type RunStage = z.infer<typeof RunStageSchema>;
 export type E2eGateStatus = z.infer<typeof E2eGateStatusSchema>;
 export type E2eGateResult = z.infer<typeof E2eGateResultSchema>;
+export type RepoE2eGatesState = z.infer<typeof RepoE2eGatesStateSchema>;
 export type E2eGatesState = z.infer<typeof E2eGatesStateSchema>;
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 export type TaskState = z.infer<typeof TaskStateSchema>;
