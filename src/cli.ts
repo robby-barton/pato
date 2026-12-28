@@ -65,6 +65,13 @@ import {
   type RepoPrOutcome,
 } from "./engine/pr.ts";
 import {
+  computeRunHash,
+  formatShortIds,
+  resolveRunId,
+  type RunIdCandidateInfo,
+} from "./engine/run-id.ts";
+import { formatLocalTimestamp } from "./engine/time.ts";
+import {
   buildReplanPrompt,
   getSystemPrompt,
   loadContextFiles,
@@ -471,6 +478,16 @@ function* readStoredRuns(runsRoot: string): Generator<StoredRun> {
   }
 }
 
+/**
+ * Computes the displayed Git-style short ID for every run stored under `runsRoot`, keyed by
+ * canonical `run_id`. IDs start at 7 hex characters and extend automatically when two runs
+ * collide at that length.
+ */
+export function computeShortIdsForRunsDir(runsRoot: string): Map<string, string> {
+  const runIds = [...readStoredRuns(runsRoot)].map(({ state }) => state.run_id);
+  return formatShortIds(runIds);
+}
+
 type RunStart = Pick<StateFile, "started_at" | "run_id">;
 
 function compareRunStarts(a: RunStart, b: RunStart): number {
@@ -498,6 +515,7 @@ export function findMostRecentRunId(runsRoot: string): string | null {
 
 export interface RunSummary {
   run_id: string;
+  short_id?: string;
   repo: string;
   status: RunStatus;
   started_at: string;
@@ -520,6 +538,41 @@ export function formatRunStatus(state: {
     return "merged";
   }
   return state.status;
+}
+
+/**
+ * Resolves a user-supplied `<run-id>` (a full run ID or a Git-style short hash prefix of at
+ * least 4 hex characters) to the canonical run ID, which is also the run directory name.
+ *
+ * An existing exact directory name is returned directly without scanning every run.
+ *
+ * @throws {RunIdError} when the input matches no run (`NOT_FOUND`), is a hex prefix shorter
+ *   than 4 characters (`PREFIX_TOO_SHORT`), or matches several runs (`AMBIGUOUS`).
+ */
+export function resolveRunIdInDir(runsRoot: string, input: string): string {
+  if (
+    !input.includes("/") &&
+    !input.includes("\\") &&
+    input !== "." &&
+    input !== ".." &&
+    existsSync(join(runsRoot, input, "state.json"))
+  ) {
+    return input;
+  }
+
+  const dirNameByRunId = new Map<string, string>();
+  const candidates = new Map<string, RunIdCandidateInfo>();
+  for (const { dirName, state } of readStoredRuns(runsRoot)) {
+    dirNameByRunId.set(state.run_id, dirName);
+    candidates.set(state.run_id, {
+      run_id: state.run_id,
+      status: formatRunStatus(state),
+      started_at: state.started_at,
+    });
+  }
+
+  const runId = resolveRunId(input, [...dirNameByRunId.keys()], { candidates });
+  return dirNameByRunId.get(runId) ?? runId;
 }
 
 /** Resolves symlinks when possible so repo comparisons are reliable. */
@@ -571,8 +624,12 @@ export function listRuns(
   options: { repoRoot?: string } = {},
 ): RunSummary[] {
   const filterRepoRoot = options.repoRoot ? canonicalizePath(options.repoRoot) : undefined;
+  // Short IDs are computed across every stored run (before any repo filtering) so an ID
+  // shown for a filtered view such as `--here` is still unambiguous across all runs.
+  const allStored = [...readStoredRuns(runsRoot)];
+  const shortIds = formatShortIds(allStored.map(({ state }) => state.run_id));
   const runs: RunSummary[] = [];
-  for (const { dirName, state } of readStoredRuns(runsRoot)) {
+  for (const { dirName, state } of allStored) {
     const { repoRoot, repos } = readRunRepoMetadata(join(runsRoot, dirName), state);
     if (filterRepoRoot !== undefined) {
       const candidatePaths: string[] = [];
@@ -607,6 +664,10 @@ export function listRuns(
       status: state.status,
       started_at: state.started_at,
     };
+    const shortId = shortIds.get(state.run_id);
+    if (shortId !== undefined) {
+      summary.short_id = shortId;
+    }
     if (state.merged_at !== null) {
       summary.merged_at = state.merged_at;
     }
@@ -622,12 +683,24 @@ export function listRuns(
   return runs.sort(compareRunStarts);
 }
 
-export function formatRunsTable(runs: RunSummary[]): string {
+export interface FormatRunsTableOptions {
+  /** Short IDs keyed by canonical run ID; takes precedence over `RunSummary.short_id`. */
+  shortIds?: ReadonlyMap<string, string>;
+  /** IANA time zone used to render STARTED. Default: system local zone. */
+  timeZone?: string;
+}
+
+export function formatRunsTable(
+  runs: RunSummary[],
+  options?: FormatRunsTableOptions,
+): string {
   if (runs.length === 0) {
     return "No loom runs found.\n";
   }
 
+  const computedShortIds = formatShortIds(runs.map((r) => r.run_id));
   const headers = {
+    short_id: "ID",
     run_id: "RUN ID",
     repo: "REPO",
     status: "STATUS",
@@ -635,31 +708,41 @@ export function formatRunsTable(runs: RunSummary[]): string {
   };
 
   const rows = runs.map((run) => ({
+    short_id:
+      options?.shortIds?.get(run.run_id) ??
+      run.short_id ??
+      computedShortIds.get(run.run_id) ??
+      computeRunHash(run.run_id).slice(0, 7),
     run_id: run.run_id,
     repo: run.repo,
     status: formatRunStatus(run),
-    started_at: run.started_at,
+    started_at: formatLocalTimestamp(run.started_at, options?.timeZone),
   }));
-  const wRunId = Math.max(headers.run_id.length, ...rows.map((r) => r.run_id.length));
-  const wRepo = Math.max(headers.repo.length, ...rows.map((r) => r.repo.length));
-  const wStatus = Math.max(headers.status.length, ...rows.map((r) => r.status.length));
-  const wStarted = Math.max(
-    headers.started_at.length,
-    ...rows.map((r) => r.started_at.length),
-  );
 
-  const formatRow = (r: { run_id: string; repo: string; status: string; started_at: string }) =>
-    `${r.run_id.padEnd(wRunId)}  ${r.repo.padEnd(wRepo)}  ${r.status.padEnd(wStatus)}  ${r.started_at.padEnd(wStarted)}`.trimEnd();
+  type Column = keyof typeof headers;
+  const columns: Column[] = ["short_id", "run_id", "repo", "status", "started_at"];
+  const widths = new Map<Column, number>();
+  for (const column of columns) {
+    widths.set(
+      column,
+      Math.max(headers[column].length, ...rows.map((row) => row[column].length)),
+    );
+  }
+
+  const formatRow = (row: Record<Column, string>) =>
+    columns
+      .map((column) => row[column].padEnd(widths.get(column) ?? 0))
+      .join("  ")
+      .trimEnd();
 
   const lines: string[] = [];
   lines.push(formatRow(headers));
   lines.push(
-    formatRow({
-      run_id: "-".repeat(wRunId),
-      repo: "-".repeat(wRepo),
-      status: "-".repeat(wStatus),
-      started_at: "-".repeat(wStarted),
-    }),
+    formatRow(
+      Object.fromEntries(
+        columns.map((column) => [column, "-".repeat(widths.get(column) ?? 0)]),
+      ) as Record<Column, string>,
+    ),
   );
   for (const row of rows) {
     lines.push(formatRow(row));
@@ -680,7 +763,14 @@ export function isPidAlive(pid: number | null): boolean {
   }
 }
 
-export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile?: TasksFile): string {
+export function formatStatusTable(
+  state: StateFile,
+  pidAlive: boolean,
+  tasksFile?: TasksFile,
+  options?: { shortId?: string; timeZone?: string },
+): string {
+  const timeZone = options?.timeZone;
+  const shortId = options?.shortId ?? computeRunHash(state.run_id).slice(0, 7);
   const titleById = new Map<string, string>();
   const repoAliasById = new Map<string, string>();
   if (tasksFile) {
@@ -722,7 +812,7 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     mergeCommitSummary = state.merge_commit.slice(0, 7);
   }
   const mergedLine = isMerged
-    ? `Merged:    ${state.merged_at ?? "unknown"}${mergeCommitSummary !== undefined ? ` (${mergeCommitSummary})` : ""}`
+    ? `Merged:    ${state.merged_at ? formatLocalTimestamp(state.merged_at, timeZone) : "unknown"}${mergeCommitSummary !== undefined ? ` (${mergeCommitSummary})` : ""}`
     : state.status === "completed"
       ? "Merged:    no"
       : null;
@@ -751,6 +841,12 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
   } else if (typeof state.pr_url === "string" && state.pr_url.length > 0) {
     prLines = [`PR:        ${state.pr_url}`];
   }
+  const prCreatedLines =
+    prLines.length > 0 &&
+    typeof state.pr_created_at === "string" &&
+    state.pr_created_at.length > 0
+      ? [`PR Created: ${formatLocalTimestamp(state.pr_created_at, timeZone)}`]
+      : [];
   const planLog =
     typeof state.plan_log === "string" && state.plan_log.length > 0
       ? state.plan_log
@@ -762,17 +858,18 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
         ? "Plan Log:  (not recorded)"
         : null;
   const lines: string[] = [
-    `Run:       ${state.run_id}`,
+    `Run:       ${state.run_id} (${shortId})`,
     ...repoHeaderLines,
     `Status:    ${formatRunStatus(state)}`,
     ...(mergedLine !== null ? [mergedLine] : []),
     ...prLines,
+    ...prCreatedLines,
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
     `Daemon:    ${daemonLabel}`,
     ...(planLogHeader !== null ? [planLogHeader] : []),
-    `Started:   ${state.started_at}`,
-    `Updated:   ${state.updated_at}`,
+    `Started:   ${formatLocalTimestamp(state.started_at, timeZone)}`,
+    `Updated:   ${formatLocalTimestamp(state.updated_at, timeZone)}`,
     "",
   ];
 
@@ -906,6 +1003,9 @@ export function buildDefaultMergeMessage(
 export function getUsageText(): string {
   return [
     "Usage: loom <command> [options]",
+    "",
+    "<run-id> accepts either a full run ID or a short hash prefix (minimum 4 hex characters,",
+    "case-insensitive, e.g. 'a1b2c3d').",
     "",
     "Commands:",
     '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]   Generate a task DAG and plan.md',
@@ -1469,9 +1569,9 @@ async function handleReplan(
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
+  const rawRunId = args[0];
   const feedback = args.slice(1).join(" ").trim();
-  if (!runId || !feedback) {
+  if (!rawRunId || !feedback) {
     throw new Error('Usage: loom replan <run-id> "<feedback>"');
   }
 
@@ -1479,6 +1579,7 @@ async function handleReplan(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   if (state.status !== "awaiting_approval") {
@@ -1584,8 +1685,8 @@ async function handleApprove(
   > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom approve <run-id> [--foreground]");
   }
 
@@ -1593,6 +1694,7 @@ async function handleApprove(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   let state = readStateFile(paths.statePath);
 
@@ -1754,7 +1856,11 @@ function handleStatus(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
-  const runId = args[0] ?? findMostRecentRunId(runsRoot);
+  const rawRunId = args[0];
+  const runId =
+    rawRunId !== undefined
+      ? resolveRunIdInDir(runsRoot, rawRunId)
+      : findMostRecentRunId(runsRoot);
   if (!runId) {
     throw new Error(`No loom runs found in ${runsRoot}`);
   }
@@ -1762,6 +1868,9 @@ function handleStatus(
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   const pidAlive = isPidAlive(state.pid);
+  const shortId =
+    computeShortIdsForRunsDir(runsRoot).get(state.run_id) ??
+    computeRunHash(state.run_id).slice(0, 7);
 
   let tasksFile: TasksFile | undefined;
   if (existsSync(paths.tasksPath)) {
@@ -1782,12 +1891,13 @@ function handleStatus(
       ...(repoRoot !== undefined ? { repo_root: repoRoot } : {}),
       ...(repos !== undefined ? { repos } : {}),
       pid_alive: pidAlive,
+      short_id: shortId,
     };
     deps.stdout(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
 
-  deps.stdout(formatStatusTable(state, pidAlive, tasksFile));
+  deps.stdout(formatStatusTable(state, pidAlive, tasksFile, { shortId }));
   return 0;
 }
 
@@ -1796,8 +1906,8 @@ export function handleShow(
   deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): number {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom show <run-id>");
   }
 
@@ -1805,12 +1915,17 @@ export function handleShow(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
+  const shortId =
+    computeShortIdsForRunsDir(runsRoot).get(state.run_id) ??
+    computeRunHash(state.run_id).slice(0, 7);
 
   if (state.status === "planning") {
     const lines = [
-      `Planning is still in progress for run "${runId}" (status: planning).`,
+      `Planning is still in progress for run "${runId}" (${shortId}) (status: planning).`,
+      `Started:   ${formatLocalTimestamp(state.started_at)}`,
     ];
     if (state.pid !== null) {
       const liveness = isPidAlive(state.pid)
@@ -1830,7 +1945,8 @@ export function handleShow(
     const planningError =
       state.planning_error ?? state.error ?? "Unknown planning error";
     const lines = [
-      `Planning failed for run "${runId}" (status: planning_failed).`,
+      `Planning failed for run "${runId}" (${shortId}) (status: planning_failed).`,
+      `Started:   ${formatLocalTimestamp(state.started_at)}`,
       `Planning Error: ${planningError}`,
     ];
     if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
@@ -1846,7 +1962,21 @@ export function handleShow(
     );
   }
 
-  deps.stdout(readFileSync(paths.planPath, "utf-8"));
+  const headerLines = [
+    `Run:       ${state.run_id} (${shortId})`,
+    `Status:    ${formatRunStatus(state)}`,
+    `Started:   ${formatLocalTimestamp(state.started_at)}`,
+    `Updated:   ${formatLocalTimestamp(state.updated_at)}`,
+  ];
+  if (state.merged_at) {
+    headerLines.push(`Merged:    ${formatLocalTimestamp(state.merged_at)}`);
+  }
+  if (typeof state.pr_created_at === "string" && state.pr_created_at.length > 0) {
+    headerLines.push(`PR Created: ${formatLocalTimestamp(state.pr_created_at)}`);
+  }
+
+  const planText = readFileSync(paths.planPath, "utf-8");
+  deps.stdout(`${headerLines.join("\n")}\n\n${planText}`);
   return 0;
 }
 
@@ -1859,8 +1989,8 @@ async function handleResume(
   > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom resume <run-id> [--foreground]");
   }
 
@@ -1868,6 +1998,7 @@ async function handleResume(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   let state = readStateFile(paths.statePath);
 
@@ -2009,9 +2140,9 @@ async function handleRetry(
   > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
+  const rawRunId = args[0];
   const taskId = args[1];
-  if (!runId || !taskId) {
+  if (!rawRunId || !taskId) {
     throw new Error(
       "Usage: loom retry <run-id> <task-id> [--skip-review] [--foreground]",
     );
@@ -2021,6 +2152,7 @@ async function handleRetry(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const previousState = readStateFile(paths.statePath);
   let state = previousState;
@@ -2497,8 +2629,8 @@ async function handlePr(
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir" | "prCommandRunner">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error(
       "Usage: loom pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
     );
@@ -2531,6 +2663,7 @@ async function handlePr(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   const tasksFile = TasksFileSchema.parse(
@@ -2590,8 +2723,8 @@ async function handleMerge(
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error(
       "Usage: loom merge <run-id> [--squash] [--message <msg>] [--keep-branch]",
     );
@@ -2614,6 +2747,7 @@ async function handleMerge(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 
@@ -2884,8 +3018,8 @@ async function handleAbort(
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom abort <run-id>");
   }
 
@@ -2893,6 +3027,7 @@ async function handleAbort(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 

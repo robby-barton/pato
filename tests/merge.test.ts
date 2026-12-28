@@ -307,9 +307,9 @@ describe("loom merge", () => {
       .split("\n")
       .slice(2)
       .map((line) => line.trimEnd().split(/\s{2,}/))
-      .find((cols) => cols[0] === runId);
+      .find((cols) => cols[1] === runId);
     expect(listRow).toBeDefined();
-    expect(listRow![2]).toBe("merged");
+    expect(listRow![3]).toBe("merged");
 
     const listJsonIo = createIoCapture();
     expect(

@@ -15,11 +15,13 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { getUsageText, isPidAlive, runCli, type RunSummary } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
+import { computeRunHash } from "../src/engine/run-id.ts";
 import {
   createInitialState,
   readStateFile,
   writeStateAtomic,
 } from "../src/engine/runner.ts";
+import { formatLocalTimestamp } from "../src/engine/time.ts";
 import {
   TasksFileSchema,
   type ReposMap,
@@ -975,17 +977,21 @@ describe("loom plan --foreground", () => {
 });
 
 describe("loom show", () => {
-  test("prints plan.md verbatim to stdout and exits 0 for a ready run", async () => {
+  test("prints a short-ID and local-time header followed by plan.md for a ready run", async () => {
     const repoRoot = createTempDir("loom-bg-repo-");
     const planText =
       "# Plan for show ready\n\n- Task t1: do the thing\nNo trailing newline";
+    const startedAt = "2026-12-29T10:00:00.000Z";
     const fixture = createRunFixture({
       runId: "show-ready-run",
       status: "awaiting_approval",
       repoRoot,
       tasks: [{ id: "t1", title: "Do thing" }],
       planMd: planText,
+      startedAt,
     });
+    const state = readStateFile(fixture.statePath);
+    const shortId = computeRunHash(fixture.runId).slice(0, 7);
 
     const io = createIoCapture();
     const code = await runCli(["show", fixture.runId], {
@@ -994,7 +1000,13 @@ describe("loom show", () => {
       stderr: io.stderr,
     });
     expect(code).toBe(0);
-    expect(io.getOut()).toBe(planText);
+    const out = io.getOut();
+    expect(out).toContain(`Run:       ${fixture.runId} (${shortId})\n`);
+    expect(out).toContain(`Status:    awaiting_approval\n`);
+    expect(out).toContain(`Started:   ${formatLocalTimestamp(startedAt)}\n`);
+    expect(out).toContain(`Updated:   ${formatLocalTimestamp(state.updated_at)}\n`);
+    expect(out).not.toContain(startedAt);
+    expect(out.endsWith(`\n\n${planText}`)).toBe(true);
     expect(io.getErr()).toBe("");
   });
 
@@ -1002,12 +1014,14 @@ describe("loom show", () => {
     const repoRoot = createTempDir("loom-bg-repo-");
     const runId = "show-planning-run";
     const planLog = join(runsDir, runId, "logs", "plan.log");
+    const startedAt = "2026-12-30T08:00:00.000Z";
     createRunFixture({
       runId,
       status: "planning",
       repoRoot,
       planLog,
       pid: null,
+      startedAt,
     });
 
     const io = createIoCapture();
@@ -1019,6 +1033,12 @@ describe("loom show", () => {
     expect(code).toBe(0);
     expect(io.getOut()).toContain("Planning is still in progress");
     expect(io.getOut()).toContain("status: planning");
+    expect(io.getOut()).toContain(
+      `Planning is still in progress for run "${runId}" (${computeRunHash(runId).slice(0, 7)})`,
+    );
+    expect(io.getOut()).toContain(
+      `Started:   ${formatLocalTimestamp(startedAt)}`,
+    );
     expect(io.getOut()).toContain(`Plan Log:  ${planLog}`);
     expect(io.getOut()).toContain(`loom status ${runId}`);
     expect(io.getErr()).toBe("");
@@ -1028,6 +1048,7 @@ describe("loom show", () => {
     const repoRoot = createTempDir("loom-bg-repo-");
     const runId = "show-planning-failed-run";
     const planLog = join(runsDir, runId, "logs", "plan.log");
+    const startedAt = "2026-12-30T09:00:00.000Z";
     createRunFixture({
       runId,
       status: "planning_failed",
@@ -1035,6 +1056,7 @@ describe("loom show", () => {
       planningError: "planner returned invalid JSON",
       planLog,
       pid: null,
+      startedAt,
     });
 
     const io = createIoCapture();
@@ -1045,7 +1067,10 @@ describe("loom show", () => {
     });
     expect(code).not.toBe(0);
     expect(io.getOut()).toBe("");
-    expect(io.getErr()).toContain(`Planning failed for run "${runId}"`);
+    expect(io.getErr()).toContain(
+      `Planning failed for run "${runId}" (${computeRunHash(runId).slice(0, 7)})`,
+    );
+    expect(io.getErr()).toContain(`Started:   ${formatLocalTimestamp(startedAt)}`);
     expect(io.getErr()).toContain(
       "Planning Error: planner returned invalid JSON",
     );
@@ -1179,6 +1204,7 @@ describe("loom list planning states", () => {
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
     expect(splitTableRow(listLines[0]!)).toEqual([
+      "ID",
       "RUN ID",
       "REPO",
       "STATUS",
@@ -1187,33 +1213,37 @@ describe("loom list planning states", () => {
     const rows = new Map<string, string[]>();
     for (const line of listLines.slice(2)) {
       const cells = splitTableRow(line);
-      expect(cells).toHaveLength(4);
-      rows.set(cells[0]!, cells);
+      expect(cells).toHaveLength(5);
+      rows.set(cells[1]!, cells);
     }
     expect(rows.size).toBe(5);
     expect(rows.get(planningSingleId)).toEqual([
+      computeRunHash(planningSingleId).slice(0, 7),
       planningSingleId,
       basename(repoA),
       "planning",
-      t1,
+      formatLocalTimestamp(t1),
     ]);
     expect(rows.get(planningMultiId)).toEqual([
+      computeRunHash(planningMultiId).slice(0, 7),
       planningMultiId,
       "api,web",
       "planning",
-      t2,
+      formatLocalTimestamp(t2),
     ]);
     expect(rows.get(failedSingleId)).toEqual([
+      computeRunHash(failedSingleId).slice(0, 7),
       failedSingleId,
       basename(repoA),
       "planning_failed",
-      t3,
+      formatLocalTimestamp(t3),
     ]);
     expect(rows.get(failedMultiId)).toEqual([
+      computeRunHash(failedMultiId).slice(0, 7),
       failedMultiId,
       "api,web",
       "planning_failed",
-      t4,
+      formatLocalTimestamp(t4),
     ]);
 
     // --here for the single-repo repository
@@ -1264,6 +1294,7 @@ describe("loom list planning states", () => {
     const byRunId = new Map(listed.map((run) => [run.run_id, run]));
     expect(byRunId.get(planningSingleId)).toEqual({
       run_id: planningSingleId,
+      short_id: computeRunHash(planningSingleId).slice(0, 7),
       repo: basename(repoA),
       status: "planning",
       started_at: t1,
@@ -1272,6 +1303,7 @@ describe("loom list planning states", () => {
     });
     expect(byRunId.get(planningMultiId)).toEqual({
       run_id: planningMultiId,
+      short_id: computeRunHash(planningMultiId).slice(0, 7),
       repo: "api,web",
       status: "planning",
       started_at: t2,

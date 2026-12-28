@@ -19,7 +19,9 @@ import {
   type RunSummary,
 } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
+import { computeRunHash } from "../src/engine/run-id.ts";
 import { writeStateAtomic } from "../src/engine/runner.ts";
+import { formatLocalTimestamp } from "../src/engine/time.ts";
 import {
   RunStatusSchema,
   StateFileSchema,
@@ -137,11 +139,45 @@ function expectedSummary(
 ): RunSummary {
   return {
     run_id: runId,
+    short_id: shortIdOf(runId),
     repo,
     status,
     started_at: startedAt,
     ...(repoRoot !== undefined ? { repo_root: repoRoot } : {}),
   };
+}
+
+/** The 7-char short ID for a run whose prefix does not collide with any other run in a test. */
+function shortIdOf(runId: string): string {
+  return computeRunHash(runId).slice(0, 7);
+}
+
+/**
+ * Finds two distinct run IDs whose SHA-256 digests share a 7-char prefix. The search is
+ * deterministic, so the same pair is found on every run of the suite.
+ */
+function findRunIdsCollidingAt7(): [string, string] {
+  const seen = new Map<string, string>();
+  for (let i = 0; ; i++) {
+    const runId = `coll-${i}`;
+    const prefix = shortIdOf(runId);
+    const other = seen.get(prefix);
+    if (other !== undefined) {
+      return [other, runId];
+    }
+    seen.set(prefix, runId);
+  }
+}
+
+/** Shortest Git-style prefix (min 7) that distinguishes `runId` from `other`. */
+function expectedShortIdLength(runId: string, other: string): number {
+  const a = computeRunHash(runId);
+  const b = computeRunHash(other);
+  let len = 0;
+  while (len < a.length && a[len] === b[len]) {
+    len++;
+  }
+  return Math.max(7, len + 1);
 }
 
 /**
@@ -336,6 +372,7 @@ describe("listRuns", () => {
     expect(runs).toEqual([
       {
         run_id: "legacy-run",
+        short_id: shortIdOf("legacy-run"),
         repo: "-",
         status: "completed",
         started_at: "2026-04-01T00:00:00.000Z",
@@ -479,7 +516,7 @@ describe("formatRunsTable", () => {
       },
     ];
 
-    const table = formatRunsTable(runs);
+    const table = formatRunsTable(runs, { timeZone: "UTC" });
     expect(table.endsWith("\n")).toBe(true);
 
     const lines = table.trimEnd().split("\n");
@@ -487,33 +524,115 @@ describe("formatRunsTable", () => {
 
     const headerLine = lines[0]!;
     const separatorLine = lines[1]!;
+    expect(splitTableRow(headerLine)).toEqual(["ID", "RUN ID", "REPO", "STATUS", "STARTED"]);
+
+    const headerIdCol = 0;
     const headerRunIdCol = headerLine.indexOf("RUN ID");
     const headerRepoCol = headerLine.indexOf("REPO");
     const headerStatusCol = headerLine.indexOf("STATUS");
     const headerStartedCol = headerLine.indexOf("STARTED");
 
-    expect(headerRunIdCol).toBe(0);
+    expect(headerRunIdCol).toBeGreaterThan(headerIdCol);
     expect(headerRepoCol).toBeGreaterThan(headerRunIdCol);
     expect(headerStatusCol).toBeGreaterThan(headerRepoCol);
     expect(headerStartedCol).toBeGreaterThan(headerStatusCol);
 
     // Dashed separator row with one dashed group per column
-    expect(separatorLine).toMatch(/^-+\s+-+\s+-+\s+-+$/);
-    expect(separatorLine.trim().split(/\s+/)).toHaveLength(4);
+    expect(separatorLine).toMatch(/^-+\s+-+\s+-+\s+-+\s+-+$/);
+    expect(separatorLine.trim().split(/\s+/)).toHaveLength(5);
 
     for (let i = 0; i < runs.length; i++) {
       const run = runs[i]!;
       const row = lines[2 + i]!;
-      expect(row).toContain(run.run_id);
-      expect(row).toContain(run.repo);
-      expect(row).toContain(run.status);
-      expect(row).toContain(run.started_at);
+      const shortId = shortIdOf(run.run_id);
+      const started = formatLocalTimestamp(run.started_at, "UTC");
+      expect(splitTableRow(row)).toEqual([shortId, run.run_id, run.repo, run.status, started]);
       // Columns align with the header columns and rows keep input order
+      expect(row.indexOf(shortId)).toBe(headerIdCol);
       expect(row.indexOf(run.run_id)).toBe(headerRunIdCol);
       expect(row.indexOf(run.repo)).toBe(headerRepoCol);
       expect(row.indexOf(run.status)).toBe(headerStatusCol);
-      expect(row.indexOf(run.started_at)).toBe(headerStartedCol);
+      expect(row.indexOf(started)).toBe(headerStartedCol);
     }
+  });
+
+  test("renders STARTED in the explicit timeZone, not the system zone", () => {
+    const runs: RunSummary[] = [
+      {
+        run_id: "run-tz-winter",
+        repo: "repo",
+        status: "completed",
+        started_at: "2026-12-27T13:00:00.000Z",
+      },
+      {
+        run_id: "run-tz-summer",
+        repo: "repo",
+        status: "running",
+        started_at: "2026-07-04T13:00:00.000Z",
+      },
+    ];
+
+    const lines = formatRunsTable(runs, { timeZone: "America/New_York" }).trimEnd().split("\n");
+    expect(splitTableRow(lines[2]!)).toEqual([
+      shortIdOf("run-tz-winter"),
+      "run-tz-winter",
+      "repo",
+      "completed",
+      "2026-12-27 08:00:00 EST",
+    ]);
+    expect(splitTableRow(lines[3]!)).toEqual([
+      shortIdOf("run-tz-summer"),
+      "run-tz-summer",
+      "repo",
+      "running",
+      "2026-07-04 09:00:00 EDT",
+    ]);
+  });
+
+  test("ID cell precedence: shortIds option, then run.short_id, then the computed 7-char hash", () => {
+    const runs: RunSummary[] = [
+      {
+        run_id: "run-id-override",
+        short_id: "aaaaaaa",
+        repo: "repo",
+        status: "running",
+        started_at: "2026-12-27T13:00:00.000Z",
+      },
+      {
+        run_id: "run-id-from-summary",
+        short_id: "bbbbbbb",
+        repo: "repo",
+        status: "running",
+        started_at: "2026-12-27T12:00:00.000Z",
+      },
+      {
+        run_id: "run-id-computed",
+        repo: "repo",
+        status: "running",
+        started_at: "2026-12-27T11:00:00.000Z",
+      },
+    ];
+
+    const shortIds = new Map([["run-id-override", "1234abc"]]);
+    const lines = formatRunsTable(runs, { shortIds, timeZone: "UTC" }).trimEnd().split("\n");
+    const ids = lines.slice(2).map((line) => splitTableRow(line)[0]);
+    expect(ids).toEqual(["1234abc", "bbbbbbb", shortIdOf("run-id-computed")]);
+  });
+
+  test("auto-extends the computed ID past 7 chars when two runs collide at 7", () => {
+    const [a, b] = findRunIdsCollidingAt7();
+    const runs: RunSummary[] = [
+      { run_id: a, repo: "repo", status: "running", started_at: "2026-12-27T13:00:00.000Z" },
+      { run_id: b, repo: "repo", status: "running", started_at: "2026-12-27T12:00:00.000Z" },
+    ];
+
+    const lines = formatRunsTable(runs, { timeZone: "UTC" }).trimEnd().split("\n");
+    const idA = splitTableRow(lines[2]!)[0]!;
+    const idB = splitTableRow(lines[3]!)[0]!;
+    expect(idA).toBe(computeRunHash(a).slice(0, expectedShortIdLength(a, b)));
+    expect(idB).toBe(computeRunHash(b).slice(0, expectedShortIdLength(b, a)));
+    expect(idA.length).toBeGreaterThan(7);
+    expect(idA).not.toBe(idB);
   });
 });
 
@@ -575,10 +694,10 @@ describe("loom list CLI command", () => {
     expect(lines.length).toBeGreaterThanOrEqual(2);
 
     const headerCells = splitTableRow(lines[0]!);
-    expect(headerCells).toEqual(["RUN ID", "REPO", "STATUS", "STARTED"]);
+    expect(headerCells).toEqual(["ID", "RUN ID", "REPO", "STATUS", "STARTED"]);
 
     const separatorCells = splitTableRow(lines[1]!);
-    expect(separatorCells).toHaveLength(4);
+    expect(separatorCells).toHaveLength(5);
     expect(separatorCells.every((cell) => /^-+$/.test(cell))).toBe(true);
 
     const dataLines = lines.slice(2);
@@ -619,10 +738,11 @@ describe("loom list CLI command", () => {
     expectedOrder.forEach((expected, index) => {
       const cells = splitTableRow(dataLines[index]!);
       expect(cells).toEqual([
+        shortIdOf(expected.runId),
         expected.runId,
         expected.repo,
         expected.status,
-        expected.startedAt,
+        formatLocalTimestamp(expected.startedAt),
       ]);
     });
   });
@@ -712,16 +832,18 @@ describe("loom list CLI command", () => {
     const dataLines = lines.slice(2);
     expect(dataLines).toHaveLength(2);
     expect(splitTableRow(dataLines[0]!)).toEqual([
+      shortIdOf("run-from-beta"),
       "run-from-beta",
       basename(repoBeta),
       "running",
-      "2026-07-02T00:00:00.000Z",
+      formatLocalTimestamp("2026-07-02T00:00:00.000Z"),
     ]);
     expect(splitTableRow(dataLines[1]!)).toEqual([
+      shortIdOf("run-from-alpha"),
       "run-from-alpha",
       basename(repoAlpha),
       "completed",
-      "2026-07-01T00:00:00.000Z",
+      formatLocalTimestamp("2026-07-01T00:00:00.000Z"),
     ]);
   });
 
@@ -763,7 +885,7 @@ describe("loom list CLI command", () => {
     const rootDataLines = rootIo.getOut().trimEnd().split("\n").slice(2);
     expect(rootDataLines).toHaveLength(2);
     for (const line of rootDataLines) {
-      expect(splitTableRow(line)[1]).toBe(basename(repoRoot));
+      expect(splitTableRow(line)[2]).toBe(basename(repoRoot));
       expect(line).not.toContain("run-other");
       expect(line).not.toContain("run-legacy");
     }
@@ -945,22 +1067,24 @@ describe("merged display status", () => {
         merged_at: MERGED_AT,
       },
     ];
-    const lines = formatRunsTable(runs).trimEnd().split("\n");
+    const lines = formatRunsTable(runs, { timeZone: "UTC" }).trimEnd().split("\n");
     const headerStatusCol = lines[0]!.indexOf("STATUS");
     const startedCol = lines[0]!.indexOf("STARTED");
     expect(splitTableRow(lines[2]!)).toEqual([
+      shortIdOf("run-merged"),
       "run-merged",
       "repo",
       "merged",
-      "2026-12-29T00:00:00.000Z",
+      "2026-12-29 00:00:00 UTC",
     ]);
-    expect(splitTableRow(lines[3]!)[2]).toBe("completed");
-    expect(splitTableRow(lines[4]!)[2]).toBe("completed");
+    expect(splitTableRow(lines[3]!)[3]).toBe("completed");
+    expect(splitTableRow(lines[4]!)[3]).toBe("completed");
     expect(splitTableRow(lines[5]!)).toEqual([
+      shortIdOf("run-running-stamped"),
       "run-running-stamped",
       "repo",
       "running",
-      "2026-12-26T00:00:00.000Z",
+      "2026-12-26 00:00:00 UTC",
     ]);
     const expectedStatuses = ["merged", "completed", "completed", "running"];
     expectedStatuses.forEach((status, i) => {
@@ -969,7 +1093,7 @@ describe("merged display status", () => {
       expect(row.indexOf("2026-12", startedCol - 1)).toBe(startedCol);
     });
     // The shared STATUS width is driven by the longest displayed value ("completed").
-    expect(lines[1]!.split(/\s+/)[2]).toBe("-".repeat("completed".length));
+    expect(lines[1]!.split(/\s+/)[3]).toBe("-".repeat("completed".length));
     // Run statuses are never mutated by display formatting.
     expect(runs.map((r) => r.status)).toEqual(["completed", "completed", "completed", "running"]);
   });
@@ -993,8 +1117,8 @@ describe("merged display status", () => {
     expect(await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr })).toBe(0);
     const listRows = listIo.getOut().trimEnd().split("\n").slice(2).map(splitTableRow);
     expect(listRows).toEqual([
-      ["run-merged", basename(repoRoot), "merged", "2026-12-29T00:00:00.000Z"],
-      ["run-unmerged", basename(repoRoot), "completed", "2026-12-28T00:00:00.000Z"],
+      [shortIdOf("run-merged"), "run-merged", basename(repoRoot), "merged", formatLocalTimestamp("2026-12-29T00:00:00.000Z")],
+      [shortIdOf("run-unmerged"), "run-unmerged", basename(repoRoot), "completed", formatLocalTimestamp("2026-12-28T00:00:00.000Z")],
     ]);
 
     const hereIo = createIoCapture();
@@ -1031,7 +1155,7 @@ describe("merged display status", () => {
     const mergedIo = createIoCapture();
     expect(await runCli(["status", "run-status-merged"], { stdout: mergedIo.stdout })).toBe(0);
     expect(mergedIo.getOut()).toContain("Status:    merged\n");
-    expect(mergedIo.getOut()).toContain(`Merged:    ${MERGED_AT}`);
+    expect(mergedIo.getOut()).toContain(`Merged:    ${formatLocalTimestamp(MERGED_AT)}`);
 
     const unmergedIo = createIoCapture();
     expect(await runCli(["status", "run-status-unmerged"], { stdout: unmergedIo.stdout })).toBe(0);
@@ -1043,6 +1167,42 @@ describe("merged display status", () => {
     ).toBe(0);
     expect(JSON.parse(jsonIo.getOut()).status).toBe("completed");
     expect(JSON.parse(jsonIo.getOut()).merged_at).toBe(MERGED_AT);
+  });
+
+  test("loom status --json keeps raw UTC timestamps and includes short_id", async () => {
+    const runId = "run-status-json-short";
+    const startedAt = "2026-12-29T00:00:00.000Z";
+    const statePath = writeRunState(runsDir, runId, {
+      status: "completed",
+      startedAt,
+      mergedAt: MERGED_AT,
+    });
+    const raw = JSON.parse(readFileSync(statePath, "utf-8")) as StateFile;
+
+    const io = createIoCapture();
+    expect(await runCli(["status", runId, "--json"], { stdout: io.stdout })).toBe(0);
+    const parsed = JSON.parse(io.getOut()) as StateFile & { short_id: string };
+    expect(parsed.run_id).toBe(runId);
+    expect(parsed.short_id).toBe(computeRunHash(runId).slice(0, 7));
+    expect(parsed.started_at).toBe(startedAt);
+    expect(parsed.started_at).toBe(raw.started_at);
+    expect(parsed.updated_at).toBe(raw.updated_at);
+    expect(parsed.updated_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/);
+    expect(parsed.merged_at).toBe(MERGED_AT);
+    expect(io.getOut()).not.toContain(formatLocalTimestamp(startedAt));
+  });
+
+  test("loom status human output shows the 7-char short ID in the Run header", async () => {
+    const runId = "run-status-header-short";
+    writeRunState(runsDir, runId, {
+      status: "running",
+      startedAt: "2026-12-29T00:00:00.000Z",
+    });
+
+    const io = createIoCapture();
+    expect(await runCli(["status", runId], { stdout: io.stdout })).toBe(0);
+    const shortId = computeRunHash(runId).slice(0, 7);
+    expect(io.getOut()).toContain(`Run:       ${runId} (${shortId})\n`);
   });
 
   test("formatStatusTable renders merged only for completed runs with merged_at set", () => {
@@ -1060,6 +1220,73 @@ describe("merged display status", () => {
     expect(formatStatusTable(merged, false)).toContain("Status:    merged\n");
     expect(formatStatusTable(unmerged, false)).toContain("Status:    completed\n");
     expect(formatStatusTable(unmerged, false)).toContain("Merged:    no");
+  });
+
+  test("formatStatusTable renders the short ID and timestamps in the explicit time zone", () => {
+    const startedAt = "2026-12-29T10:00:00.000Z";
+    const updatedAt = "2026-12-29T11:30:00.000Z";
+    const prCreatedAt = "2026-12-29T12:15:00.000Z";
+    const state: StateFile = StateFileSchema.parse({
+      run_id: "20261229-100000-tz",
+      status: "completed",
+      stage: "done",
+      pid: null,
+      started_at: startedAt,
+      updated_at: updatedAt,
+      merged_at: MERGED_AT,
+      pr_url: "https://example.com/pr/1",
+      pr_created_at: prCreatedAt,
+      tasks: {},
+    });
+
+    const output = formatStatusTable(state, false, undefined, {
+      shortId: "abc1234",
+      timeZone: "America/New_York",
+    });
+    expect(output).toContain("Run:       20261229-100000-tz (abc1234)\n");
+    expect(output).toContain("Started:   2026-12-29 05:00:00 EST\n");
+    expect(output).toContain("Updated:   2026-12-29 06:30:00 EST\n");
+    expect(output).toContain("Merged:    2026-12-29 05:00:00 EST");
+    expect(output).toContain("PR:        https://example.com/pr/1\nPR Created: 2026-12-29 07:15:00 EST\n");
+    expect(output).not.toContain(startedAt);
+    expect(output).not.toContain(updatedAt);
+    expect(output).not.toContain(prCreatedAt);
+    expect(output).not.toContain(MERGED_AT);
+  });
+
+  test("formatStatusTable defaults the short ID to the 7-char run hash and uses local time", () => {
+    const state: StateFile = StateFileSchema.parse({
+      run_id: "20261229-100000-default",
+      status: "running",
+      stage: "executing",
+      pid: null,
+      started_at: "2026-12-29T10:00:00.000Z",
+      updated_at: "2026-12-29T10:00:00.000Z",
+      tasks: {},
+    });
+    const output = formatStatusTable(state, false, undefined, { timeZone: "UTC" });
+    expect(output).toContain(
+      `Run:       20261229-100000-default (${computeRunHash("20261229-100000-default").slice(0, 7)})\n`,
+    );
+    expect(output).toContain("Started:   2026-12-29 10:00:00 UTC\n");
+    expect(output).toContain("Updated:   2026-12-29 10:00:00 UTC\n");
+    expect(output).not.toContain("PR Created:");
+  });
+
+  test("formatStatusTable omits PR Created when no PR is displayed", () => {
+    const state: StateFile = StateFileSchema.parse({
+      run_id: "20261229-100000-nopr",
+      status: "completed",
+      stage: "done",
+      pid: null,
+      started_at: "2026-12-29T10:00:00.000Z",
+      updated_at: "2026-12-29T10:00:00.000Z",
+      pr_created_at: "2026-12-29T12:00:00.000Z",
+      tasks: {},
+    });
+    const output = formatStatusTable(state, false, undefined, { shortId: "abc1234", timeZone: "UTC" });
+    expect(output).not.toContain("PR Created:");
+    expect(output).toContain("Merged:    no");
   });
 });
 
@@ -1111,8 +1338,8 @@ describe("merged display CLI integration", () => {
       expect(io.getErr()).toBe("");
       const rows = io.getOut().trimEnd().split("\n").slice(2).map(splitTableRow);
       expect(rows).toEqual([
-        ["run-null", repoName, "completed", "2026-12-29T00:00:00.000Z"],
-        ["run-omitted", repoName, "completed", "2026-12-28T00:00:00.000Z"],
+        [shortIdOf("run-null"), "run-null", repoName, "completed", formatLocalTimestamp("2026-12-29T00:00:00.000Z")],
+        [shortIdOf("run-omitted"), "run-omitted", repoName, "completed", formatLocalTimestamp("2026-12-28T00:00:00.000Z")],
       ]);
     }
 
@@ -1138,13 +1365,13 @@ describe("merged display CLI integration", () => {
     // Display-only: the human-readable view shows merged...
     const listIo = createIoCapture();
     expect(await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr })).toBe(0);
-    expect(splitTableRow(listIo.getOut().trimEnd().split("\n")[2]!)[2]).toBe("merged");
+    expect(splitTableRow(listIo.getOut().trimEnd().split("\n")[2]!)[3]).toBe("merged");
 
     const hereIo = createIoCapture();
     expect(
       await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
     ).toBe(0);
-    expect(splitTableRow(hereIo.getOut().trimEnd().split("\n")[2]!)[2]).toBe("merged");
+    expect(splitTableRow(hereIo.getOut().trimEnd().split("\n")[2]!)[3]).toBe("merged");
 
     const statusIo = createIoCapture();
     expect(await runCli(["status", "run-merged-json"], { stdout: statusIo.stdout, stderr: statusIo.stderr })).toBe(0);
@@ -1187,5 +1414,127 @@ describe("merged display CLI integration", () => {
     // Reads never rewrite the persisted status.
     expect(readFileSync(statePath, "utf-8")).toBe(rawBefore);
     expect(JSON.parse(rawBefore).status).toBe("completed");
+  });
+});
+
+describe("loom list short IDs and timestamps", () => {
+  const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+  test("human STARTED uses formatLocalTimestamp while --json keeps raw UTC started_at and merged_at", async () => {
+    const startedAt = "2026-12-27T13:05:09.000Z";
+    writeRunState(runsDir, "run-ts-both", {
+      status: "completed",
+      startedAt,
+      mergedAt: MERGED_AT,
+    });
+
+    const tableIo = createIoCapture();
+    expect(await runCli(["list"], { stdout: tableIo.stdout, stderr: tableIo.stderr })).toBe(0);
+    const row = splitTableRow(tableIo.getOut().trimEnd().split("\n")[2]!);
+    expect(row[4]).toBe(formatLocalTimestamp(startedAt));
+    expect(row[4]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \S+$/);
+    expect(tableIo.getOut()).not.toContain(startedAt);
+
+    const jsonIo = createIoCapture();
+    expect(await runCli(["list", "--json"], { stdout: jsonIo.stdout, stderr: jsonIo.stderr })).toBe(0);
+    const parsed = JSON.parse(jsonIo.getOut()) as RunSummary[];
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]!.run_id).toBe("run-ts-both");
+    expect(parsed[0]!.short_id).toBe(shortIdOf("run-ts-both"));
+    expect(parsed[0]!.started_at).toBe(startedAt);
+    expect(parsed[0]!.started_at).toMatch(UTC_ISO);
+    expect(parsed[0]!.merged_at).toBe(MERGED_AT);
+    expect(parsed[0]!.merged_at).toMatch(UTC_ISO);
+    expect(jsonIo.getOut()).not.toContain(formatLocalTimestamp(startedAt));
+  });
+
+  test("--here --json keeps raw UTC started_at and merged_at with short_id", async () => {
+    const repoRoot = await initTempRepo("here-json-raw-repo");
+    const startedAt = "2026-12-30T08:00:00.000Z";
+    writeRunState(runsDir, "run-here-raw", {
+      status: "completed",
+      startedAt,
+      repoRoot: realpathSync(repoRoot),
+      mergedAt: MERGED_AT,
+    });
+
+    const io = createIoCapture();
+    expect(
+      await runCli(["list", "--here", "--json"], { cwd: repoRoot, stdout: io.stdout, stderr: io.stderr }),
+    ).toBe(0);
+    const parsed = JSON.parse(io.getOut()) as RunSummary[];
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]!.short_id).toBe(shortIdOf("run-here-raw"));
+    expect(parsed[0]!.started_at).toBe(startedAt);
+    expect(parsed[0]!.merged_at).toBe(MERGED_AT);
+  });
+
+  test("formatRunsTable renders STARTED in the requested zone while listRuns keeps UTC", () => {
+    const startedAt = "2026-03-08T06:30:00.000Z";
+    writeRunState(runsDir, "run-tz-listed", {
+      status: "running",
+      startedAt,
+    });
+
+    const [listed] = listRuns(runsDir);
+    expect(listed!.started_at).toBe(startedAt);
+
+    const table = formatRunsTable([listed!], { timeZone: "Asia/Tokyo" });
+    const row = splitTableRow(table.trimEnd().split("\n")[2]!);
+    expect(row).toEqual([
+      shortIdOf("run-tz-listed"),
+      "run-tz-listed",
+      "-",
+      "running",
+      "2026-03-08 15:30:00 GMT+9",
+    ]);
+  });
+
+  test("short IDs are computed across all runs so --here output is globally unambiguous", async () => {
+    const [collideA, collideB] = findRunIdsCollidingAt7();
+    expect(shortIdOf(collideA)).toBe(shortIdOf(collideB));
+
+    const repoRoot = await initTempRepo("collide-here-repo");
+    const otherRepo = createTempDir("loom-collide-other-");
+    writeRunState(runsDir, collideA, {
+      status: "completed",
+      startedAt: "2026-11-01T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+    });
+    writeRunState(runsDir, collideB, {
+      status: "running",
+      startedAt: "2026-11-02T00:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+
+    const expectedA = computeRunHash(collideA).slice(0, expectedShortIdLength(collideA, collideB));
+    expect(expectedA.length).toBeGreaterThan(7);
+
+    // Global listing and --here listing agree on the ID for A, even though --here hides B.
+    const allIo = createIoCapture();
+    expect(await runCli(["list", "--json"], { stdout: allIo.stdout, stderr: allIo.stderr })).toBe(0);
+    const allById = new Map(
+      (JSON.parse(allIo.getOut()) as RunSummary[]).map((r) => [r.run_id, r]),
+    );
+    expect(allById.get(collideA)?.short_id).toBe(expectedA);
+    expect(allById.get(collideB)?.short_id).toBe(
+      computeRunHash(collideB).slice(0, expectedShortIdLength(collideB, collideA)),
+    );
+
+    const hereIo = createIoCapture();
+    expect(
+      await runCli(["list", "--here", "--json"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
+    ).toBe(0);
+    const hereParsed = JSON.parse(hereIo.getOut()) as RunSummary[];
+    expect(hereParsed.map((r) => r.run_id)).toEqual([collideA]);
+    expect(hereParsed[0]!.short_id).toBe(expectedA);
+
+    const hereTableIo = createIoCapture();
+    expect(
+      await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereTableIo.stdout, stderr: hereTableIo.stderr }),
+    ).toBe(0);
+    const hereRow = splitTableRow(hereTableIo.getOut().trimEnd().split("\n")[2]!);
+    expect(hereRow[0]).toBe(expectedA);
+    expect(hereRow[1]).toBe(collideA);
   });
 });
