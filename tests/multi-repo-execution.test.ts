@@ -258,6 +258,7 @@ async function runPlan(
     [
       "plan",
       "Multi-repo execution plan",
+      "--foreground",
       "--repo",
       `api=${apiRepo}`,
       "--repo",

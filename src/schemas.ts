@@ -192,6 +192,8 @@ export type TasksFile = Omit<z.infer<typeof TasksFileSchema>, "tasks"> & { tasks
 // ============================================================================
 
 export const RunStatusSchema = z.enum([
+  "planning",
+  "planning_failed",
   "awaiting_approval",
   "running",
   "completed",
@@ -261,6 +263,8 @@ export const StateFileSchema = z.object({
   status: RunStatusSchema,
   stage: RunStageSchema.default("awaiting_approval"),
   error: z.string().nullable().default(null),
+  planning_error: z.string().nullable().optional(),
+  plan_log: z.string().nullable().optional(),
   e2e_gates: E2eGatesStateSchema.default(() => ({
     status: "pending" as const,
     results: [],

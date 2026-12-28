@@ -53,7 +53,11 @@ import {
   writeStateAtomic,
 } from "./engine/runner.ts";
 import {
-  buildPlannerPrompt,
+  createInitialPlanningState,
+  getPlanLogPath,
+  runPlanner,
+} from "./engine/planner.ts";
+import {
   buildReplanPrompt,
   getSystemPrompt,
   loadContextFiles,
@@ -87,6 +91,16 @@ export interface SpawnDaemonOptions {
   gatesConfigPath?: string;
 }
 
+export interface SpawnPlannerOptions {
+  repoRoot: string;
+  runDir: string;
+  runId: string;
+  runsDir?: string;
+  cliOverrides: CliConfigOverrides;
+  globalConfigPath?: string;
+  gatesConfigPath?: string;
+}
+
 export interface CliDependencies {
   cwd?: string;
   globalConfigPath?: string;
@@ -96,6 +110,7 @@ export interface CliDependencies {
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
   spawnDaemon?: (opts: SpawnDaemonOptions) => number;
+  spawnPlanner?: (opts: SpawnPlannerOptions) => number;
 }
 
 export interface ParsedGlobalArgs {
@@ -670,6 +685,16 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     : repoRoot !== undefined
       ? [`Repo:      ${repoRoot}`]
       : [];
+  const planLog =
+    typeof state.plan_log === "string" && state.plan_log.length > 0
+      ? state.plan_log
+      : null;
+  const planLogHeader =
+    planLog !== null
+      ? `Plan Log:  ${planLog}`
+      : state.status === "planning_failed"
+        ? "Plan Log:  (not recorded)"
+        : null;
   const lines: string[] = [
     `Run:       ${state.run_id}`,
     ...repoHeaderLines,
@@ -678,13 +703,33 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
     `Daemon:    ${daemonLabel}`,
+    ...(planLogHeader !== null ? [planLogHeader] : []),
     `Started:   ${state.started_at}`,
     `Updated:   ${state.updated_at}`,
     "",
   ];
 
   const entries = Object.entries(state.tasks);
-  if (entries.length === 0) {
+  if (state.status === "planning") {
+    lines.push("Planning is in progress.");
+    lines.push(
+      state.pid === null
+        ? "Planner:   none"
+        : pidAlive
+          ? `Planner:   alive (pid ${state.pid})`
+          : `Planner:   exited (stale pid ${state.pid})`,
+    );
+    if (state.pid !== null && !pidAlive) {
+      lines.push(
+        "Warning: the planner process exited unexpectedly; planning may have been interrupted.",
+      );
+    }
+  } else if (state.status === "planning_failed") {
+    lines.push("Planning failed.");
+    lines.push(
+      `Planning Error: ${state.planning_error ?? state.error ?? "Unknown planning error"}`,
+    );
+  } else if (entries.length === 0) {
     lines.push("(no tasks)");
   } else {
     const rows = entries.map(([id, taskState]) => ({
@@ -753,6 +798,13 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     lines.push(errorBlocks.join("\n\n"));
   }
 
+  if (state.status === "awaiting_approval") {
+    lines.push("");
+    lines.push("Next steps:");
+    lines.push(`  loom show ${state.run_id}      View the generated plan`);
+    lines.push(`  loom approve ${state.run_id}   Approve the plan and start execution`);
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -789,11 +841,12 @@ export function getUsageText(): string {
     "Usage: loom <command> [options]",
     "",
     "Commands:",
-    '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...]   Generate a task DAG and plan.md',
+    '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]   Generate a task DAG and plan.md',
     '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
     "  approve <run-id> [--foreground]                     Approve plan and start daemon",
     "  list [--here] [--json]                              List all runs (newest first)",
     "  status [<run-id>] [--json]                          Show run & task statuses",
+    "  show <run-id>                                       Print the generated plan.md for a run",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
     "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
@@ -849,6 +902,53 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
 
     if (child.pid === undefined) {
       throw new Error("Failed to spawn detached daemon process (no PID returned)");
+    }
+    return child.pid;
+  } finally {
+    closeSync(logFd);
+  }
+}
+
+function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
+  const logsDir = join(opts.runDir, "logs");
+  mkdirSync(logsDir, { recursive: true });
+  const planLogPath = join(logsDir, "plan.log");
+  const cliEntryPath = fileURLToPath(import.meta.url);
+
+  const plannerArgs: string[] = [cliEntryPath, "_plan", opts.runId];
+  if (opts.cliOverrides.maxAgents !== undefined) {
+    plannerArgs.push("--max-agents", String(opts.cliOverrides.maxAgents));
+  }
+  if (opts.cliOverrides.maxGates !== undefined) {
+    plannerArgs.push("--max-gates", String(opts.cliOverrides.maxGates));
+  }
+
+  const logFd = openSync(planLogPath, "a");
+  try {
+    // The worker changes cwd to repoRoot, so every path passed through the
+    // environment must already be resolved against the invoking process's cwd.
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    if (opts.runsDir) {
+      childEnv.LOOM_RUNS_DIR = resolve(opts.runsDir);
+    }
+    if (opts.globalConfigPath) {
+      childEnv.LOOM_GLOBAL_CONFIG = resolve(opts.globalConfigPath);
+    }
+    if (opts.gatesConfigPath) {
+      childEnv.LOOM_GATES_CONFIG = resolve(opts.gatesConfigPath);
+    } else {
+      delete childEnv.LOOM_GATES_CONFIG;
+    }
+    const child = spawn(process.execPath, plannerArgs, {
+      cwd: opts.repoRoot,
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      env: childEnv,
+    });
+    child.unref();
+
+    if (child.pid === undefined) {
+      throw new Error("Failed to spawn detached planner process (no PID returned)");
     }
     return child.pid;
   } finally {
@@ -1059,7 +1159,9 @@ async function handlePlan(
   flags: Map<string, string | boolean>,
   multiFlags: Map<string, string[]>,
   cliOverrides: CliConfigOverrides,
-  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+  deps: Required<
+    Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnPlanner">
+  > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const promptArg = args.join(" ").trim();
@@ -1141,6 +1243,11 @@ async function handlePlan(
         `Repository "${alias}" at ${repoPath} could not resolve its base branch: ${detail}`,
       );
     }
+    if (!(await branchExists(gitRoot, baseBranch))) {
+      throw new Error(
+        `Base branch "${baseBranch}" does not exist in repository "${alias}" at ${gitRoot}`,
+      );
+    }
     validatedRepos.push({ alias, gitRoot, baseBranch });
   }
   if (validatedRepos.length === 0) {
@@ -1148,13 +1255,16 @@ async function handlePlan(
   }
 
   const baseRunId = generateRunId(promptArg || specFileContent);
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
+  const runsRoot = resolve(
+    getRunsRoot({
+      globalConfigPath: deps.globalConfigPath,
+      runsDir: deps.runsDir,
+    }),
+  );
   const { runId, runDir } = reserveRunDir(runsRoot, baseRunId);
   const featureBranch = `feat/${runId}`;
   const logsDir = join(runDir, "logs");
+  const statePath = join(runDir, "state.json");
 
   mkdirSync(logsDir, { recursive: true });
   writeFileSync(join(runDir, "spec.md"), `${spec}\n`, "utf-8");
@@ -1169,83 +1279,111 @@ async function handlePlan(
   }
   const primaryRepo = repos.default ?? Object.values(repos)[0]!;
   const isSingleRepo = Object.keys(repos).length === 1;
+  const planLogPath = getPlanLogPath(runDir);
+  const foreground = flags.get("--foreground") === true;
 
-  const config = loadConfig({
+  const initialState = createInitialPlanningState({
+    runId,
+    repos,
+    isSingleRepo,
     repoRoot: primaryRepo.path,
-    globalConfigPath: deps.globalConfigPath,
-    gatesConfigPath: deps.gatesConfigPath,
-    cliOverrides,
-    warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
+    planLogPath,
+    pid: foreground ? process.pid : null,
   });
+  writeStateAtomic(statePath, initialState);
 
-  const plannerAdapter = deps.adapters.get(config.roles.planner.harness);
-  let contextFiles;
-  if (isSingleRepo) {
-    contextFiles = loadContextFiles(primaryRepo.path, config.defaults.context_files);
-  } else {
-    contextFiles = [];
-    for (const [alias, repo] of Object.entries(repos)) {
-      for (const file of loadContextFiles(repo.path, config.defaults.context_files)) {
-        contextFiles.push({ path: `${alias}/${file.path}`, content: file.content });
+  if (foreground) {
+    const shutdown = installShutdownSignalHandlers();
+    try {
+      await runPlanner({
+        runDir,
+        runId,
+        spec,
+        repos,
+        isSingleRepo,
+        globalConfigPath: deps.globalConfigPath,
+        gatesConfigPath: deps.gatesConfigPath,
+        cliOverrides,
+        adapters: deps.adapters,
+        pid: process.pid,
+        planLogPath,
+        warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
+        signal: shutdown.controller.signal,
+      });
+
+      const planMd = readFileSync(join(runDir, "plan.md"), "utf-8");
+      deps.stdout(planMd);
+      deps.stdout(`\nRun ID: ${runId}\n`);
+      deps.stdout(
+        `Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`,
+      );
+      return 0;
+    } catch (err) {
+      // runPlanner has already persisted the failure state and awaited adapter
+      // cleanup by the time it throws. Preserve the shell-style exit status for
+      // an interrupted foreground plan while keeping exit 1 for real failures.
+      const receivedSignal = shutdown.receivedSignal();
+      if (receivedSignal !== undefined) {
+        return exitCodeForShutdownSignal(receivedSignal);
       }
+      throw err;
+    } finally {
+      shutdown.dispose();
     }
   }
-  const plannerPrompt = buildPlannerPrompt({
-    runId,
-    baseBranch: primaryRepo.base_branch,
-    featureBranch,
-    spec,
-    contextFiles,
-    repos,
-  });
 
-  const plannerResult = await plannerAdapter.run({
-    cwd: primaryRepo.path,
-    model: config.roles.planner.model,
-    tools: config.roles.planner.tools,
-    mcpTools: config.roles.planner.mcp_tools,
-    systemPrompt: getSystemPrompt("planner"),
-    prompt: plannerPrompt,
-    maxTurns: config.roles.planner.max_turns,
-    idleTimeoutSec: config.roles.planner.idle_timeout_sec,
-    logPath: join(logsDir, "planner.jsonl"),
-  });
+  // Prevent the detached worker from writing state before this process records
+  // its PID. The worker waits for this marker to disappear before starting.
+  const pidHandoffMarkerPath = join(runDir, PLAN_PID_HANDOFF_MARKER);
+  writeFileSync(pidHandoffMarkerPath, `${process.pid}\n`, "utf-8");
+  let pid: number;
+  try {
+    try {
+      pid = deps.spawnPlanner({
+        repoRoot: primaryRepo.path,
+        runDir,
+        runId,
+        runsDir: runsRoot,
+        cliOverrides,
+        globalConfigPath: deps.globalConfigPath,
+        gatesConfigPath: deps.gatesConfigPath,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      try {
+        const current = readStateFile(statePath);
+        writeStateAtomic(statePath, {
+          ...current,
+          status: "planning_failed",
+          stage: "done",
+          planning_error: message,
+          plan_log: planLogPath,
+          pid: null,
+        });
+      } catch {
+        // Best-effort state transition; preserve the original spawn error.
+      }
+      throw err;
+    }
 
-  if (plannerResult.timedOut) {
-    throw new Error(
-      `Planner timed out after ${config.roles.planner.idle_timeout_sec}s`,
-    );
+    const current = readStateFile(statePath);
+    if (current.status === "planning" && current.pid === null) {
+      writeStateAtomic(statePath, { ...current, pid });
+    }
+  } finally {
+    try {
+      rmSync(pidHandoffMarkerPath, { force: true });
+    } catch {
+      // Best-effort handoff cleanup; the worker also clears the marker once
+      // this process is no longer alive.
+    }
   }
-  if (plannerResult.exitCode !== 0) {
-    throw new Error(
-      `Planner failed with exit code ${plannerResult.exitCode}: ${plannerResult.rawOutput.trim()}`,
-    );
-  }
 
-  const rawTasksFile = PlannerOutputSchema.parse(
-    parseStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema),
-  );
-  const prepared = prepareDag(rawTasksFile.tasks);
-  const tasksFile: TasksFile = TasksFileSchema.parse({
-    run_id: runId,
-    base_branch: primaryRepo.base_branch,
-    feature_branch: featureBranch,
-    repos,
-    ...(isSingleRepo ? { repo_root: primaryRepo.path } : {}),
-    tasks: prepared.tasks,
-  });
-
-  const planMd = renderPlanMarkdown(tasksFile, prepared);
-  writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
-  writeFileSync(join(runDir, "plan.md"), planMd, "utf-8");
-
-  const initialState = createInitialState(tasksFile, "awaiting_approval", null);
-  writeStateAtomic(join(runDir, "state.json"), initialState);
-
-  deps.stdout(planMd);
-  deps.stdout(`\nRun ID: ${runId}\n`);
+  deps.stdout(`Run ID: ${runId}\n`);
+  deps.stdout(`Status: planning (pid ${pid})\n`);
+  deps.stdout(`Logs:   ${planLogPath}\n`);
   deps.stdout(
-    `Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`,
+    `Check progress with \`loom list\` or \`loom status ${runId}\`, then view the plan with \`loom show ${runId}\`.\n`,
   );
   return 0;
 }
@@ -1577,6 +1715,65 @@ function handleStatus(
   return 0;
 }
 
+export function handleShow(
+  args: string[],
+  deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+): number {
+  const runId = args[0];
+  if (!runId) {
+    throw new Error("Usage: loom show <run-id>");
+  }
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
+  const state = readStateFile(paths.statePath);
+
+  if (state.status === "planning") {
+    const lines = [
+      `Planning is still in progress for run "${runId}" (status: planning).`,
+    ];
+    if (state.pid !== null) {
+      const liveness = isPidAlive(state.pid)
+        ? `alive (pid ${state.pid})`
+        : `exited (stale pid ${state.pid})`;
+      lines.push(`Planner:   ${liveness}`);
+    }
+    if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
+      lines.push(`Plan Log:  ${state.plan_log}`);
+    }
+    lines.push(`Check progress with: loom status ${runId}`);
+    deps.stdout(`${lines.join("\n")}\n`);
+    return 0;
+  }
+
+  if (state.status === "planning_failed") {
+    const planningError =
+      state.planning_error ?? state.error ?? "Unknown planning error";
+    const lines = [
+      `Planning failed for run "${runId}" (status: planning_failed).`,
+      `Planning Error: ${planningError}`,
+    ];
+    if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
+      lines.push(`Plan Log:  ${state.plan_log}`);
+    }
+    deps.stderr(`${lines.join("\n")}\n`);
+    return 1;
+  }
+
+  if (!existsSync(paths.planPath)) {
+    throw new Error(
+      `Plan file not found for run "${runId}" (status "${state.status}"): ${paths.planPath}`,
+    );
+  }
+
+  deps.stdout(readFileSync(paths.planPath, "utf-8"));
+  return 0;
+}
+
 async function handleResume(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -1600,6 +1797,11 @@ async function handleResume(
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
+  }
+  if (state.status === "planning" || state.status === "planning_failed") {
+    throw new Error(
+      `Cannot resume run "${runId}": status is "${state.status}" (planning must complete before resuming)`,
+    );
   }
 
   const rawTasksJson = JSON.parse(
@@ -1749,6 +1951,11 @@ async function handleRetry(
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
+  }
+  if (state.status === "planning" || state.status === "planning_failed") {
+    throw new Error(
+      `Cannot retry run "${runId}": status is "${state.status}" (planning must complete before retrying)`,
+    );
   }
 
   const rawTasksJson = JSON.parse(
@@ -2442,15 +2649,30 @@ async function handleAbort(
     }
   }
 
-  if (state.pid !== null && isPidAlive(state.pid)) {
+  const pidToKill = state.pid;
+  const shouldSignalPid = pidToKill !== null && isPidAlive(pidToKill);
+  // Planning runs record the aborted state before signaling so the terminating
+  // planner worker cannot overwrite it with a `planning_failed` transition while
+  // shutting down. Other runs keep their current status until cleanup finishes so
+  // a caller cannot observe `aborted` and start a new daemon via `loom resume`
+  // while the old daemon is still alive or its worktrees are being removed.
+  const isPlanningRun = state.status === "planning";
+  if (isPlanningRun) {
+    state.status = "aborted";
+    state.stage = "done";
+    state.pid = null;
+    writeStateAtomic(paths.statePath, state);
+  }
+
+  if (pidToKill !== null && shouldSignalPid) {
     try {
-      process.kill(state.pid, "SIGTERM");
-      deps.stdout(`Sent SIGTERM to daemon pid ${state.pid}\n`);
+      process.kill(pidToKill, "SIGTERM");
+      deps.stdout(`Sent SIGTERM to daemon pid ${pidToKill}\n`);
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "ESRCH") {
         deps.stderr(
-          `[warn] Failed to kill pid ${state.pid}: ${err instanceof Error ? err.message : String(err)}\n`,
+          `[warn] Failed to kill pid ${pidToKill}: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       }
     }
@@ -2525,6 +2747,241 @@ async function handleAbort(
     `Aborted run "${runId}" (cleaned up ${cleanedWorktrees} active worktree(s)).\n`,
   );
   return 0;
+}
+
+const PLAN_PID_HANDOFF_MARKER = ".plan-pid-handoff";
+
+interface ShutdownSignalHandling {
+  controller: AbortController;
+  receivedSignal: () => NodeJS.Signals | undefined;
+  dispose: () => void;
+}
+
+/**
+ * Installs SIGTERM/SIGINT handlers that trigger an AbortSignal so in-flight
+ * planner adapters can tear down their child process groups before the process
+ * exits. The default signal termination behavior is intentionally replaced.
+ */
+function installShutdownSignalHandlers(): ShutdownSignalHandling {
+  const controller = new AbortController();
+  let received: NodeJS.Signals | undefined;
+  const onSigterm = () => {
+    if (received === undefined) {
+      received = "SIGTERM";
+    }
+    controller.abort("SIGTERM");
+  };
+  const onSigint = () => {
+    if (received === undefined) {
+      received = "SIGINT";
+    }
+    controller.abort("SIGINT");
+  };
+  process.on("SIGTERM", onSigterm);
+  process.on("SIGINT", onSigint);
+  return {
+    controller,
+    receivedSignal: () => received,
+    dispose: () => {
+      process.off("SIGTERM", onSigterm);
+      process.off("SIGINT", onSigint);
+    },
+  };
+}
+
+function exitCodeForShutdownSignal(signal: NodeJS.Signals | undefined): number {
+  return signal === "SIGINT" ? 130 : 143;
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolveWait) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolveWait();
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveWait();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Waits until the spawning parent has finished recording the worker PID (and
+ * removed the handoff marker). The parent can still write `state.json` until it
+ * removes the marker, so only clear a stale marker once the recorded parent PID
+ * is confirmed dead; otherwise the worker could race ahead and have its
+ * terminal state overwritten by the parent's delayed PID write.
+ */
+async function waitForPlanPidHandoff(
+  runDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const markerPath = join(runDir, PLAN_PID_HANDOFF_MARKER);
+  for (;;) {
+    if (signal?.aborted) {
+      return;
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(markerPath, "utf-8").trim();
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return;
+      }
+      throw err;
+    }
+
+    const match = /^(\d+)$/.exec(raw);
+    const parentPid = match ? Number(match[1]) : null;
+    if (parentPid !== null && !isPidAlive(parentPid)) {
+      // The parent process is gone and can no longer write state.json, so the
+      // marker is stale and safe to clear.
+      try {
+        rmSync(markerPath, { force: true });
+      } catch {
+        // Best-effort cleanup of a stale handoff marker.
+      }
+      return;
+    }
+
+    // The parent is still alive (or the marker is momentarily empty while being
+    // written). Keep waiting until it removes the marker or dies.
+    await waitWithAbort(10, signal);
+  }
+}
+
+function resolveWorkerPlanLogPath(
+  recorded: string | null | undefined,
+  runDir: string,
+): string {
+  return typeof recorded === "string" && recorded.length > 0 && isAbsolute(recorded)
+    ? recorded
+    : getPlanLogPath(runDir);
+}
+
+async function handlePlanWorker(
+  args: string[],
+  cliOverrides: CliConfigOverrides,
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
+): Promise<number> {
+  const runId = args[0];
+  if (!runId) {
+    throw new Error("Usage: loom _plan <run-id>");
+  }
+
+  const log = (msg: string) => {
+    deps.stdout(`[${new Date().toISOString()}] ${msg}\n`);
+  };
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
+  const shutdown = installShutdownSignalHandlers();
+  try {
+    await waitForPlanPidHandoff(paths.runDir, shutdown.controller.signal);
+    const receivedDuringHandoff = shutdown.receivedSignal();
+    if (receivedDuringHandoff !== undefined) {
+      log(
+        `Planner worker interrupted by ${receivedDuringHandoff} before starting for run "${runId}"`,
+      );
+      return exitCodeForShutdownSignal(receivedDuringHandoff);
+    }
+
+    const startingState = readStateFile(paths.statePath);
+    if (startingState.status !== "planning") {
+      deps.stderr(
+        `[${new Date().toISOString()}] [error] Refusing to run planner worker for run "${runId}": status is "${startingState.status}" (must be "planning")\n`,
+      );
+      return 1;
+    }
+    if (
+      startingState.pid !== null &&
+      startingState.pid !== process.pid &&
+      isPidAlive(startingState.pid)
+    ) {
+      deps.stderr(
+        `[${new Date().toISOString()}] [error] Refusing to run planner worker for run "${runId}": planner pid ${startingState.pid} is still alive\n`,
+      );
+      return 1;
+    }
+
+    try {
+      const state = startingState;
+      const spec = readFileSync(paths.specPath, "utf-8").trim();
+      const repos: ReposMap = state.repos ?? {};
+      if (Object.keys(repos).length === 0) {
+        throw new Error(
+          `Run "${runId}" does not record any repositories in state.json; cannot run planner`,
+        );
+      }
+      const isSingleRepo = Object.keys(repos).length === 1;
+      const planLogPath = resolveWorkerPlanLogPath(state.plan_log, paths.runDir);
+
+      log(`Planner worker started for run "${runId}" (pid ${process.pid})`);
+      await runPlanner({
+        runDir: paths.runDir,
+        runId,
+        spec,
+        repos,
+        isSingleRepo,
+        globalConfigPath: deps.globalConfigPath,
+        gatesConfigPath: deps.gatesConfigPath,
+        cliOverrides,
+        adapters: deps.adapters,
+        pid: process.pid,
+        planLogPath,
+        redirectedLog: true,
+        log,
+        warn: (msg) => deps.stderr(`[${new Date().toISOString()}] [warn] ${msg}\n`),
+        signal: shutdown.controller.signal,
+      });
+      log(`Planner worker finished for run "${runId}"`);
+      return 0;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const receivedSignal = shutdown.receivedSignal();
+      if (receivedSignal !== undefined) {
+        deps.stderr(
+          `[${new Date().toISOString()}] [error] Planner worker interrupted by ${receivedSignal}: ${message}\n`,
+        );
+      } else {
+        deps.stderr(
+          `[${new Date().toISOString()}] [error] Planner worker failed: ${message}\n`,
+        );
+      }
+      try {
+        const state = readStateFile(paths.statePath);
+        // Preserve a state transition (such as `aborted`) recorded by another
+        // process before this worker began shutting down.
+        if (state.status === "planning") {
+          writeStateAtomic(paths.statePath, {
+            ...state,
+            status: "planning_failed",
+            stage: "done",
+            planning_error: message,
+            plan_log: resolveWorkerPlanLogPath(state.plan_log, paths.runDir),
+            pid: null,
+          });
+        }
+      } catch {
+        // Best-effort state cleanup
+      }
+      return receivedSignal !== undefined
+        ? exitCodeForShutdownSignal(receivedSignal)
+        : 1;
+    }
+  } finally {
+    shutdown.dispose();
+  }
 }
 
 async function handleDaemon(
@@ -2644,6 +3101,7 @@ export async function runCli(
     stdout: overrides.stdout ?? ((text: string) => process.stdout.write(text)),
     stderr: overrides.stderr ?? ((text: string) => process.stderr.write(text)),
     spawnDaemon: overrides.spawnDaemon ?? defaultSpawnDaemon,
+    spawnPlanner: overrides.spawnPlanner ?? defaultSpawnPlanner,
   };
 
   let parsed: ParsedGlobalArgs;
@@ -2679,6 +3137,8 @@ export async function runCli(
         return await handleList(parsed.flags, deps);
       case "status":
         return handleStatus(restArgs, parsed.flags, deps);
+      case "show":
+        return handleShow(restArgs, deps);
       case "resume":
         return await handleResume(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "retry":
@@ -2687,6 +3147,8 @@ export async function runCli(
         return await handleMerge(restArgs, parsed.flags, deps);
       case "abort":
         return await handleAbort(restArgs, deps);
+      case "_plan":
+        return await handlePlanWorker(restArgs, parsed.cliOverrides, deps);
       case "_daemon":
         return await handleDaemon(restArgs, parsed.cliOverrides, deps);
       default:

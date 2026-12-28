@@ -170,6 +170,10 @@ export class PiAdapter implements AgentAdapter {
   async run(opts: AgentRunOptions): Promise<AgentRunResult> {
     mkdirSync(dirname(opts.logPath), { recursive: true });
     const logStream = createWriteStream(opts.logPath, { flags: "w" });
+    if (opts.signal?.aborted) {
+      await new Promise<void>((resolve) => logStream.end(() => resolve()));
+      return { rawOutput: "", exitCode: 143, timedOut: false };
+    }
     const useProcessGroup = process.platform !== "win32";
     const args = this.buildArgsFn(opts);
     const idleTimeoutMs = opts.idleTimeoutSec > 0 ? opts.idleTimeoutSec * 1_000 : 0;
@@ -186,6 +190,10 @@ export class PiAdapter implements AgentAdapter {
       const stderrChunks: Buffer[] = [];
       let timedOut = false;
       let maxTurnsReached = false;
+      let aborted = false;
+      let terminating = false;
+      let hardKillSent = false;
+      let finalized = false;
       let assistantTurns = 0;
       let stdoutLineBuffer = "";
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -219,18 +227,33 @@ export class PiAdapter implements AgentAdapter {
       };
 
       const terminateChild = () => {
+        if (terminating) {
+          return;
+        }
+        terminating = true;
         if (idleTimer) {
           clearTimeout(idleTimer);
           idleTimer = undefined;
         }
         killTree("SIGTERM");
         hardKillTimer = setTimeout(() => {
+          hardKillSent = true;
+          hardKillTimer = undefined;
           killTree("SIGKILL");
         }, this.hardKillGraceMs);
       };
 
+      const isProcessGroupAlive = (pgid: number): boolean => {
+        try {
+          process.kill(-pgid, 0);
+          return true;
+        } catch (err: unknown) {
+          return (err as NodeJS.ErrnoException)?.code === "EPERM";
+        }
+      };
+
       const resetIdleTimer = () => {
-        if (idleTimeoutMs <= 0 || timedOut || maxTurnsReached) {
+        if (idleTimeoutMs <= 0 || timedOut || maxTurnsReached || aborted) {
           return;
         }
         if (idleTimer) {
@@ -250,7 +273,7 @@ export class PiAdapter implements AgentAdapter {
       };
 
       const processJsonlLine = (line: string) => {
-        if (maxTurnsReached || timedOut || opts.maxTurns <= 0) {
+        if (maxTurnsReached || timedOut || aborted || opts.maxTurns <= 0) {
           return;
         }
         if (!line.startsWith("{")) {
@@ -284,6 +307,24 @@ export class PiAdapter implements AgentAdapter {
         }
       };
 
+      const abortHandler = () => {
+        if (aborted) {
+          return;
+        }
+        aborted = true;
+        logStream.write(
+          `${JSON.stringify({
+            type: "loom_aborted",
+            timestamp: new Date().toISOString(),
+          })}\n`,
+        );
+        terminateChild();
+      };
+      opts.signal?.addEventListener("abort", abortHandler, { once: true });
+      if (opts.signal?.aborted) {
+        abortHandler();
+      }
+
       resetIdleTimer();
 
       child.stdout?.on("data", (chunk: Buffer) => {
@@ -313,22 +354,26 @@ export class PiAdapter implements AgentAdapter {
         logStream.end(() => cb());
       };
 
-      child.on("error", (err) => {
-        clearTimers();
-        closeLogAnd(() => reject(err));
-      });
+      const removeAbortListener = () => {
+        opts.signal?.removeEventListener("abort", abortHandler);
+      };
 
-      child.on("close", (code) => {
-        clearTimers();
+      const finalize = (code: number | null) => {
+        if (finalized) {
+          return;
+        }
+        finalized = true;
         const stdout = Buffer.concat(stdoutChunks).toString("utf-8");
         const stderr = Buffer.concat(stderrChunks).toString("utf-8");
         const extracted = extractAssistantTextFromPiJsonl(stdout);
         const rawOutput = extracted ?? (stdout.length > 0 ? stdout : stderr);
-        const exitCode = timedOut
-          ? (code ?? 124)
-          : maxTurnsReached
-            ? (code && code !== 0 ? code : 1)
-            : (code ?? 1);
+        const exitCode = aborted
+          ? (code && code !== 0 ? code : 143)
+          : timedOut
+            ? (code ?? 124)
+            : maxTurnsReached
+              ? (code && code !== 0 ? code : 1)
+              : (code ?? 1);
 
         closeLogAnd(() => {
           resolve({
@@ -337,6 +382,45 @@ export class PiAdapter implements AgentAdapter {
             timedOut,
           });
         });
+      };
+
+      child.on("error", (err) => {
+        removeAbortListener();
+        clearTimers();
+        closeLogAnd(() => reject(err));
+      });
+
+      child.on("close", (code) => {
+        removeAbortListener();
+        if (!terminating || !useProcessGroup || child.pid === undefined) {
+          clearTimers();
+          finalize(code);
+          return;
+        }
+        // The direct child closing does not mean the whole process group is gone:
+        // a grandchild that ignores SIGTERM and redirects its output can outlive
+        // it. Keep the SIGKILL timer armed and only resolve once the group is gone.
+        const pgid = child.pid;
+        let hardKillSentAt: number | null = null;
+        const waitForGroupExit = () => {
+          if (!isProcessGroupAlive(pgid)) {
+            clearTimers();
+            finalize(code);
+            return;
+          }
+          if (hardKillSent && hardKillSentAt === null) {
+            hardKillSentAt = Date.now();
+          }
+          // SIGKILL was delivered; give reaping a moment, then stop waiting so a
+          // zombie that this process cannot reap never hangs the adapter.
+          if (hardKillSentAt !== null && Date.now() - hardKillSentAt >= 1_000) {
+            clearTimers();
+            finalize(code);
+            return;
+          }
+          setTimeout(waitForGroupExit, 10);
+        };
+        waitForGroupExit();
       });
     });
   }

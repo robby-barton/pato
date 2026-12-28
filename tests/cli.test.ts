@@ -243,7 +243,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     // 1. plan
     const planIo = createIoCapture();
-    const planCode = await runCli(["plan", "Add hello file", "--base", "main"], {
+    const planCode = await runCli(["plan", "Add hello file", "--base", "main", "--foreground"], {
       cwd: repoRoot,
       globalConfigPath,
       adapters,
@@ -682,7 +682,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     const io = createIoCapture();
     const code = await runCli(
-      ["plan", "Nested plan", "--base", "main", "--spec", "notes.md"],
+      ["plan", "Nested plan", "--base", "main", "--spec", "notes.md", "--foreground"],
       {
         cwd: nestedDir,
         adapters,
@@ -1011,7 +1011,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     try {
       const firstIo = createIoCapture();
       expect(
-        await runCli(["plan", "Same prompt", "--base", "main"], {
+        await runCli(["plan", "Same prompt", "--base", "main", "--foreground"], {
           cwd: repoRoot,
           adapters,
           stdout: firstIo.stdout,
@@ -1024,7 +1024,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
       const secondIo = createIoCapture();
       expect(
-        await runCli(["plan", "Same prompt", "--base", "main"], {
+        await runCli(["plan", "Same prompt", "--base", "main", "--foreground"], {
           cwd: repoRoot,
           adapters,
           stdout: secondIo.stdout,
@@ -1317,7 +1317,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     // plan
     const planIo = createIoCapture();
-    const planCode = await runCli(["plan", "Env config plan", "--base", "main"], {
+    const planCode = await runCli(["plan", "Env config plan", "--base", "main", "--foreground"], {
       cwd: repoRoot,
       adapters,
       stdout: planIo.stdout,
