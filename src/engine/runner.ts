@@ -167,11 +167,13 @@ export function createInitialState(
     tasks[task.id] = createInitialTaskState(task.repo ?? "default");
   }
   const stage: RunStage =
-    status === "awaiting_approval"
-      ? "awaiting_approval"
-      : status === "running"
-        ? "executing"
-        : "done";
+    status === "planning"
+      ? "planning"
+      : status === "awaiting_approval"
+        ? "awaiting_approval"
+        : status === "running"
+          ? "executing"
+          : "done";
   return {
     run_id: tasksFile.run_id,
     ...(tasksFile.repo_root !== undefined ? { repo_root: tasksFile.repo_root } : {}),

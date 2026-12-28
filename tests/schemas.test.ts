@@ -3,9 +3,13 @@ import {
   E2eGatesStateSchema,
   E2eGateResultSchema,
   RepoE2eGatesStateSchema,
+  RunStateSchema,
+  RunStatusSchema,
   StateFileSchema,
   type RepoE2eGatesState,
+  type TasksFile,
 } from "../src/schemas.ts";
+import { createInitialState } from "../src/engine/runner.ts";
 
 const baseState = {
   run_id: "run-1",
@@ -162,5 +166,98 @@ describe("StateFileSchema", () => {
         merge_commits: { api: "" },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("RunStatusSchema planning lifecycle", () => {
+  test("accepts planning and planning_failed alongside existing statuses", () => {
+    for (const status of [
+      "planning",
+      "planning_failed",
+      "awaiting_approval",
+      "running",
+      "completed",
+      "partial_failure",
+      "aborted",
+    ]) {
+      expect(RunStatusSchema.safeParse(status).success).toBe(true);
+    }
+  });
+
+  test("rejects unknown statuses", () => {
+    expect(RunStatusSchema.safeParse("unknown").success).toBe(false);
+  });
+});
+
+describe("StateFileSchema planning fields", () => {
+  test("accepts planning status with planning_error and plan_log strings", () => {
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      status: "planning_failed",
+      planning_error: "planner failed to produce JSON",
+      plan_log: "/tmp/runs/run-1/planner.log",
+    });
+    expect(parsed.status).toBe("planning_failed");
+    expect(parsed.planning_error).toBe("planner failed to produce JSON");
+    expect(parsed.plan_log).toBe("/tmp/runs/run-1/planner.log");
+  });
+
+  test("accepts planning status with null planning fields", () => {
+    const parsed = RunStateSchema.parse({
+      ...baseState,
+      status: "planning",
+      planning_error: null,
+      plan_log: null,
+    });
+    expect(parsed.status).toBe("planning");
+    expect(parsed.planning_error).toBeNull();
+    expect(parsed.plan_log).toBeNull();
+  });
+
+  test("legacy state files without planning fields still parse", () => {
+    const parsed = RunStateSchema.parse({ ...baseState });
+    expect(parsed.status).toBe("completed");
+    expect(parsed.planning_error).toBeUndefined();
+    expect(parsed.plan_log).toBeUndefined();
+  });
+});
+
+describe("createInitialState planning stage mapping", () => {
+  const tasksFile: TasksFile = {
+    run_id: "run-plan",
+    base_branch: "main",
+    feature_branch: "loom/run-plan",
+    tasks: [
+      {
+        id: "t1",
+        title: "Task 1",
+        depends_on: [],
+        files: [],
+        instructions: "Do the thing",
+        acceptance_criteria: [],
+        repo: "default",
+      },
+    ],
+  };
+
+  test("maps planning to stage planning", () => {
+    const state = createInitialState(tasksFile, "planning", 1234);
+    expect(state.status).toBe("planning");
+    expect(state.stage).toBe("planning");
+    expect(state.pid).toBe(1234);
+  });
+
+  test("maps planning_failed to stage done", () => {
+    const state = createInitialState(tasksFile, "planning_failed", null);
+    expect(state.status).toBe("planning_failed");
+    expect(state.stage).toBe("done");
+  });
+
+  test("preserves existing stage mapping", () => {
+    expect(createInitialState(tasksFile, "awaiting_approval").stage).toBe("awaiting_approval");
+    expect(createInitialState(tasksFile, "running").stage).toBe("executing");
+    expect(createInitialState(tasksFile, "completed").stage).toBe("done");
+    expect(createInitialState(tasksFile, "partial_failure").stage).toBe("done");
+    expect(createInitialState(tasksFile, "aborted").stage).toBe("done");
   });
 });
