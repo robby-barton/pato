@@ -261,11 +261,20 @@ describe("resolveRunId", () => {
   });
 
   describe("ambiguity", () => {
+    // run-a and run-b share the first 7 chars ("abcdef1") and diverge at char 8,
+    // so their displayed short IDs must extend to 8 chars ("abcdef12" / "abcdef13").
     const ambiguousHashes = new Map([
-      ["run-a", fakeHash("abcd1111")],
-      ["run-b", fakeHash("abcd2222")],
+      ["run-a", fakeHash("abcdef12")],
+      ["run-b", fakeHash("abcdef13")],
       ["run-c", fakeHash("beef0000")],
     ]);
+
+    /** Returns the table row whose short ID column starts with `shortId`. */
+    function rowFor(message: string, shortId: string): string {
+      const row = message.split("\n").find((line) => line.startsWith(`  ${shortId}  `));
+      expect(row).toBeDefined();
+      return row ?? "";
+    }
     const candidates = new Map<string, RunIdCandidateInfo>([
       ["run-a", { run_id: "run-a", status: "merged", started_at: "2026-12-28T18:23:09.000Z" }],
       ["run-b", { run_id: "run-b", status: "running", started_at: "2026-07-04T16:00:00.000Z" }],
@@ -292,17 +301,23 @@ describe("resolveRunId", () => {
       const message = error.message;
 
       expect(message).toContain('"abcd"');
-      // Both collide at 4 chars and diverge at char 5; the displayed short IDs extend to 7.
-      expect(message).toContain("abcd111");
-      expect(message).toContain("abcd222");
       expect(message).not.toContain("beef000");
-      expect(message).toContain("merged");
-      expect(message).toContain("running");
-      // 18:23:09 UTC is 13:23:09 EST; 16:00 UTC on July 4 is 12:00 EDT.
-      expect(message).toContain("2026-12-28 13:23:09 EST");
-      expect(message).toContain("2026-07-04 12:00:00 EDT");
-      expect(message).toContain("run-a");
-      expect(message).toContain("run-b");
+
+      // Both collide through 7 chars, so the displayed short IDs extend to 8 chars.
+      const rowA = rowFor(message, "abcdef12");
+      const rowB = rowFor(message, "abcdef13");
+
+      // run-a: merged, 18:23:09 UTC is 13:23:09 EST.
+      expect(rowA).toContain("merged");
+      expect(rowA).toContain("2026-12-28 13:23:09 EST");
+      expect(rowA).toContain("run-a");
+      expect(rowA.endsWith("  run-a")).toBe(true);
+
+      // run-b: running, 16:00 UTC on July 4 is 12:00 EDT.
+      expect(rowB).toContain("running");
+      expect(rowB).toContain("2026-07-04 12:00:00 EDT");
+      expect(rowB).toContain("run-b");
+      expect(rowB.endsWith("  run-b")).toBe(true);
     });
 
     test("uses the system local time zone when timeZone is omitted", () => {
@@ -314,15 +329,25 @@ describe("resolveRunId", () => {
           }),
         "AMBIGUOUS",
       );
-      expect(error.message).toContain("2026-12-28");
-      expect(error.message).toContain("run-a");
+      // Expected local rendering is derived from the Date getters (system local zone),
+      // independent of formatLocalTimestamp, so this passes under any TZ.
+      const started = new Date("2026-12-28T18:23:09.000Z");
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const localDate = `${started.getFullYear()}-${pad(started.getMonth() + 1)}-${pad(started.getDate())}`;
+      const localTime = `${pad(started.getHours())}:${pad(started.getMinutes())}:${pad(started.getSeconds())}`;
+      const row = rowFor(error.message, "abcdef12");
+      expect(row).toContain(`${localDate} ${localTime}`);
+      expect(row).toContain("run-a");
     });
 
     test("respects minShortLength for displayed short IDs", () => {
       const error = expectRunIdError(
         () =>
           resolveRunId("abcd", ["run-a", "run-b"], {
-            hashLookup: ambiguousHashes,
+            hashLookup: new Map([
+              ["run-a", fakeHash("abcd1111")],
+              ["run-b", fakeHash("abcd2222")],
+            ]),
             minShortLength: 4,
           }),
         "AMBIGUOUS",
