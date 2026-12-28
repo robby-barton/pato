@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,6 +25,7 @@ import {
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
 import { runGit } from "../src/engine/git.ts";
+import { runPlanner } from "../src/engine/planner.ts";
 import {
   Semaphore,
   createInitialState,
@@ -36,6 +38,7 @@ import {
   ReviewerOutputSchema,
   type LoomConfig,
   type TasksFile,
+  type ThinkingLevel,
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
@@ -750,6 +753,307 @@ describe("PiAdapter", () => {
     expect(extractAssistantTextFromPiJsonl(deltaStream)).toBe(
       '{"approved": true, "issues": []}',
     );
+  });
+});
+
+describe("per-role thinking level pass-through", () => {
+  test("buildPiArgs emits --thinking <level> only when thinking is set", () => {
+    const base: AgentRunOptions = {
+      cwd: "/tmp",
+      model: "test-model",
+      tools: ["read"],
+      systemPrompt: "",
+      prompt: "go",
+      maxTurns: 5,
+      idleTimeoutSec: 10,
+      logPath: "/tmp/out.jsonl",
+    };
+
+    const withThinking = buildPiArgs({ ...base, thinking: "xhigh" });
+    const idx = withThinking.indexOf("--thinking");
+    expect(idx).toBeGreaterThan(-1);
+    expect(withThinking[idx + 1]).toBe("xhigh");
+
+    const withoutThinking = buildPiArgs({ ...base, thinking: undefined });
+    expect(withoutThinking).not.toContain("--thinking");
+    expect(buildPiArgs(base)).not.toContain("--thinking");
+  });
+
+  test("PiAdapter.run spawns the pi executable with --thinking <level> when set and omits it when unset", async () => {
+    const dir = makeTempDir("loom-pi-thinking-");
+    const argvFile = join(dir, "argv.txt");
+    const fakePi = join(dir, "fake-pi.sh");
+    writeFileSync(
+      fakePi,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvFile}"\n`,
+      "utf-8",
+    );
+    chmodSync(fakePi, 0o755);
+
+    const adapter = new PiAdapter({ executable: fakePi });
+    const runWith = (thinking: ThinkingLevel | undefined) =>
+      adapter.run({
+        cwd: dir,
+        model: "test-model",
+        tools: ["read"],
+        systemPrompt: "review",
+        prompt: "diff",
+        maxTurns: 5,
+        idleTimeoutSec: 10,
+        logPath: join(dir, "logs", "t1.builder.1.jsonl"),
+        thinking,
+      });
+
+    const setResult = await runWith("high");
+    expect(setResult.exitCode).toBe(0);
+    const setArgs = readFileSync(argvFile, "utf-8").split("\n");
+    const setIdx = setArgs.indexOf("--thinking");
+    expect(setIdx).toBeGreaterThan(-1);
+    expect(setArgs[setIdx + 1]).toBe("high");
+
+    const unsetResult = await runWith(undefined);
+    expect(unsetResult.exitCode).toBe(0);
+    const unsetArgs = readFileSync(argvFile, "utf-8").split("\n");
+    expect(unsetArgs).not.toContain("--thinking");
+    expect(unsetArgs).toContain("--model");
+  });
+
+  test("runOrchestrator forwards configured builder, reviewer, and investigator thinking levels to adapters", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const calls: Array<{ role: string; thinking: ThinkingLevel | undefined }> = [];
+    let reviewCalls = 0;
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        calls.push({ role, thinking: opts.thinking });
+        if (role === "builder") {
+          writeFileSync(join(opts.cwd, "greet.txt"), "hello\n", "utf-8");
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewCalls++;
+          // Reject once so the investigator is consulted, then approve.
+          return {
+            rawOutput: JSON.stringify(
+              reviewCalls === 1
+                ? { approved: false, issues: ["needs work"] }
+                : { approved: true, issues: [] },
+            ),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        if (role === "investigator") {
+          return {
+            rawOutput: JSON.stringify({
+              action: "steer",
+              root_cause: "missing detail",
+              guidance: "add detail",
+            }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 0 });
+    config.roles.builder.thinking = "high";
+    config.roles.reviewer.thinking = "low";
+    config.roles.investigator.thinking = "medium";
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+    expect(state.status).toBe("completed");
+
+    const thinkingFor = (role: string) =>
+      calls.filter((c) => c.role === role).map((c) => c.thinking);
+    expect(thinkingFor("builder").length).toBeGreaterThan(0);
+    expect(thinkingFor("builder").every((t) => t === "high")).toBe(true);
+    expect(thinkingFor("reviewer")).toEqual(["low", "low"]);
+    expect(thinkingFor("investigator")).toEqual(["medium"]);
+  });
+
+  test("runOrchestrator passes undefined thinking to adapters when no role thinking is configured", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const seen: Array<{ role: string; thinking: ThinkingLevel | undefined }> = [];
+    let reviewCalls = 0;
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        seen.push({ role, thinking: opts.thinking });
+        if (role === "builder") {
+          writeFileSync(join(opts.cwd, "greet.txt"), "hello\n", "utf-8");
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewCalls++;
+          // Reject once so the investigator is escalated, then approve.
+          return {
+            rawOutput: JSON.stringify(
+              reviewCalls === 1
+                ? { approved: false, issues: ["needs work"] }
+                : { approved: true, issues: [] },
+            ),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        if (role === "investigator") {
+          return {
+            rawOutput: JSON.stringify({
+              action: "steer",
+              root_cause: "missing detail",
+              guidance: "add detail",
+            }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 0 });
+    expect(config.roles.builder.thinking).toBeUndefined();
+    expect(config.roles.reviewer.thinking).toBeUndefined();
+    expect(config.roles.investigator.thinking).toBeUndefined();
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+    expect(state.status).toBe("completed");
+    expect(seen.map((c) => c.role)).toEqual([
+      "builder",
+      "reviewer",
+      "investigator",
+      "builder",
+      "reviewer",
+    ]);
+    for (const call of seen) {
+      expect(call.thinking).toBeUndefined();
+    }
+  });
+
+  test("runPlanner forwards the configured planner thinking level to the adapter, and undefined when omitted", async () => {
+    const plannerOutput = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+
+    const runPlannerWith = async (plannerRoleYaml: string) => {
+      const { base, repoRoot } = await initTempRepo();
+      // Use a fresh run directory per call so each planner starts from "planning".
+      const runDir = join(base, "run");
+      mkdirSync(runDir, { recursive: true });
+      const globalConfigPath = join(base, "global-config.yaml");
+      // `defaults.harness` routes every role to the mock adapter registered below.
+      writeFileSync(
+        globalConfigPath,
+        ["defaults:", "  harness: mock", plannerRoleYaml].join("\n") + "\n",
+        "utf-8",
+      );
+
+      const seen: Array<{ role: string; thinking: ThinkingLevel | undefined }> = [];
+      const mockAdapter: AgentAdapter = {
+        name: "mock",
+        async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+          seen.push({ role: "planner", thinking: opts.thinking });
+          return {
+            rawOutput: JSON.stringify(plannerOutput),
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+      };
+
+      await runPlanner({
+        runDir,
+        runId: "20261227-120000-test",
+        spec: "# Spec\nAdd greeting.\n",
+        repos: {
+          default: {
+            path: repoRoot,
+            base_branch: "main",
+            feature_branch: "feat/20261227-120000-test",
+          },
+        },
+        isSingleRepo: true,
+        globalConfigPath,
+        gatesConfigPath: join(base, "missing-gates.yaml"),
+        adapters: new AdapterRegistry([mockAdapter]),
+        log: () => {},
+        warn: () => {},
+      });
+      return seen;
+    };
+
+    const configured = await runPlannerWith(
+      ["roles:", "  planner:", "    thinking: medium"].join("\n"),
+    );
+    expect(configured).toHaveLength(1);
+    expect(configured[0]?.thinking).toBe("medium");
+
+    const omitted = await runPlannerWith("");
+    expect(omitted).toHaveLength(1);
+    expect(omitted[0]?.thinking).toBeUndefined();
   });
 });
 

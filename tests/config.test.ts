@@ -1170,3 +1170,273 @@ describe("N-repo schema validation", () => {
     expect(RunStateSchema.parse(baseState).repos).toBeUndefined();
   });
 });
+
+describe("per-role thinking config", () => {
+  const ROLE_KEYS = ["planner", "builder", "investigator", "reviewer"] as const;
+
+  let tempDir: string;
+  let globalConfigPath: string;
+  let repoRoot: string;
+  let gatesPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "loom-thinking-config-test-"));
+    globalConfigPath = join(tempDir, "global-config.yaml");
+    repoRoot = join(tempDir, "repo");
+    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    gatesPath = join(repoRoot, ".loom", "gates.yaml");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeGlobal(contents: string) {
+    writeFileSync(globalConfigPath, contents, "utf-8");
+  }
+
+  function writeGates(contents: string) {
+    writeFileSync(gatesPath, contents, "utf-8");
+  }
+
+  test("parses all six valid thinking levels per role and leaves omitted roles undefined", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: off
+  builder:
+    thinking: minimal
+  reviewer:
+    thinking: xhigh
+`);
+    const config = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+    expect(config.roles.planner.thinking).toBe("off");
+    expect(config.roles.builder.thinking).toBe("minimal");
+    expect(config.roles.reviewer.thinking).toBe("xhigh");
+    expect(config.roles.investigator.thinking).toBeUndefined();
+
+    const levels = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+    for (const level of levels) {
+      writeGlobal(`
+roles:
+  planner:
+    thinking: ${level}
+`);
+      const parsed = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+      expect(parsed.roles.planner.thinking).toBe(level);
+    }
+  });
+
+  test("rejects an invalid thinking level in global config with a Zod validation error", () => {
+    writeGlobal(`
+roles:
+  builder:
+    thinking: extreme
+`);
+    expect(() => loadConfig({ globalConfigPath, repoRoot, warn: () => {} })).toThrow(
+      /Invalid global config .*roles\.builder\.thinking/,
+    );
+  });
+
+  test("rejects an invalid thinking level in repo-local gates.yaml with a Zod validation error", () => {
+    writeGates(`
+roles:
+  reviewer:
+    thinking: max
+`);
+    expect(() => loadConfig({ globalConfigPath, repoRoot, warn: () => {} })).toThrow(
+      /Invalid repo gates config .*roles\.reviewer\.thinking/,
+    );
+  });
+
+  test("repo-local thinking overrides a role's global thinking while preserving other roles (loadConfig)", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+  builder:
+    thinking: medium
+  reviewer:
+    thinking: low
+`);
+    writeGates(`
+roles:
+  builder:
+    thinking: xhigh
+`);
+    const config = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+    expect(config.roles.builder.thinking).toBe("xhigh");
+    expect(config.roles.planner.thinking).toBe("high");
+    expect(config.roles.reviewer.thinking).toBe("low");
+    expect(config.roles.investigator.thinking).toBeUndefined();
+  });
+
+  test("repo-local thinking overrides a role's base thinking while preserving other roles (resolveRepoConfig)", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+  builder:
+    thinking: medium
+  reviewer:
+    thinking: low
+`);
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    writeGates(`
+roles:
+  builder:
+    thinking: xhigh
+`);
+    const resolved = resolveRepoConfig(baseConfig, repoRoot, { warn: () => {} });
+    expect(resolved.roles.builder.thinking).toBe("xhigh");
+    expect(resolved.roles.planner.thinking).toBe("high");
+    expect(resolved.roles.reviewer.thinking).toBe("low");
+    expect(resolved.roles.investigator.thinking).toBeUndefined();
+    // Base config is not mutated
+    expect(baseConfig.roles.builder.thinking).toBe("medium");
+  });
+
+  test("cliOverrides.thinking overrides global and repo-local per-role thinking in loadConfig", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+  builder:
+    thinking: medium
+`);
+    writeGates(`
+roles:
+  builder:
+    thinking: low
+`);
+    const config = loadConfig({
+      globalConfigPath,
+      repoRoot,
+      warn: () => {},
+      cliOverrides: { thinking: "minimal" },
+    });
+    for (const role of ROLE_KEYS) {
+      expect(config.roles[role].thinking).toBe("minimal");
+    }
+  });
+
+  test("omitted cliOverrides.thinking leaves global and repo-local per-role values intact in loadConfig", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+`);
+    writeGates(`
+roles:
+  builder:
+    thinking: low
+`);
+    const config = loadConfig({
+      globalConfigPath,
+      repoRoot,
+      warn: () => {},
+      cliOverrides: { maxAgents: 3 },
+    });
+    expect(config.roles.planner.thinking).toBe("high");
+    expect(config.roles.builder.thinking).toBe("low");
+    expect(config.roles.reviewer.thinking).toBeUndefined();
+  });
+
+  test("cliOverrides.thinking overrides base and repo-local per-role thinking in resolveRepoConfig", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+  builder:
+    thinking: medium
+`);
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    writeGates(`
+roles:
+  builder:
+    thinking: low
+`);
+    const resolved = resolveRepoConfig(baseConfig, repoRoot, {
+      warn: () => {},
+      cliOverrides: { thinking: "xhigh" },
+    });
+    for (const role of ROLE_KEYS) {
+      expect(resolved.roles[role].thinking).toBe("xhigh");
+    }
+  });
+
+  test("cliOverrides.thinking applies when the repo gates file is missing", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+`);
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const missingRepo = join(tempDir, "missing-repo");
+    mkdirSync(missingRepo, { recursive: true });
+
+    const cleared = resolveRepoConfig(baseConfig, missingRepo, {
+      warn: () => {},
+      cliOverrides: { thinking: "low" },
+    });
+    for (const role of ROLE_KEYS) {
+      expect(cleared.roles[role].thinking).toBe("low");
+    }
+    expect(baseConfig.roles.planner.thinking).toBe("high");
+
+    const inherited = resolveRepoConfig(baseConfig, missingRepo, {
+      warn: () => {},
+      inheritBaseGatesIfMissing: true,
+      cliOverrides: { thinking: "low" },
+    });
+    for (const role of ROLE_KEYS) {
+      expect(inherited.roles[role].thinking).toBe("low");
+    }
+  });
+
+  test("missing gates file without CLI thinking returns base roles unchanged", () => {
+    writeGlobal(`
+roles:
+  planner:
+    thinking: high
+`);
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const missingRepo = join(tempDir, "missing-repo");
+    mkdirSync(missingRepo, { recursive: true });
+    const inherited = resolveRepoConfig(baseConfig, missingRepo, {
+      warn: () => {},
+      inheritBaseGatesIfMissing: true,
+    });
+    expect(inherited.roles).toBe(baseConfig.roles);
+    expect(inherited.roles.planner.thinking).toBe("high");
+  });
+
+  test("CLI thinking override keeps per-role inherited-default tracking intact", () => {
+    writeGlobal(`
+defaults:
+  max_turns: 30
+`);
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const missingRepo = join(tempDir, "missing-repo");
+    mkdirSync(missingRepo, { recursive: true });
+
+    // Apply CLI thinking on a missing gates file, then resolve a repo whose
+    // gates change defaults.max_turns. Inherited role max_turns should follow.
+    const withCli = resolveRepoConfig(baseConfig, missingRepo, {
+      warn: () => {},
+      inheritBaseGatesIfMissing: true,
+      cliOverrides: { thinking: "medium" },
+    });
+    const repoWithDefaults = join(tempDir, "defaults-repo");
+    mkdirSync(join(repoWithDefaults, ".loom"), { recursive: true });
+    writeFileSync(
+      join(repoWithDefaults, ".loom", "gates.yaml"),
+      "defaults:\n  max_turns: 40\n",
+      "utf-8",
+    );
+    const resolved = resolveRepoConfig(withCli, repoWithDefaults, { warn: () => {} });
+    // builder has no built-in max_turns, so it inherits defaults.max_turns
+    expect(resolved.roles.builder.max_turns).toBe(40);
+    expect(resolved.roles.builder.thinking).toBe("medium");
+  });
+});

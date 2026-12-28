@@ -872,6 +872,7 @@ export async function runOrchestrator(
             prompt: invPrompt,
             maxTurns: taskConfig.roles.investigator.max_turns,
             idleTimeoutSec: taskConfig.roles.investigator.idle_timeout_sec,
+            thinking: taskConfig.roles.investigator.thinking,
             logPath: invLogPath,
           }),
         );
@@ -1034,6 +1035,7 @@ export async function runOrchestrator(
           prompt: builderPrompt,
           maxTurns: taskConfig.roles.builder.max_turns,
           idleTimeoutSec: taskConfig.roles.builder.idle_timeout_sec,
+          thinking: taskConfig.roles.builder.thinking,
           logPath: builderLogPath,
         }),
       );
@@ -1104,6 +1106,7 @@ export async function runOrchestrator(
           prompt: reviewPrompt,
           maxTurns: taskConfig.roles.reviewer.max_turns,
           idleTimeoutSec: taskConfig.roles.reviewer.idle_timeout_sec,
+          thinking: taskConfig.roles.reviewer.thinking,
           logPath: reviewLogPath,
         }),
       );

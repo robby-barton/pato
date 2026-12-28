@@ -12,6 +12,7 @@ import {
   type GlobalConfigInput,
   type LoomConfig,
   type RepoGatesConfig,
+  type ThinkingLevel,
   type WorkspaceRepos,
   type WorkspacesConfig,
 } from "./schemas.ts";
@@ -19,6 +20,8 @@ import {
 export interface CliConfigOverrides {
   maxAgents?: number;
   maxGates?: number;
+  /** Thinking level applied to every role; overrides global and repo-local per-role values */
+  thinking?: ThinkingLevel;
 }
 
 export interface LoadConfigOptions {
@@ -470,14 +473,20 @@ export function loadConfig(options: LoadConfigOptions = {}): LoomConfig {
     idle_timeout_sec: role.idle_timeout_sec ?? defaults.idle_timeout_sec,
   });
 
+  // CLI thinking override has highest precedence: built-in -> global -> repo-local -> CLI
+  const withCliThinking = (role: Record<string, unknown>) =>
+    options.cliOverrides?.thinking !== undefined
+      ? { ...role, thinking: options.cliOverrides.thinking }
+      : role;
+
   const candidate = {
     engine,
     defaults,
     roles: {
-      planner: withRoleFallbacks(mergedPlanner),
-      builder: withRoleFallbacks(mergedBuilder),
-      investigator: withRoleFallbacks(mergedInvestigator),
-      reviewer: withRoleFallbacks(mergedReviewer),
+      planner: withRoleFallbacks(withCliThinking(mergedPlanner)),
+      builder: withRoleFallbacks(withCliThinking(mergedBuilder)),
+      investigator: withRoleFallbacks(withCliThinking(mergedInvestigator)),
+      reviewer: withRoleFallbacks(withCliThinking(mergedReviewer)),
     },
     worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
     gates: repoInput.gates
@@ -541,9 +550,38 @@ function applyRoleFallbacks(
 }
 
 /**
+ * Returns a copy of `config` with `thinking` set on every role. New role objects
+ * carry over the inheritance metadata of the originals so later resolutions still
+ * know which fields were inherited from `defaults`.
+ */
+function applyThinkingOverrideToConfig(
+  config: LoomConfig,
+  thinking: ThinkingLevel,
+): LoomConfig {
+  const roles: Record<RoleName, Record<string, unknown>> = {
+    planner: {},
+    builder: {},
+    investigator: {},
+    reviewer: {},
+  };
+  for (const roleName of ROLE_NAMES) {
+    const originalRole = config.roles[roleName];
+    const inherited = getInheritedFieldsForRole(
+      originalRole as Record<string, unknown>,
+      config.defaults,
+    );
+    const nextRole = { ...originalRole, thinking };
+    roles[roleName] = nextRole;
+    roleFieldInheritance.set(nextRole, new Set(inherited));
+  }
+  return { ...config, roles: roles as LoomConfig["roles"] };
+}
+
+/**
  * Resolves configuration for a single target repository on top of an already
  * resolved base config:
  * baseConfig -> repo-local (.loom/gates.yaml) -> CLI overrides.
+ * Per-role `thinking` follows the same order: baseConfig -> repo-local -> cliOverrides.thinking.
  *
  * - Preserves baseConfig settings (e.g. engine.worktree_root, workspaces) unless
  *   overridden by the repo's gates file or CLI overrides.
@@ -562,17 +600,23 @@ export function resolveRepoConfig(
     options.warn?.(
       `Repo gates config not found at ${gatesPath}; defaulting to empty gates.`,
     );
+    const cliThinking = options.cliOverrides?.thinking;
     if (options.inheritBaseGatesIfMissing) {
-      return baseConfig;
+      return cliThinking !== undefined
+        ? applyThinkingOverrideToConfig(baseConfig, cliThinking)
+        : baseConfig;
     }
     // Shallow copy keeps the original role object references, so per-role
     // inheritance metadata remains available for subsequent resolutions.
-    return {
+    const cleared = {
       ...baseConfig,
       worktree_setup: [],
       gates: {},
       e2e_gates: [],
     };
+    return cliThinking !== undefined
+      ? applyThinkingOverrideToConfig(cleared, cliThinking)
+      : cleared;
   }
 
   const repoInput = loadRepoGatesFile(gatesPath, () => {});
@@ -625,6 +669,10 @@ export function resolveRepoConfig(
     }
 
     const merged = deepMerge(adjusted, repoRoleOverride);
+    // CLI thinking override is applied last so it beats baseConfig and repo-local values
+    if (options.cliOverrides?.thinking !== undefined) {
+      merged.thinking = options.cliOverrides.thinking;
+    }
     mergedRoles[roleName] = applyRoleFallbacks(merged, defaults);
   }
 

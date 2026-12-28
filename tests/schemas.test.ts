@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BaseRoleConfigSchema,
   E2eGatesStateSchema,
+  GlobalConfigInputSchema,
+  PartialBaseRoleConfigSchema,
+  RepoGatesConfigSchema,
+  ResolvedConfigSchema,
+  ThinkingLevelSchema,
   E2eGateResultSchema,
   RepoE2eGatesStateSchema,
   RunStateSchema,
@@ -8,6 +14,7 @@ import {
   StateFileSchema,
   type RepoE2eGatesState,
   type TasksFile,
+  type ThinkingLevel,
 } from "../src/schemas.ts";
 import { createInitialState } from "../src/engine/runner.ts";
 
@@ -259,5 +266,111 @@ describe("createInitialState planning stage mapping", () => {
     expect(createInitialState(tasksFile, "completed").stage).toBe("done");
     expect(createInitialState(tasksFile, "partial_failure").stage).toBe("done");
     expect(createInitialState(tasksFile, "aborted").stage).toBe("done");
+  });
+});
+
+describe("ThinkingLevelSchema", () => {
+  test("accepts the six supported thinking levels", () => {
+    for (const level of ["off", "minimal", "low", "medium", "high", "xhigh"]) {
+      expect(ThinkingLevelSchema.parse(level)).toBe(level as ThinkingLevel);
+    }
+  });
+
+  test("rejects unknown strings, including max", () => {
+    expect(ThinkingLevelSchema.safeParse("max").success).toBe(false);
+    expect(ThinkingLevelSchema.safeParse("extreme").success).toBe(false);
+    expect(ThinkingLevelSchema.safeParse("").success).toBe(false);
+    expect(ThinkingLevelSchema.safeParse("HIGH").success).toBe(false);
+  });
+});
+
+describe("per-role thinking config", () => {
+  const roleBase = {
+    harness: "pi",
+    model: "m",
+    tools: [],
+    max_turns: 1,
+    idle_timeout_sec: 1,
+  };
+  const resolvedBase = {
+    engine: {
+      max_concurrent_agents: 1,
+      max_concurrent_gates: 1,
+      worktree_root: "/tmp/wt",
+    },
+    defaults: {
+      harness: "pi",
+      max_turns: 1,
+      idle_timeout_sec: 1,
+      context_files: [],
+    },
+    worktree_setup: [],
+    gates: {},
+    e2e_gates: [],
+  };
+  const resolvedRole = { ...roleBase, mcp_tools: [] };
+  const roles = {
+    planner: resolvedRole,
+    builder: { ...resolvedRole, max_retries: 0 },
+    investigator: { ...resolvedRole, max_steered_attempts: 0 },
+    reviewer: resolvedRole,
+  };
+
+  test("BaseRoleConfigSchema accepts an optional thinking level and tolerates omission", () => {
+    expect(BaseRoleConfigSchema.parse(roleBase).thinking).toBeUndefined();
+    expect(BaseRoleConfigSchema.parse({ ...roleBase, thinking: "high" }).thinking).toBe("high");
+    expect(BaseRoleConfigSchema.safeParse({ ...roleBase, thinking: "bogus" }).success).toBe(false);
+  });
+
+  test("PartialBaseRoleConfigSchema accepts and rejects thinking", () => {
+    expect(PartialBaseRoleConfigSchema.parse({ thinking: "low" }).thinking).toBe("low");
+    expect(PartialBaseRoleConfigSchema.safeParse({ thinking: "bogus" }).success).toBe(false);
+  });
+
+  test("GlobalConfigInputSchema accepts per-role thinking for all roles", () => {
+    const parsed = GlobalConfigInputSchema.parse({
+      roles: {
+        planner: { thinking: "high" },
+        builder: { thinking: "medium" },
+        investigator: { thinking: "low" },
+        reviewer: { thinking: "off" },
+      },
+    });
+    expect(parsed.roles?.planner?.thinking).toBe("high");
+    expect(parsed.roles?.builder?.thinking).toBe("medium");
+    expect(parsed.roles?.investigator?.thinking).toBe("low");
+    expect(parsed.roles?.reviewer?.thinking).toBe("off");
+    expect(
+      GlobalConfigInputSchema.safeParse({ roles: { builder: { thinking: "nope" } } }).success,
+    ).toBe(false);
+  });
+
+  test("RepoGatesConfigSchema accepts per-role thinking and rejects invalid values", () => {
+    expect(
+      RepoGatesConfigSchema.parse({ roles: { reviewer: { thinking: "xhigh" } } }).roles?.reviewer
+        ?.thinking,
+    ).toBe("xhigh");
+    expect(
+      RepoGatesConfigSchema.safeParse({ roles: { planner: { thinking: "nope" } } }).success,
+    ).toBe(false);
+  });
+
+  test("ResolvedConfigSchema accepts per-role thinking and omitted values stay undefined", () => {
+    const withThinking = ResolvedConfigSchema.parse({
+      ...resolvedBase,
+      roles: {
+        ...roles,
+        planner: { ...roles.planner, thinking: "minimal" },
+      },
+    });
+    expect(withThinking.roles.planner.thinking).toBe("minimal");
+    expect(withThinking.roles.builder.thinking).toBeUndefined();
+
+    expect(
+      ResolvedConfigSchema.safeParse({
+        ...resolvedBase,
+        roles: { ...roles, builder: { ...roles.builder, thinking: "bogus" } },
+      }).success,
+    ).toBe(false);
   });
 });

@@ -30,6 +30,10 @@ export function buildPiArgs(opts: AgentRunOptions): string[] {
     opts.model,
   ];
 
+  if (opts.thinking !== undefined) {
+    args.push("--thinking", opts.thinking);
+  }
+
   const mcpTools = opts.mcpTools ?? [];
   if (mcpTools.length === 0) {
     args.push("--no-mcp");

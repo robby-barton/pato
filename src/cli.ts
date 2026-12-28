@@ -71,6 +71,7 @@ import {
   type RunStatus,
   type StateFile,
   type TaskStatus,
+  ThinkingLevelSchema,
   type TasksFile,
 } from "./schemas.ts";
 
@@ -125,6 +126,7 @@ const VALUE_FLAGS = new Set([
   "--base",
   "--max-agents",
   "--max-gates",
+  "--thinking",
   "--message",
   "--workspace",
 ]);
@@ -261,6 +263,17 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
       throw new Error(`--max-gates must be a positive integer, got "${maxGatesRaw}"`);
     }
     cliOverrides.maxGates = parsed;
+  }
+
+  const thinkingRaw = flags.get("--thinking");
+  if (typeof thinkingRaw === "string") {
+    const parsed = ThinkingLevelSchema.safeParse(thinkingRaw);
+    if (!parsed.success) {
+      throw new Error(
+        `--thinking must be one of ${ThinkingLevelSchema.options.join(", ")}, got "${thinkingRaw}"`,
+      );
+    }
+    cliOverrides.thinking = parsed.data;
   }
 
   return { positionals, flags, multiFlags, cliOverrides };
@@ -855,6 +868,7 @@ export function getUsageText(): string {
     "Global Options:",
     "  --max-agents <n>   Override engine.max_concurrent_agents",
     "  --max-gates <n>    Override engine.max_concurrent_gates",
+    "  --thinking <level> Override thinking level for all roles (off|minimal|low|medium|high|xhigh)",
     "  -h, --help         Show this help message",
     "",
   ].join("\n");
@@ -872,6 +886,9 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   }
   if (opts.cliOverrides.maxGates !== undefined) {
     daemonArgs.push("--max-gates", String(opts.cliOverrides.maxGates));
+  }
+  if (opts.cliOverrides.thinking !== undefined) {
+    daemonArgs.push("--thinking", opts.cliOverrides.thinking);
   }
 
   const logFd = openSync(daemonLogPath, "a");
@@ -921,6 +938,9 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   }
   if (opts.cliOverrides.maxGates !== undefined) {
     plannerArgs.push("--max-gates", String(opts.cliOverrides.maxGates));
+  }
+  if (opts.cliOverrides.thinking !== undefined) {
+    plannerArgs.push("--thinking", opts.cliOverrides.thinking);
   }
 
   const logFd = openSync(planLogPath, "a");
@@ -1458,6 +1478,7 @@ async function handleReplan(
     prompt: replanPrompt,
     maxTurns: config.roles.planner.max_turns,
     idleTimeoutSec: config.roles.planner.idle_timeout_sec,
+    thinking: config.roles.planner.thinking,
     logPath: join(logsDir, "planner.jsonl"),
   });
 

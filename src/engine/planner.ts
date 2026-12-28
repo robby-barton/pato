@@ -268,6 +268,7 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
       prompt: plannerPrompt,
       maxTurns: config.roles.planner.max_turns,
       idleTimeoutSec: config.roles.planner.idle_timeout_sec,
+      thinking: config.roles.planner.thinking,
       logPath: getPlannerJsonlPath(runDir),
       signal: options.signal,
     });

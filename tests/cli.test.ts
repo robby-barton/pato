@@ -20,11 +20,13 @@ import loomExtension, {
   type PiExtensionAPI,
 } from "../extensions/pi/index.ts";
 import {
+  getUsageText,
   isPidAlive,
   parseCliArgs,
   runCli,
   slugify,
   type SpawnDaemonOptions,
+  type SpawnPlannerOptions,
 } from "../src/cli.ts";
 import {
   AdapterRegistry,
@@ -39,7 +41,12 @@ import {
   runGit,
 } from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
-import type { StateFile, StateFileInput, TasksFile } from "../src/schemas.ts";
+import type {
+  StateFile,
+  StateFileInput,
+  TasksFile,
+  ThinkingLevel,
+} from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
@@ -149,6 +156,280 @@ describe("CLI helpers", () => {
   test("slugify creates clean URL-safe slugs", () => {
     expect(slugify("# Add OAuth 2.0 Login!\nDetails...")).toBe("add-oauth-2-0-login");
     expect(slugify("   ")).toBe("run");
+  });
+
+  test("parseCliArgs parses --thinking <level> and --thinking=<level> into cliOverrides", () => {
+    const spaced = parseCliArgs(["plan", "Add OAuth", "--thinking", "high"]);
+    expect(spaced.positionals).toEqual(["plan", "Add OAuth"]);
+    expect(spaced.cliOverrides).toEqual({ thinking: "high" });
+
+    expect(parseCliArgs(["plan", "Add OAuth", "--thinking=xhigh"]).cliOverrides).toEqual({
+      thinking: "xhigh",
+    });
+    expect(parseCliArgs(["plan", "Add OAuth"]).cliOverrides.thinking).toBeUndefined();
+  });
+
+  test("parseCliArgs accepts every supported --thinking level", () => {
+    const levels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+    for (const level of levels) {
+      expect(parseCliArgs(["replan", "r1", "--thinking", level]).cliOverrides.thinking).toBe(
+        level,
+      );
+    }
+  });
+
+  test("parseCliArgs rejects invalid --thinking values and lists valid levels", () => {
+    expect(() => parseCliArgs(["plan", "x", "--thinking", "max"])).toThrow(
+      '--thinking must be one of off, minimal, low, medium, high, xhigh, got "max"',
+    );
+    expect(() => parseCliArgs(["plan", "x", "--thinking=HIGH"])).toThrow(/--thinking/);
+    expect(() => parseCliArgs(["plan", "x", "--thinking="])).toThrow(/--thinking/);
+  });
+
+  test("parseCliArgs reports a missing --thinking value", () => {
+    expect(() => parseCliArgs(["plan", "x", "--thinking", "--foreground"])).toThrow(
+      /Missing value for flag --thinking/,
+    );
+  });
+
+  test("getUsageText documents --thinking <level> under Global Options", () => {
+    const usage = getUsageText();
+    const globalOptionsIdx = usage.indexOf("Global Options:");
+    const thinkingIdx = usage.indexOf("--thinking <level>");
+    expect(globalOptionsIdx).toBeGreaterThan(-1);
+    expect(thinkingIdx).toBeGreaterThan(globalOptionsIdx);
+    expect(usage).toContain("off|minimal|low|medium|high|xhigh");
+  });
+});
+
+describe("CLI --thinking role propagation", () => {
+  const plannerTasksJson = JSON.stringify({
+    run_id: "ignored",
+    base_branch: "main",
+    feature_branch: "feat/ignored",
+    tasks: [
+      {
+        id: "t1",
+        title: "Write thinking file",
+        depends_on: [],
+        files: ["src/thinking.txt"],
+        instructions: "Write thinking.txt",
+        acceptance_criteria: ["src/thinking.txt exists"],
+      },
+    ],
+  });
+
+  // Records the thinking level the planner adapter receives on every planner call.
+  function createThinkingRecorder(seen: Array<ThinkingLevel | undefined>): AdapterRegistry {
+    return createMockPlannerAdapter((opts) => {
+      if (opts.systemPrompt.includes("senior software architect")) {
+        seen.push(opts.thinking);
+        return {
+          rawOutput: `\`\`\`json\n${plannerTasksJson}\n\`\`\``,
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      throw new Error("unexpected role invocation");
+    });
+  }
+
+  function writeGlobalConfig(lines: string[]): string {
+    const worktreeRoot = createTempDir("loom-cli-thinking-wt-");
+    const globalConfigPath = join(createTempDir("loom-cli-thinking-cfg-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`, ...lines].join("\n"),
+      "utf-8",
+    );
+    return globalConfigPath;
+  }
+
+  test("plan --foreground and replan pass the configured planner thinking level", async () => {
+    const repoRoot = await createTempGitRepo();
+    const globalConfigPath = writeGlobalConfig([
+      "roles:",
+      "  planner:",
+      "    thinking: medium",
+    ]);
+    const seen: Array<ThinkingLevel | undefined> = [];
+    const adapters = createThinkingRecorder(seen);
+
+    const planIo = createIoCapture();
+    const planCode = await runCli(
+      ["plan", "Thinking plan", "--base", "main", "--foreground"],
+      {
+        cwd: repoRoot,
+        globalConfigPath,
+        adapters,
+        stdout: planIo.stdout,
+        stderr: planIo.stderr,
+      },
+    );
+    expect(planCode).toBe(0);
+    expect(seen).toEqual(["medium"]);
+    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+
+    const replanIo = createIoCapture();
+    const replanCode = await runCli(["replan", runId, "Keep it simple"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      adapters,
+      stdout: replanIo.stdout,
+      stderr: replanIo.stderr,
+    });
+    expect(replanCode).toBe(0);
+    expect(seen).toEqual(["medium", "medium"]);
+  });
+
+  test("plan --foreground and replan leave thinking undefined when not configured", async () => {
+    const repoRoot = await createTempGitRepo();
+    const globalConfigPath = writeGlobalConfig([]);
+    const seen: Array<ThinkingLevel | undefined> = [];
+    const adapters = createThinkingRecorder(seen);
+
+    const planIo = createIoCapture();
+    const planCode = await runCli(
+      ["plan", "Default thinking plan", "--base", "main", "--foreground"],
+      {
+        cwd: repoRoot,
+        globalConfigPath,
+        adapters,
+        stdout: planIo.stdout,
+        stderr: planIo.stderr,
+      },
+    );
+    expect(planCode).toBe(0);
+    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+
+    const replanCode = await runCli(["replan", runId, "Keep it simple"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      adapters,
+      stdout: createIoCapture().stdout,
+      stderr: createIoCapture().stderr,
+    });
+    expect(replanCode).toBe(0);
+    expect(seen).toEqual([undefined, undefined]);
+  });
+
+  test("--thinking overrides the configured planner level for plan --foreground and replan", async () => {
+    const repoRoot = await createTempGitRepo();
+    const globalConfigPath = writeGlobalConfig([
+      "roles:",
+      "  planner:",
+      "    thinking: medium",
+    ]);
+    const seen: Array<ThinkingLevel | undefined> = [];
+    const adapters = createThinkingRecorder(seen);
+
+    const planIo = createIoCapture();
+    const planCode = await runCli(
+      ["plan", "Override thinking plan", "--base", "main", "--foreground", "--thinking", "high"],
+      {
+        cwd: repoRoot,
+        globalConfigPath,
+        adapters,
+        stdout: planIo.stdout,
+        stderr: planIo.stderr,
+      },
+    );
+    expect(planCode).toBe(0);
+    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+
+    const replanCode = await runCli(["replan", runId, "Keep it simple", "--thinking=xhigh"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      adapters,
+      stdout: createIoCapture().stdout,
+      stderr: createIoCapture().stderr,
+    });
+    expect(replanCode).toBe(0);
+    expect(seen).toEqual(["high", "xhigh"]);
+  });
+
+  test("plan forwards --thinking to spawnPlanner and approve forwards it to spawnDaemon", async () => {
+    const repoRoot = await createTempGitRepo();
+    const globalConfigPath = writeGlobalConfig([]);
+
+    let plannerOpts: SpawnPlannerOptions | undefined;
+    const planIo = createIoCapture();
+    const planCode = await runCli(
+      ["plan", "Detached thinking plan", "--base", "main", "--thinking", "high"],
+      {
+        cwd: repoRoot,
+        globalConfigPath,
+        stdout: planIo.stdout,
+        stderr: planIo.stderr,
+        spawnPlanner: (opts) => {
+          plannerOpts = opts;
+          return 313131;
+        },
+      },
+    );
+    expect(planCode).toBe(0);
+    expect(plannerOpts?.cliOverrides.thinking).toBe("high");
+    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+
+    // Seed an awaiting_approval run so approve reaches the daemon spawn.
+    const runDir = join(runsDir, runId);
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+          repo_root: repoRoot,
+          tasks: [
+            {
+              id: "t1",
+              title: "Approve thinking task",
+              depends_on: [],
+              files: ["src/approve.txt"],
+              instructions: "Write approve.txt",
+              acceptance_criteria: [],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "pending",
+          attempts: 0,
+          investigated: false,
+          worktree: null,
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+    });
+
+    let daemonOpts: SpawnDaemonOptions | undefined;
+    const approveIo = createIoCapture();
+    const approveCode = await runCli(["approve", runId, "--thinking", "low"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      stdout: approveIo.stdout,
+      stderr: approveIo.stderr,
+      spawnDaemon: (opts) => {
+        daemonOpts = opts;
+        return 323232;
+      },
+    });
+    expect(approveCode).toBe(0);
+    expect(daemonOpts?.cliOverrides.thinking).toBe("low");
   });
 });
 

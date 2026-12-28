@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import type { ThinkingLevel } from "../../schemas.ts";
 
 export interface AgentRunOptions {
   cwd: string;
@@ -10,6 +11,8 @@ export interface AgentRunOptions {
   maxTurns: number;
   idleTimeoutSec: number;
   logPath: string;
+  /** Optional Pi thinking level; when undefined, `--thinking` is omitted. */
+  thinking?: ThinkingLevel;
   /** Optional cancellation signal used to terminate the adapter process group. */
   signal?: AbortSignal;
 }

@@ -43,6 +43,17 @@ export const DefaultsConfigSchema = z.object({
 
 export const PartialDefaultsConfigSchema = DefaultsConfigSchema.partial();
 
+// Per-role thinking levels passed through to Pi's `--thinking <level>` flag.
+// Limited to the six levels in the Loom spec; Pi's help also lists `max`, which is intentionally excluded.
+export const ThinkingLevelSchema = z.enum([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
 export const BaseRoleConfigSchema = z.object({
   harness: z.string().min(1),
   model: z.string().min(1),
@@ -50,6 +61,7 @@ export const BaseRoleConfigSchema = z.object({
   mcp_tools: z.array(z.string()).default([]),
   max_turns: z.number().int().positive(),
   idle_timeout_sec: z.number().int().positive(),
+  thinking: ThinkingLevelSchema.optional(),
 });
 
 export const PartialBaseRoleConfigSchema = BaseRoleConfigSchema.partial();
@@ -123,6 +135,7 @@ export const ResolvedConfigSchema = z.object({
 
 export type EngineConfig = z.infer<typeof EngineConfigSchema>;
 export type DefaultsConfig = z.infer<typeof DefaultsConfigSchema>;
+export type ThinkingLevel = z.infer<typeof ThinkingLevelSchema>;
 export type BaseRoleConfig = z.infer<typeof BaseRoleConfigSchema>;
 export type PlannerRoleConfig = z.infer<typeof PlannerRoleConfigSchema>;
 export type BuilderRoleConfig = z.infer<typeof BuilderRoleConfigSchema>;
