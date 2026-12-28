@@ -226,6 +226,8 @@ export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions)
 export interface BuildReviewerPromptOptions {
   task: Task;
   diff: string;
+  attempt?: number;
+  previousReviewIssues?: string[];
 }
 
 export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string {
@@ -244,6 +246,17 @@ export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string
   sections.push(
     `## Git Diff\n\n\`\`\`diff\n${diff.trim() || "(no changes)"}\n\`\`\``,
   );
+
+  if (
+    options.attempt !== undefined &&
+    options.attempt > 1 &&
+    options.previousReviewIssues &&
+    options.previousReviewIssues.length > 0
+  ) {
+    sections.push(
+      `## Retry Review Scope\n\nThis is retry attempt ${options.attempt}. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.\n\nPreviously reported issues:\n\n${options.previousReviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+  }
 
   sections.push(
     'Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.',

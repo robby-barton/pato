@@ -1014,6 +1014,508 @@ describe("runOrchestrator integration", () => {
     expect(showGreet.stdout.trim()).toBe("hello!");
   });
 
+  test("Reviewer on attempt 1 receives the full review prompt without scoped-review instruction", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          writeFileSync(join(opts.cwd, "greet.txt"), "hello\n", "utf-8");
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 1 });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(reviewerPrompts).toHaveLength(1);
+    expect(reviewerPrompts[0]).toContain("## Git Diff");
+    expect(reviewerPrompts[0]).not.toContain("Retry Review Scope");
+    expect(reviewerPrompts[0]).not.toContain("This is retry attempt");
+  });
+
+  test("Review rejection retry passes prior issues and scoped-review instruction for attempt N", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting with exclamation mark",
+          acceptance_criteria: ["Includes exclamation mark"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+    let reviewCalls = 0;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          writeFileSync(
+            join(opts.cwd, "greet.txt"),
+            attempt === 1 ? "hello\n" : "hello!\n",
+            "utf-8",
+          );
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          reviewCalls++;
+          if (reviewCalls === 1) {
+            return {
+              rawOutput: JSON.stringify({
+                approved: false,
+                issues: ["Missing exclamation mark", "Add tests"],
+              }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 1 });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(reviewerPrompts).toHaveLength(2);
+    expect(reviewerPrompts[0]).not.toContain("Retry Review Scope");
+    expect(reviewerPrompts[0]).not.toContain("This is retry attempt 1");
+    expect(reviewerPrompts[1]).toContain("Retry Review Scope");
+    expect(reviewerPrompts[1]).toContain(
+      "This is retry attempt 2. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.",
+    );
+    expect(reviewerPrompts[1]).toContain("- Missing exclamation mark");
+    expect(reviewerPrompts[1]).toContain("- Add tests");
+  });
+
+  test("Review rejection followed by investigator steering still scopes the next reviewer prompt", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting with exclamation mark",
+          acceptance_criteria: ["Includes exclamation mark"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+    let reviewCalls = 0;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          writeFileSync(
+            join(opts.cwd, "greet.txt"),
+            attempt === 1 ? "hello\n" : "hello!\n",
+            "utf-8",
+          );
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "investigator") {
+          return {
+            rawOutput: JSON.stringify({
+              action: "steer",
+              root_cause: "Exclamation mark missing",
+              guidance: "Add an exclamation mark",
+            }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          reviewCalls++;
+          if (reviewCalls === 1) {
+            return {
+              rawOutput: JSON.stringify({
+                approved: false,
+                issues: ["Missing exclamation mark"],
+              }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      builderMaxRetries: 0,
+      maxSteeredAttempts: 1,
+    });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(reviewerPrompts).toHaveLength(2);
+    expect(reviewerPrompts[1]).toContain(
+      "This is retry attempt 2. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.",
+    );
+    expect(reviewerPrompts[1]).toContain("- Missing exclamation mark");
+  });
+
+  test("Post-gate-failure retry preserves the full review prompt without scoped-review instruction", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Write valid token",
+          depends_on: [],
+          files: ["backend/token.txt"],
+          instructions: "Write backend/token.txt with VALID_TOKEN",
+          acceptance_criteria: ["backend/token.txt contains VALID_TOKEN"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          mkdirSync(join(opts.cwd, "backend"), { recursive: true });
+          writeFileSync(
+            join(opts.cwd, "backend/token.txt"),
+            attempt === 1 ? "BROKEN\n" : "VALID_TOKEN\n",
+            "utf-8",
+          );
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      builderMaxRetries: 1,
+      gates: {
+        "backend/**": ['grep -q "^VALID_TOKEN$" backend/token.txt'],
+      },
+    });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.attempts).toBe(2);
+    expect(reviewerPrompts).toHaveLength(1);
+    expect(reviewerPrompts[0]).toContain("## Git Diff");
+    expect(reviewerPrompts[0]).not.toContain("Retry Review Scope");
+    expect(reviewerPrompts[0]).not.toContain("This is retry attempt");
+  });
+
+  test("Post-builder-failure retry preserves the full review prompt without scoped-review instruction", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          if (attempt === 1) {
+            return { rawOutput: "builder crashed", exitCode: 1, timedOut: false };
+          }
+          writeFileSync(join(opts.cwd, "greet.txt"), "hello\n", "utf-8");
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 1 });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.attempts).toBe(2);
+    expect(reviewerPrompts).toHaveLength(1);
+    expect(reviewerPrompts[0]).toContain("## Git Diff");
+    expect(reviewerPrompts[0]).not.toContain("Retry Review Scope");
+    expect(reviewerPrompts[0]).not.toContain("This is retry attempt");
+  });
+
+  test("Review rejection followed by gate failure preserves the full review prompt on the subsequent review", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Write valid token",
+          depends_on: [],
+          files: ["backend/token.txt"],
+          instructions: "Write backend/token.txt with VALID_TOKEN",
+          acceptance_criteria: ["backend/token.txt contains VALID_TOKEN"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+    let reviewCalls = 0;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          mkdirSync(join(opts.cwd, "backend"), { recursive: true });
+          if (attempt === 1) {
+            writeFileSync(join(opts.cwd, "backend/token.txt"), "BROKEN\n", "utf-8");
+          } else if (attempt === 2) {
+            // Fixes the review issue but fails the verification gate.
+            writeFileSync(join(opts.cwd, "backend/token.txt"), "STILL_BROKEN\n", "utf-8");
+          } else {
+            writeFileSync(join(opts.cwd, "backend/token.txt"), "VALID_TOKEN\n", "utf-8");
+          }
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          reviewCalls++;
+          if (reviewCalls === 1) {
+            return {
+              rawOutput: JSON.stringify({
+                approved: false,
+                issues: ["Token should be VALID_TOKEN"],
+              }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      builderMaxRetries: 2,
+      gates: {
+        // Allow the initial rejected attempt through, but fail the retry that writes STILL_BROKEN.
+        "backend/**": ['! grep -q "^STILL_BROKEN$" backend/token.txt'],
+      },
+    });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.attempts).toBe(3);
+    expect(reviewerPrompts).toHaveLength(2);
+    // First review saw the initial diff before any rejection.
+    expect(reviewerPrompts[0]).not.toContain("Retry Review Scope");
+    // Second review follows a gate failure, so the rejection scope was cleared.
+    expect(reviewerPrompts[1]).toContain("## Git Diff");
+    expect(reviewerPrompts[1]).not.toContain("Retry Review Scope");
+    expect(reviewerPrompts[1]).not.toContain("This is retry attempt");
+  });
+
+  test("Reviewer execution or parse error retry preserves the full review prompt without scoped-review instruction", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile: TasksFile = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    const reviewerPrompts: string[] = [];
+    let reviewCalls = 0;
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          writeFileSync(join(opts.cwd, "greet.txt"), "hello\n", "utf-8");
+          return { rawOutput: "done", exitCode: 0, timedOut: false };
+        }
+        if (role === "reviewer") {
+          reviewerPrompts.push(opts.prompt);
+          reviewCalls++;
+          if (reviewCalls === 1) {
+            return { rawOutput: "not valid json", exitCode: 0, timedOut: false };
+          }
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        }
+        throw new Error(`Unexpected role ${role}`);
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, { builderMaxRetries: 1 });
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.attempts).toBe(2);
+    expect(reviewerPrompts).toHaveLength(2);
+    expect(reviewerPrompts[1]).toContain("## Git Diff");
+    expect(reviewerPrompts[1]).not.toContain("Retry Review Scope");
+    expect(reviewerPrompts[1]).not.toContain("This is retry attempt");
+  });
+
   test("e2e_gates failure sets stage, e2e_gates, and state.error in state.json and surfaces in loom status", async () => {
     const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
     const runId = "20261227-120000-test";

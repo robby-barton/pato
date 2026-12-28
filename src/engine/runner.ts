@@ -356,6 +356,7 @@ export async function runOrchestrator(
 
     let previousError: string | undefined;
     let reviewIssues: string[] | undefined;
+    let previousReviewIssues: string[] | undefined;
     let investigatorGuidance: { rootCause: string; guidance: string } | undefined;
 
     const handleFailure = async (
@@ -510,6 +511,7 @@ export async function runOrchestrator(
       );
 
       if (builderResult.timedOut || builderResult.exitCode !== 0) {
+        previousReviewIssues = undefined;
         const msg = builderResult.timedOut
           ? `Builder timed out after ${config.roles.builder.idle_timeout_sec}s`
           : `Builder exited with code ${builderResult.exitCode}${
@@ -536,6 +538,7 @@ export async function runOrchestrator(
       );
 
       if (!gateResult.passed) {
+        previousReviewIssues = undefined;
         const formatted = formatGateFailures(gateResult);
         const decision = await handleFailure(formatted || "Verification gates failed");
         if (decision === "block") {
@@ -548,7 +551,12 @@ export async function runOrchestrator(
       reviewerCallCount++;
       updateTaskState(task.id, { status: "reviewing" });
       const diff = await getDiff(worktree.path);
-      const reviewPrompt = buildReviewerPrompt({ task, diff });
+      const reviewPrompt = buildReviewerPrompt({
+        task,
+        diff,
+        attempt: builderCallCount,
+        previousReviewIssues,
+      });
       const reviewLogPath = join(logsDir, `${task.id}.reviewer.${reviewerCallCount}.jsonl`);
 
       const reviewResult = await agentSem.runExclusive(() =>
@@ -566,6 +574,7 @@ export async function runOrchestrator(
       );
 
       if (reviewResult.timedOut || reviewResult.exitCode !== 0) {
+        previousReviewIssues = undefined;
         const msg = reviewResult.timedOut
           ? `Reviewer timed out after ${config.roles.reviewer.idle_timeout_sec}s`
           : `Reviewer exited with code ${reviewResult.exitCode}`;
@@ -580,6 +589,7 @@ export async function runOrchestrator(
       try {
         parsedReview = parseStructuredOutput(reviewResult.rawOutput, ReviewerOutputSchema);
       } catch (err) {
+        previousReviewIssues = undefined;
         const msg = err instanceof Error ? err.message : String(err);
         const decision = await handleFailure(`Reviewer output invalid: ${msg}`, [
           `Reviewer output invalid: ${msg}`,
@@ -595,6 +605,7 @@ export async function runOrchestrator(
           parsedReview.issues.length > 0
             ? parsedReview.issues
             : ["Reviewer rejected changes without listing specific issues"];
+        previousReviewIssues = issues;
         const msg = `Reviewer rejected changes:\n${issues.map((i) => `- ${i}`).join("\n")}`;
         const decision = await handleFailure(msg, issues);
         if (decision === "block") {
