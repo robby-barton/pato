@@ -65,6 +65,10 @@ import {
   type RepoPrOutcome,
 } from "./engine/pr.ts";
 import {
+  resolveRunId,
+  type RunIdCandidateInfo,
+} from "./engine/run-id.ts";
+import {
   buildReplanPrompt,
   getSystemPrompt,
   loadContextFiles,
@@ -522,6 +526,41 @@ export function formatRunStatus(state: {
   return state.status;
 }
 
+/**
+ * Resolves a user-supplied `<run-id>` (a full run ID or a Git-style short hash prefix of at
+ * least 4 hex characters) to the canonical run ID, which is also the run directory name.
+ *
+ * An existing exact directory name is returned directly without scanning every run.
+ *
+ * @throws {RunIdError} when the input matches no run (`NOT_FOUND`), is a hex prefix shorter
+ *   than 4 characters (`PREFIX_TOO_SHORT`), or matches several runs (`AMBIGUOUS`).
+ */
+export function resolveRunIdInDir(runsRoot: string, input: string): string {
+  if (
+    !input.includes("/") &&
+    !input.includes("\\") &&
+    input !== "." &&
+    input !== ".." &&
+    existsSync(join(runsRoot, input, "state.json"))
+  ) {
+    return input;
+  }
+
+  const dirNameByRunId = new Map<string, string>();
+  const candidates = new Map<string, RunIdCandidateInfo>();
+  for (const { dirName, state } of readStoredRuns(runsRoot)) {
+    dirNameByRunId.set(state.run_id, dirName);
+    candidates.set(state.run_id, {
+      run_id: state.run_id,
+      status: formatRunStatus(state),
+      started_at: state.started_at,
+    });
+  }
+
+  const runId = resolveRunId(input, [...dirNameByRunId.keys()], { candidates });
+  return dirNameByRunId.get(runId) ?? runId;
+}
+
 /** Resolves symlinks when possible so repo comparisons are reliable. */
 export function canonicalizePath(p: string): string {
   try {
@@ -906,6 +945,9 @@ export function buildDefaultMergeMessage(
 export function getUsageText(): string {
   return [
     "Usage: loom <command> [options]",
+    "",
+    "<run-id> accepts either a full run ID or a short hash prefix (minimum 4 hex characters,",
+    "case-insensitive, e.g. 'a1b2c3d').",
     "",
     "Commands:",
     '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]   Generate a task DAG and plan.md',
@@ -1469,9 +1511,9 @@ async function handleReplan(
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
+  const rawRunId = args[0];
   const feedback = args.slice(1).join(" ").trim();
-  if (!runId || !feedback) {
+  if (!rawRunId || !feedback) {
     throw new Error('Usage: loom replan <run-id> "<feedback>"');
   }
 
@@ -1479,6 +1521,7 @@ async function handleReplan(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   if (state.status !== "awaiting_approval") {
@@ -1584,8 +1627,8 @@ async function handleApprove(
   > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom approve <run-id> [--foreground]");
   }
 
@@ -1593,6 +1636,7 @@ async function handleApprove(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   let state = readStateFile(paths.statePath);
 
@@ -1754,7 +1798,11 @@ function handleStatus(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
-  const runId = args[0] ?? findMostRecentRunId(runsRoot);
+  const rawRunId = args[0];
+  const runId =
+    rawRunId !== undefined
+      ? resolveRunIdInDir(runsRoot, rawRunId)
+      : findMostRecentRunId(runsRoot);
   if (!runId) {
     throw new Error(`No loom runs found in ${runsRoot}`);
   }
@@ -1796,8 +1844,8 @@ export function handleShow(
   deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): number {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom show <run-id>");
   }
 
@@ -1805,6 +1853,7 @@ export function handleShow(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 
@@ -1859,8 +1908,8 @@ async function handleResume(
   > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom resume <run-id> [--foreground]");
   }
 
@@ -1868,6 +1917,7 @@ async function handleResume(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   let state = readStateFile(paths.statePath);
 
@@ -2009,9 +2059,9 @@ async function handleRetry(
   > &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
+  const rawRunId = args[0];
   const taskId = args[1];
-  if (!runId || !taskId) {
+  if (!rawRunId || !taskId) {
     throw new Error(
       "Usage: loom retry <run-id> <task-id> [--skip-review] [--foreground]",
     );
@@ -2021,6 +2071,7 @@ async function handleRetry(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const previousState = readStateFile(paths.statePath);
   let state = previousState;
@@ -2497,8 +2548,8 @@ async function handlePr(
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir" | "prCommandRunner">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error(
       "Usage: loom pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
     );
@@ -2531,6 +2582,7 @@ async function handlePr(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   const tasksFile = TasksFileSchema.parse(
@@ -2590,8 +2642,8 @@ async function handleMerge(
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error(
       "Usage: loom merge <run-id> [--squash] [--message <msg>] [--keep-branch]",
     );
@@ -2614,6 +2666,7 @@ async function handleMerge(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 
@@ -2884,8 +2937,8 @@ async function handleAbort(
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom abort <run-id>");
   }
 
@@ -2893,6 +2946,7 @@ async function handleAbort(
     globalConfigPath: deps.globalConfigPath,
     runsDir: deps.runsDir,
   });
+  const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
 
