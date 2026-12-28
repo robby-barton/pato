@@ -65,9 +65,12 @@ import {
   type RepoPrOutcome,
 } from "./engine/pr.ts";
 import {
+  computeRunHash,
+  formatShortIds,
   resolveRunId,
   type RunIdCandidateInfo,
 } from "./engine/run-id.ts";
+import { formatLocalTimestamp } from "./engine/time.ts";
 import {
   buildReplanPrompt,
   getSystemPrompt,
@@ -475,6 +478,16 @@ function* readStoredRuns(runsRoot: string): Generator<StoredRun> {
   }
 }
 
+/**
+ * Computes the displayed Git-style short ID for every run stored under `runsRoot`, keyed by
+ * canonical `run_id`. IDs start at 7 hex characters and extend automatically when two runs
+ * collide at that length.
+ */
+export function computeShortIdsForRunsDir(runsRoot: string): Map<string, string> {
+  const runIds = [...readStoredRuns(runsRoot)].map(({ state }) => state.run_id);
+  return formatShortIds(runIds);
+}
+
 type RunStart = Pick<StateFile, "started_at" | "run_id">;
 
 function compareRunStarts(a: RunStart, b: RunStart): number {
@@ -719,7 +732,14 @@ export function isPidAlive(pid: number | null): boolean {
   }
 }
 
-export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile?: TasksFile): string {
+export function formatStatusTable(
+  state: StateFile,
+  pidAlive: boolean,
+  tasksFile?: TasksFile,
+  options?: { shortId?: string; timeZone?: string },
+): string {
+  const timeZone = options?.timeZone;
+  const shortId = options?.shortId ?? computeRunHash(state.run_id).slice(0, 7);
   const titleById = new Map<string, string>();
   const repoAliasById = new Map<string, string>();
   if (tasksFile) {
@@ -761,7 +781,7 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     mergeCommitSummary = state.merge_commit.slice(0, 7);
   }
   const mergedLine = isMerged
-    ? `Merged:    ${state.merged_at ?? "unknown"}${mergeCommitSummary !== undefined ? ` (${mergeCommitSummary})` : ""}`
+    ? `Merged:    ${state.merged_at ? formatLocalTimestamp(state.merged_at, timeZone) : "unknown"}${mergeCommitSummary !== undefined ? ` (${mergeCommitSummary})` : ""}`
     : state.status === "completed"
       ? "Merged:    no"
       : null;
@@ -790,6 +810,12 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
   } else if (typeof state.pr_url === "string" && state.pr_url.length > 0) {
     prLines = [`PR:        ${state.pr_url}`];
   }
+  const prCreatedLines =
+    prLines.length > 0 &&
+    typeof state.pr_created_at === "string" &&
+    state.pr_created_at.length > 0
+      ? [`PR Created: ${formatLocalTimestamp(state.pr_created_at, timeZone)}`]
+      : [];
   const planLog =
     typeof state.plan_log === "string" && state.plan_log.length > 0
       ? state.plan_log
@@ -801,17 +827,18 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
         ? "Plan Log:  (not recorded)"
         : null;
   const lines: string[] = [
-    `Run:       ${state.run_id}`,
+    `Run:       ${state.run_id} (${shortId})`,
     ...repoHeaderLines,
     `Status:    ${formatRunStatus(state)}`,
     ...(mergedLine !== null ? [mergedLine] : []),
     ...prLines,
+    ...prCreatedLines,
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
     `Daemon:    ${daemonLabel}`,
     ...(planLogHeader !== null ? [planLogHeader] : []),
-    `Started:   ${state.started_at}`,
-    `Updated:   ${state.updated_at}`,
+    `Started:   ${formatLocalTimestamp(state.started_at, timeZone)}`,
+    `Updated:   ${formatLocalTimestamp(state.updated_at, timeZone)}`,
     "",
   ];
 
@@ -1810,6 +1837,9 @@ function handleStatus(
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   const pidAlive = isPidAlive(state.pid);
+  const shortId =
+    computeShortIdsForRunsDir(runsRoot).get(state.run_id) ??
+    computeRunHash(state.run_id).slice(0, 7);
 
   let tasksFile: TasksFile | undefined;
   if (existsSync(paths.tasksPath)) {
@@ -1830,12 +1860,13 @@ function handleStatus(
       ...(repoRoot !== undefined ? { repo_root: repoRoot } : {}),
       ...(repos !== undefined ? { repos } : {}),
       pid_alive: pidAlive,
+      short_id: shortId,
     };
     deps.stdout(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
 
-  deps.stdout(formatStatusTable(state, pidAlive, tasksFile));
+  deps.stdout(formatStatusTable(state, pidAlive, tasksFile, { shortId }));
   return 0;
 }
 
@@ -1856,10 +1887,14 @@ export function handleShow(
   const runId = resolveRunIdInDir(runsRoot, rawRunId);
   const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
+  const shortId =
+    computeShortIdsForRunsDir(runsRoot).get(state.run_id) ??
+    computeRunHash(state.run_id).slice(0, 7);
 
   if (state.status === "planning") {
     const lines = [
-      `Planning is still in progress for run "${runId}" (status: planning).`,
+      `Planning is still in progress for run "${runId}" (${shortId}) (status: planning).`,
+      `Started:   ${formatLocalTimestamp(state.started_at)}`,
     ];
     if (state.pid !== null) {
       const liveness = isPidAlive(state.pid)
@@ -1879,7 +1914,8 @@ export function handleShow(
     const planningError =
       state.planning_error ?? state.error ?? "Unknown planning error";
     const lines = [
-      `Planning failed for run "${runId}" (status: planning_failed).`,
+      `Planning failed for run "${runId}" (${shortId}) (status: planning_failed).`,
+      `Started:   ${formatLocalTimestamp(state.started_at)}`,
       `Planning Error: ${planningError}`,
     ];
     if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
@@ -1895,7 +1931,21 @@ export function handleShow(
     );
   }
 
-  deps.stdout(readFileSync(paths.planPath, "utf-8"));
+  const headerLines = [
+    `Run:       ${state.run_id} (${shortId})`,
+    `Status:    ${formatRunStatus(state)}`,
+    `Started:   ${formatLocalTimestamp(state.started_at)}`,
+    `Updated:   ${formatLocalTimestamp(state.updated_at)}`,
+  ];
+  if (state.merged_at) {
+    headerLines.push(`Merged:    ${formatLocalTimestamp(state.merged_at)}`);
+  }
+  if (typeof state.pr_created_at === "string" && state.pr_created_at.length > 0) {
+    headerLines.push(`PR Created: ${formatLocalTimestamp(state.pr_created_at)}`);
+  }
+
+  const planText = readFileSync(paths.planPath, "utf-8");
+  deps.stdout(`${headerLines.join("\n")}\n\n${planText}`);
   return 0;
 }
 

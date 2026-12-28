@@ -255,7 +255,8 @@ describe("CLI <run-id> resolution by short hash", () => {
 
     const result = await runCapture(["show", shortIdOf(runId)]);
     expect(result.code).toBe(0);
-    expect(result.out).toBe(`# Plan for ${runId}\n`);
+    expect(result.out).toContain(`Run:       ${runId} (${shortIdOf(runId)})\n`);
+    expect(result.out.endsWith(`\n\n# Plan for ${runId}\n`)).toBe(true);
   });
 
   test("loom approve starts the daemon for the canonical run when given a 7-char short hash", async () => {
@@ -418,7 +419,8 @@ describe("CLI <run-id> resolution by short hash", () => {
 
     const shown = await runCapture(["show", shortIdOf(runId, 4).toUpperCase()]);
     expect(shown.code).toBe(0);
-    expect(shown.out).toBe(`# Plan for ${runId}\n`);
+    expect(shown.out).toContain(`Run:       ${runId} (${shortIdOf(runId)})\n`);
+    expect(shown.out.endsWith(`\n\n# Plan for ${runId}\n`)).toBe(true);
   });
 
   test("an uppercase 4-char prefix resolves to the canonical run for approve", async () => {

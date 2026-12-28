@@ -19,7 +19,9 @@ import {
   type RunSummary,
 } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
+import { computeRunHash } from "../src/engine/run-id.ts";
 import { writeStateAtomic } from "../src/engine/runner.ts";
+import { formatLocalTimestamp } from "../src/engine/time.ts";
 import {
   RunStatusSchema,
   StateFileSchema,
@@ -1031,7 +1033,7 @@ describe("merged display status", () => {
     const mergedIo = createIoCapture();
     expect(await runCli(["status", "run-status-merged"], { stdout: mergedIo.stdout })).toBe(0);
     expect(mergedIo.getOut()).toContain("Status:    merged\n");
-    expect(mergedIo.getOut()).toContain(`Merged:    ${MERGED_AT}`);
+    expect(mergedIo.getOut()).toContain(`Merged:    ${formatLocalTimestamp(MERGED_AT)}`);
 
     const unmergedIo = createIoCapture();
     expect(await runCli(["status", "run-status-unmerged"], { stdout: unmergedIo.stdout })).toBe(0);
@@ -1043,6 +1045,42 @@ describe("merged display status", () => {
     ).toBe(0);
     expect(JSON.parse(jsonIo.getOut()).status).toBe("completed");
     expect(JSON.parse(jsonIo.getOut()).merged_at).toBe(MERGED_AT);
+  });
+
+  test("loom status --json keeps raw UTC timestamps and includes short_id", async () => {
+    const runId = "run-status-json-short";
+    const startedAt = "2026-12-29T00:00:00.000Z";
+    const statePath = writeRunState(runsDir, runId, {
+      status: "completed",
+      startedAt,
+      mergedAt: MERGED_AT,
+    });
+    const raw = JSON.parse(readFileSync(statePath, "utf-8")) as StateFile;
+
+    const io = createIoCapture();
+    expect(await runCli(["status", runId, "--json"], { stdout: io.stdout })).toBe(0);
+    const parsed = JSON.parse(io.getOut()) as StateFile & { short_id: string };
+    expect(parsed.run_id).toBe(runId);
+    expect(parsed.short_id).toBe(computeRunHash(runId).slice(0, 7));
+    expect(parsed.started_at).toBe(startedAt);
+    expect(parsed.started_at).toBe(raw.started_at);
+    expect(parsed.updated_at).toBe(raw.updated_at);
+    expect(parsed.updated_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/);
+    expect(parsed.merged_at).toBe(MERGED_AT);
+    expect(io.getOut()).not.toContain(formatLocalTimestamp(startedAt));
+  });
+
+  test("loom status human output shows the 7-char short ID in the Run header", async () => {
+    const runId = "run-status-header-short";
+    writeRunState(runsDir, runId, {
+      status: "running",
+      startedAt: "2026-12-29T00:00:00.000Z",
+    });
+
+    const io = createIoCapture();
+    expect(await runCli(["status", runId], { stdout: io.stdout })).toBe(0);
+    const shortId = computeRunHash(runId).slice(0, 7);
+    expect(io.getOut()).toContain(`Run:       ${runId} (${shortId})\n`);
   });
 
   test("formatStatusTable renders merged only for completed runs with merged_at set", () => {
@@ -1060,6 +1098,73 @@ describe("merged display status", () => {
     expect(formatStatusTable(merged, false)).toContain("Status:    merged\n");
     expect(formatStatusTable(unmerged, false)).toContain("Status:    completed\n");
     expect(formatStatusTable(unmerged, false)).toContain("Merged:    no");
+  });
+
+  test("formatStatusTable renders the short ID and timestamps in the explicit time zone", () => {
+    const startedAt = "2026-12-29T10:00:00.000Z";
+    const updatedAt = "2026-12-29T11:30:00.000Z";
+    const prCreatedAt = "2026-12-29T12:15:00.000Z";
+    const state: StateFile = StateFileSchema.parse({
+      run_id: "20261229-100000-tz",
+      status: "completed",
+      stage: "done",
+      pid: null,
+      started_at: startedAt,
+      updated_at: updatedAt,
+      merged_at: MERGED_AT,
+      pr_url: "https://example.com/pr/1",
+      pr_created_at: prCreatedAt,
+      tasks: {},
+    });
+
+    const output = formatStatusTable(state, false, undefined, {
+      shortId: "abc1234",
+      timeZone: "America/New_York",
+    });
+    expect(output).toContain("Run:       20261229-100000-tz (abc1234)\n");
+    expect(output).toContain("Started:   2026-12-29 05:00:00 EST\n");
+    expect(output).toContain("Updated:   2026-12-29 06:30:00 EST\n");
+    expect(output).toContain("Merged:    2026-12-29 05:00:00 EST");
+    expect(output).toContain("PR:        https://example.com/pr/1\nPR Created: 2026-12-29 07:15:00 EST\n");
+    expect(output).not.toContain(startedAt);
+    expect(output).not.toContain(updatedAt);
+    expect(output).not.toContain(prCreatedAt);
+    expect(output).not.toContain(MERGED_AT);
+  });
+
+  test("formatStatusTable defaults the short ID to the 7-char run hash and uses local time", () => {
+    const state: StateFile = StateFileSchema.parse({
+      run_id: "20261229-100000-default",
+      status: "running",
+      stage: "executing",
+      pid: null,
+      started_at: "2026-12-29T10:00:00.000Z",
+      updated_at: "2026-12-29T10:00:00.000Z",
+      tasks: {},
+    });
+    const output = formatStatusTable(state, false, undefined, { timeZone: "UTC" });
+    expect(output).toContain(
+      `Run:       20261229-100000-default (${computeRunHash("20261229-100000-default").slice(0, 7)})\n`,
+    );
+    expect(output).toContain("Started:   2026-12-29 10:00:00 UTC\n");
+    expect(output).toContain("Updated:   2026-12-29 10:00:00 UTC\n");
+    expect(output).not.toContain("PR Created:");
+  });
+
+  test("formatStatusTable omits PR Created when no PR is displayed", () => {
+    const state: StateFile = StateFileSchema.parse({
+      run_id: "20261229-100000-nopr",
+      status: "completed",
+      stage: "done",
+      pid: null,
+      started_at: "2026-12-29T10:00:00.000Z",
+      updated_at: "2026-12-29T10:00:00.000Z",
+      pr_created_at: "2026-12-29T12:00:00.000Z",
+      tasks: {},
+    });
+    const output = formatStatusTable(state, false, undefined, { shortId: "abc1234", timeZone: "UTC" });
+    expect(output).not.toContain("PR Created:");
+    expect(output).toContain("Merged:    no");
   });
 });
 
