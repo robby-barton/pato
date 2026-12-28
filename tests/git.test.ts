@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,6 +20,7 @@ import {
   getChangedFiles,
   getDiff,
   getHeadSha,
+  getRepoRoot,
   mergeWorktree,
   removeWorktree,
   runGit,
@@ -48,6 +57,27 @@ afterEach(() => {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("getRepoRoot", () => {
+  test("returns the repository root from the repo root directory", async () => {
+    const { repoRoot } = await initTempRepo();
+    expect(await getRepoRoot(repoRoot)).toBe(realpathSync(repoRoot));
+  });
+
+  test("returns the same repository root from a nested subdirectory", async () => {
+    const { repoRoot } = await initTempRepo();
+    const nestedDir = join(repoRoot, "src", "nested", "deep");
+    mkdirSync(nestedDir, { recursive: true });
+
+    expect(await getRepoRoot(nestedDir)).toBe(realpathSync(repoRoot));
+    expect(await getRepoRoot(nestedDir)).toBe(await getRepoRoot(repoRoot));
+  });
+
+  test("returns null for a non-git temporary directory", async () => {
+    const dir = makeTempDir("loom-git-nonrepo-");
+    expect(await getRepoRoot(dir)).toBeNull();
+  });
 });
 
 describe("ensureFeatureBranch", () => {

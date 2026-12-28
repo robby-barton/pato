@@ -1,15 +1,17 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import loomExtension, {
   LOOM_SUBCOMMANDS,
   executeLoomCommand,
@@ -22,6 +24,7 @@ import {
   parseCliArgs,
   runCli,
   slugify,
+  type SpawnDaemonOptions,
 } from "../src/cli.ts";
 import {
   AdapterRegistry,
@@ -39,6 +42,10 @@ import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import type { StateFile, StateFileInput, TasksFile } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
+const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+const originalLoomGlobalConfig = process.env.LOOM_GLOBAL_CONFIG;
+const originalLoomGatesConfig = process.env.LOOM_GATES_CONFIG;
+let runsDir = "";
 
 function createTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -54,7 +61,8 @@ async function createTempGitRepo(): Promise<string> {
   writeFileSync(join(repoDir, "README.md"), "# Test Repo\n", "utf-8");
   await runGit(["add", "-A"], repoDir);
   await runGit(["commit", "-m", "initial commit"], repoDir);
-  return repoDir;
+  // Git reports canonical paths (resolving symlinks such as /var -> /private/var on macOS).
+  return realpathSync(repoDir);
 }
 
 function createIoCapture() {
@@ -84,7 +92,27 @@ function createMockPlannerAdapter(
   return new AdapterRegistry([adapter]);
 }
 
+beforeEach(() => {
+  runsDir = createTempDir("loom-cli-runs-");
+  process.env.LOOM_RUNS_DIR = runsDir;
+});
+
 afterEach(() => {
+  if (originalLoomRunsDir === undefined) {
+    delete process.env.LOOM_RUNS_DIR;
+  } else {
+    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+  }
+  if (originalLoomGlobalConfig === undefined) {
+    delete process.env.LOOM_GLOBAL_CONFIG;
+  } else {
+    process.env.LOOM_GLOBAL_CONFIG = originalLoomGlobalConfig;
+  }
+  if (originalLoomGatesConfig === undefined) {
+    delete process.env.LOOM_GATES_CONFIG;
+  } else {
+    process.env.LOOM_GATES_CONFIG = originalLoomGatesConfig;
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -227,7 +255,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     expect(runIdMatch).not.toBeNull();
     const runId = runIdMatch![1]!;
 
-    const runDir = join(repoRoot, ".loom", "runs", runId);
+    const runDir = join(runsDir, runId);
     expect(existsSync(join(runDir, "spec.md"))).toBe(true);
     expect(existsSync(join(runDir, "tasks.json"))).toBe(true);
     expect(existsSync(join(runDir, "plan.md"))).toBe(true);
@@ -236,7 +264,14 @@ describe("CLI plan, replan, status, resume, abort", () => {
     // Overlapping files in t1 and t2 should have been auto-serialized
     const plannedTasks = JSON.parse(readFileSync(join(runDir, "tasks.json"), "utf-8")) as TasksFile;
     expect(plannedTasks.tasks[1]!.depends_on).toEqual(["t1"]);
-    expect(readStateFile(join(runDir, "state.json")).status).toBe("awaiting_approval");
+    expect(plannedTasks.repo_root).toBe(repoRoot);
+    const plannedState = readStateFile(join(runDir, "state.json"));
+    expect(plannedState.status).toBe("awaiting_approval");
+    expect(plannedState.repo_root).toBe(repoRoot);
+
+    // .loom/gates.yaml stays repo-local and no repo-local runs directory is created
+    expect(existsSync(join(repoRoot, ".loom", "gates.yaml"))).toBe(true);
+    expect(existsSync(join(repoRoot, ".loom", "runs"))).toBe(false);
 
     // 2. replan
     const replanIo = createIoCapture();
@@ -256,6 +291,8 @@ describe("CLI plan, replan, status, resume, abort", () => {
     ) as TasksFile;
     expect(replannedTasks.tasks).toHaveLength(1);
     expect(replannedTasks.tasks[0]!.title).toBe("Create hello file (replanned)");
+    expect(replannedTasks.repo_root).toBe(repoRoot);
+    expect(readStateFile(join(runDir, "state.json")).repo_root).toBe(repoRoot);
 
     // 3. status (default most-recent run + --json)
     const statusJsonIo = createIoCapture();
@@ -315,7 +352,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     );
 
     const runId = "20261227-120000-detached-empty";
-    const runDir = join(repoRoot, ".loom", "runs", runId);
+    const runDir = join(runsDir, runId);
     mkdirSync(join(runDir, "logs"), { recursive: true });
 
     // Empty tasks list so real detached `_daemon` finishes cleanly without invoking `pi`
@@ -323,10 +360,12 @@ describe("CLI plan, replan, status, resume, abort", () => {
       run_id: runId,
       base_branch: "main",
       feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
       tasks: [],
     };
     const initialState: StateFileInput = {
       run_id: runId,
+      repo_root: repoRoot,
       status: "awaiting_approval",
       pid: null,
       started_at: new Date().toISOString(),
@@ -359,6 +398,10 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     expect(finalState.status).toBe("completed");
     expect(finalState.pid).toBeNull();
+    expect(finalState.repo_root).toBe(repoRoot);
+    expect(
+      (JSON.parse(readFileSync(join(runDir, "tasks.json"), "utf-8")) as TasksFile).repo_root,
+    ).toBe(repoRoot);
     expect(existsSync(join(runDir, "logs", "daemon.log"))).toBe(true);
     const daemonLog = readFileSync(join(runDir, "logs", "daemon.log"), "utf-8");
     expect(daemonLog).toContain(`Daemon started for run "${runId}"`);
@@ -368,7 +411,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
   test("status accurately distinguishes live vs exited daemon PIDs", async () => {
     const repoRoot = await createTempGitRepo();
     const runId = "20261227-130000-pid-check";
-    const runDir = join(repoRoot, ".loom", "runs", runId);
+    const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
 
     // Spawn a short-lived background process to get a real live PID, then terminate it
@@ -380,6 +423,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     try {
       const state: StateFileInput = {
         run_id: runId,
+        repo_root: repoRoot,
         status: "running",
         pid: livePid,
         started_at: new Date().toISOString(),
@@ -422,13 +466,14 @@ describe("CLI plan, replan, status, resume, abort", () => {
   test("resume resets stale active tasks to pending while preserving merged tasks", async () => {
     const repoRoot = await createTempGitRepo();
     const runId = "20261227-140000-resume-test";
-    const runDir = join(repoRoot, ".loom", "runs", runId);
+    const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
 
     const tasksFile: TasksFile = {
       run_id: runId,
       base_branch: "main",
       feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
       tasks: [
         {
           id: "t1",
@@ -459,6 +504,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     const crashedState: StateFileInput = {
       run_id: runId,
+      repo_root: repoRoot,
       status: "running",
       pid: 999999, // non-existent PID
       started_at: new Date().toISOString(),
@@ -526,7 +572,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     const worktreeRoot = createTempDir("loom-cli-wt-abort-");
     const runId = "20261227-150000-abort-test";
     const featureBranch = `feat/${runId}`;
-    const runDir = join(repoRoot, ".loom", "runs", runId);
+    const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
 
     await ensureFeatureBranch(repoRoot, featureBranch, "main");
@@ -550,6 +596,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     try {
       const state: StateFileInput = {
         run_id: runId,
+        repo_root: repoRoot,
         status: "running",
         pid: livePid,
         started_at: new Date().toISOString(),
@@ -593,6 +640,1098 @@ describe("CLI plan, replan, status, resume, abort", () => {
         // already exited
       }
     }
+  });
+
+  test("plan from a nested subdirectory records the git repo root and creates private directories under LOOM_RUNS_DIR", async () => {
+    const storageRoot = join(runsDir, "new-runs");
+    process.env.LOOM_RUNS_DIR = storageRoot;
+    const repoRoot = await createTempGitRepo();
+    const nestedDir = join(repoRoot, "packages", "app", "src");
+    mkdirSync(nestedDir, { recursive: true });
+    writeFileSync(join(nestedDir, "notes.md"), "Spec from nested cwd\n", "utf-8");
+
+    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    writeFileSync(join(repoRoot, ".loom", "gates.yaml"), "gates: {}\n", "utf-8");
+
+    let plannerCwd = "";
+    let plannerPrompt = "";
+    const adapters = createMockPlannerAdapter(async (opts) => {
+      plannerCwd = opts.cwd;
+      plannerPrompt = opts.prompt;
+      const tasksFile: TasksFile = {
+        run_id: "ignored",
+        base_branch: "main",
+        feature_branch: "feat/ignored",
+        tasks: [
+          {
+            id: "t1",
+            title: "Nested task",
+            depends_on: [],
+            files: ["src/nested.txt"],
+            instructions: "Create nested file",
+            acceptance_criteria: ["file exists"],
+          },
+        ],
+      };
+      return {
+        rawOutput: `\`\`\`json\n${JSON.stringify(tasksFile)}\n\`\`\``,
+        exitCode: 0,
+        timedOut: false,
+      };
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(
+      ["plan", "Nested plan", "--base", "main", "--spec", "notes.md"],
+      {
+        cwd: nestedDir,
+        adapters,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      },
+    );
+    expect(code).toBe(0);
+
+    const runId = io.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    const runDir = join(storageRoot, runId);
+    expect(existsSync(join(runDir, "tasks.json"))).toBe(true);
+    expect(existsSync(join(runDir, "state.json"))).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(storageRoot).mode & 0o777).toBe(0o700);
+      expect(statSync(runDir).mode & 0o777).toBe(0o700);
+    }
+
+    // --spec was resolved relative to the invocation cwd, but the planner runs at repo root
+    expect(plannerPrompt).toContain("Spec from nested cwd");
+    expect(plannerCwd).toBe(repoRoot);
+
+    const plannedTasks = JSON.parse(
+      readFileSync(join(runDir, "tasks.json"), "utf-8"),
+    ) as TasksFile;
+    expect(plannedTasks.repo_root).toBe(repoRoot);
+    expect(readStateFile(join(runDir, "state.json")).repo_root).toBe(repoRoot);
+
+    // .loom/gates.yaml stays repo-local; runs never land in the repo
+    expect(existsSync(join(repoRoot, ".loom", "gates.yaml"))).toBe(true);
+    expect(existsSync(join(repoRoot, ".loom", "runs"))).toBe(false);
+  });
+
+  test("status works from a cwd outside the target git repo", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-outside-status-");
+    const runId = "20261227-160000-status-outside";
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+          repo_root: repoRoot,
+          tasks: [],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {},
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["status", runId], {
+      cwd: outsideCwd,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain(`Run:       ${runId}`);
+    expect(io.getOut()).toContain(`Repo:      ${repoRoot}`);
+    expect(io.getOut()).toContain("Status:    awaiting_approval");
+
+    // Omitting <run-id> finds the most recent run from the global runs dir too
+    const recentIo = createIoCapture();
+    expect(
+      await runCli(["status", "--json"], {
+        cwd: outsideCwd,
+        stdout: recentIo.stdout,
+        stderr: recentIo.stderr,
+      }),
+    ).toBe(0);
+    const payload = JSON.parse(recentIo.getOut()) as StateFile & { pid_alive: boolean };
+    expect(payload.run_id).toBe(runId);
+    expect(payload.repo_root).toBe(repoRoot);
+  });
+
+  test("approve works from a cwd outside the target git repo", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-outside-approve-");
+    const worktreeRoot = createTempDir("loom-cli-wt-outside-approve-");
+    const globalConfigPath = join(createTempDir("loom-cli-cfg-outside-approve-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
+      "utf-8",
+    );
+
+    const runId = "20261227-160100-approve-outside";
+    const runDir = join(runsDir, runId);
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "spec.md"), "Outside approve\n", "utf-8");
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+          repo_root: repoRoot,
+          tasks: [],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {},
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["approve", runId, "--foreground"], {
+      cwd: outsideCwd,
+      globalConfigPath,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+    expect(await branchExists(repoRoot, `feat/${runId}`)).toBe(true);
+
+    const finalState = readStateFile(join(runDir, "state.json"));
+    expect(finalState.status).toBe("completed");
+    expect(finalState.repo_root).toBe(repoRoot);
+    const persistedTasks = JSON.parse(
+      readFileSync(join(runDir, "tasks.json"), "utf-8"),
+    ) as TasksFile;
+    expect(persistedTasks.repo_root).toBe(repoRoot);
+  });
+
+  test("resume works from a cwd outside the target git repo", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-outside-resume-");
+    const runId = "20261227-160200-resume-outside";
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+          repo_root: repoRoot,
+          tasks: [
+            {
+              id: "t1",
+              title: "Was running",
+              depends_on: [],
+              files: ["a.txt"],
+              instructions: "a",
+              acceptance_criteria: [],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "running",
+      pid: 999999,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "running",
+          attempts: 1,
+          investigated: false,
+          worktree: "/tmp/stale-outside-wt",
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+    });
+
+    let spawnOpts: { repoRoot: string; runsDir?: string; runDir: string } | undefined;
+    const io = createIoCapture();
+    const code = await runCli(["resume", runId], {
+      cwd: outsideCwd,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      spawnDaemon: (opts) => {
+        spawnOpts = {
+          repoRoot: opts.repoRoot,
+          runsDir: opts.runsDir,
+          runDir: opts.runDir,
+        };
+        return 515151;
+      },
+    });
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain("reset 1 stale task(s)");
+    expect(spawnOpts?.repoRoot).toBe(repoRoot);
+    expect(spawnOpts?.runsDir).toBe(runsDir);
+    expect(spawnOpts?.runDir).toBe(runDir);
+
+    const resumedState = readStateFile(join(runDir, "state.json"));
+    expect(resumedState.status).toBe("running");
+    expect(resumedState.pid).toBe(515151);
+    expect(resumedState.repo_root).toBe(repoRoot);
+    expect(resumedState.tasks.t1?.status).toBe("pending");
+    const persistedTasks = JSON.parse(
+      readFileSync(join(runDir, "tasks.json"), "utf-8"),
+    ) as TasksFile;
+    expect(persistedTasks.repo_root).toBe(repoRoot);
+  });
+
+  test("abort works from a cwd outside the target git repo", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-outside-abort-");
+    const worktreeRoot = createTempDir("loom-cli-wt-outside-abort-");
+    const runId = "20261227-160300-abort-outside";
+    const featureBranch = `feat/${runId}`;
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    const wt = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t1",
+      featureBranch,
+    });
+    expect(existsSync(wt.path)).toBe(true);
+
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: featureBranch,
+          repo_root: repoRoot,
+          tasks: [],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "running",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "running",
+          attempts: 1,
+          investigated: false,
+          worktree: wt.path,
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["abort", runId], {
+      cwd: outsideCwd,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain("cleaned up 1 active worktree(s)");
+    expect(existsSync(wt.path)).toBe(false);
+
+    const aborted = readStateFile(join(runDir, "state.json"));
+    expect(aborted.status).toBe("aborted");
+    expect(aborted.tasks.t1?.worktree).toBeNull();
+  });
+
+  test("plan allocates a unique run id instead of overwriting an existing run directory", async () => {
+    const repoRoot = await createTempGitRepo();
+    const adapters = createMockPlannerAdapter(async () => {
+      const tasksFile: TasksFile = {
+        run_id: "ignored",
+        base_branch: "main",
+        feature_branch: "feat/ignored",
+        tasks: [
+          {
+            id: "t1",
+            title: "Collision task",
+            depends_on: [],
+            files: ["collision.txt"],
+            instructions: "Create collision file",
+            acceptance_criteria: ["file exists"],
+          },
+        ],
+      };
+      return {
+        rawOutput: `\`\`\`json\n${JSON.stringify(tasksFile)}\n\`\`\``,
+        exitCode: 0,
+        timedOut: false,
+      };
+    });
+
+    setSystemTime(new Date("2026-12-28T01:02:03.000Z"));
+    try {
+      const firstIo = createIoCapture();
+      expect(
+        await runCli(["plan", "Same prompt", "--base", "main"], {
+          cwd: repoRoot,
+          adapters,
+          stdout: firstIo.stdout,
+          stderr: firstIo.stderr,
+        }),
+      ).toBe(0);
+      const firstRunId = firstIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+      const firstRunDir = join(runsDir, firstRunId);
+      const firstSpec = readFileSync(join(firstRunDir, "spec.md"), "utf-8");
+
+      const secondIo = createIoCapture();
+      expect(
+        await runCli(["plan", "Same prompt", "--base", "main"], {
+          cwd: repoRoot,
+          adapters,
+          stdout: secondIo.stdout,
+          stderr: secondIo.stderr,
+        }),
+      ).toBe(0);
+      const secondRunId = secondIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+
+      expect(secondRunId).not.toBe(firstRunId);
+      expect(existsSync(join(runsDir, secondRunId, "tasks.json"))).toBe(true);
+      expect(readFileSync(join(firstRunDir, "spec.md"), "utf-8")).toBe(firstSpec);
+      expect(
+        (JSON.parse(readFileSync(join(firstRunDir, "tasks.json"), "utf-8")) as TasksFile)
+          .run_id,
+      ).toBe(firstRunId);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("approve passes an absolute LOOM_RUNS_DIR to a detached daemon when runsDir is relative", async () => {
+    const repoRoot = await createTempGitRepo();
+    const worktreeRoot = createTempDir("loom-cli-wt-relative-");
+    const globalConfigPath = join(createTempDir("loom-cli-cfg-relative-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
+      "utf-8",
+    );
+
+    const runId = "20261227-170000-relative-runs";
+    const runDir = join(runsDir, runId);
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "spec.md"), "Relative runs dir\n", "utf-8");
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+          repo_root: repoRoot,
+          tasks: [],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {},
+    });
+
+    const io = createIoCapture();
+    const relativeRunsDir = relative(process.cwd(), runsDir);
+    const code = await runCli(["approve", runId], {
+      cwd: repoRoot,
+      runsDir: relativeRunsDir,
+      globalConfigPath,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+
+    const deadline = Date.now() + 5_000;
+    let finalState = readStateFile(join(runDir, "state.json"));
+    while (finalState.status === "running" && Date.now() < deadline) {
+      await Bun.sleep(50);
+      finalState = readStateFile(join(runDir, "state.json"));
+    }
+    expect(finalState.status).toBe("completed");
+    expect(finalState.pid).toBeNull();
+  });
+
+  test("approve resolves relative config paths before spawning a detached daemon", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-relative-cfg-outside-");
+    const worktreeRoot = join(createTempDir("loom-cli-relative-cfg-wt-"), "worktrees");
+    const configDir = createTempDir("loom-cli-relative-cfg-");
+    const globalConfigPath = join(configDir, "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
+      "utf-8",
+    );
+    const markerPath = join(createTempDir("loom-cli-relative-cfg-marker-"), "ran");
+    const gatesConfigPath = join(configDir, "gates.yaml");
+    writeFileSync(
+      gatesConfigPath,
+      ["e2e_gates:", `  - "touch '${markerPath}'"`].join("\n"),
+      "utf-8",
+    );
+
+    const runId = "20261227-170200-relative-config";
+    const runDir = join(runsDir, runId);
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "spec.md"), "Relative config paths\n", "utf-8");
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: `feat/${runId}`,
+          repo_root: repoRoot,
+          tasks: [],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {},
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["approve", runId], {
+      cwd: outsideCwd,
+      globalConfigPath: relative(process.cwd(), globalConfigPath),
+      gatesConfigPath: relative(process.cwd(), gatesConfigPath),
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+
+    const deadline = Date.now() + 5_000;
+    let finalState = readStateFile(join(runDir, "state.json"));
+    while (finalState.status === "running" && Date.now() < deadline) {
+      await Bun.sleep(50);
+      finalState = readStateFile(join(runDir, "state.json"));
+    }
+    expect(finalState.status).toBe("completed");
+    // The configured worktree_root and gates config were both loaded from the resolved paths.
+    expect(existsSync(worktreeRoot)).toBe(true);
+    expect(existsSync(markerPath)).toBe(true);
+  });
+
+  test("abort rejects a relative repo_root in legacy tasks and still marks the run aborted", async () => {
+    const outsideCwd = createTempDir("loom-cli-abort-legacy-outside-");
+    const runId = "20261227-170100-abort-legacy";
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+      stdio: "ignore",
+    });
+    const sleeperExited = new Promise<void>((resolve) =>
+      sleeper.once("exit", () => resolve()),
+    );
+    const livePid = sleeper.pid!;
+
+    try {
+      writeFileSync(
+        join(runDir, "tasks.json"),
+        JSON.stringify(
+          {
+            run_id: runId,
+            base_branch: "main",
+            feature_branch: `feat/${runId}`,
+            repo_root: "relative-repo",
+            tasks: [],
+          },
+          null,
+          2,
+        ),
+        "utf-8",
+      );
+      writeFileSync(
+        join(runDir, "state.json"),
+        JSON.stringify({
+          run_id: runId,
+          status: "running",
+          stage: "executing",
+          error: null,
+          e2e_gates: { status: "pending", results: [] },
+          pid: livePid,
+          started_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          tasks: {
+            t1: {
+              status: "running",
+              attempts: 1,
+              investigated: false,
+              worktree: join(outsideCwd, "stale-worktree"),
+              commit_sha: null,
+              last_error: null,
+            },
+          },
+        }),
+        "utf-8",
+      );
+
+      const io = createIoCapture();
+      const code = await runCli(["abort", runId], {
+        cwd: outsideCwd,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+      expect(code).toBe(0);
+      expect(io.getErr()).toContain("Cannot clean up active worktrees");
+      await sleeperExited;
+
+      const aborted = readStateFile(join(runDir, "state.json"));
+      expect(aborted.status).toBe("aborted");
+      expect(aborted.pid).toBeNull();
+      // Unresolved cleanup preserves the worktree path so a later abort can retry it.
+      expect(aborted.tasks.t1?.worktree).toBe(join(outsideCwd, "stale-worktree"));
+    } finally {
+      try {
+        sleeper.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  });
+
+  test("plan, replan, foreground approve and resume honor LOOM_GLOBAL_CONFIG", async () => {
+    const repoRoot = await createTempGitRepo();
+    const worktreeRoot = createTempDir("loom-cli-envcfg-wt-");
+    const globalConfigPath = join(createTempDir("loom-cli-envcfg-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      [
+        "engine:",
+        `  worktree_root: "${worktreeRoot}"`,
+        "roles:",
+        "  planner:",
+        "    model: env-planner-model",
+        "  builder:",
+        "    model: env-builder-model",
+      ].join("\n"),
+      "utf-8",
+    );
+    process.env.LOOM_GLOBAL_CONFIG = globalConfigPath;
+
+    const plannerModels: string[] = [];
+    const builderCwds: string[] = [];
+    const adapters = createMockPlannerAdapter(async (opts) => {
+      if (opts.systemPrompt.includes("senior software architect")) {
+        plannerModels.push(opts.model);
+        const tasksFile: TasksFile = {
+          run_id: "ignored",
+          base_branch: "main",
+          feature_branch: "feat/ignored",
+          tasks: [
+            {
+              id: "t1",
+              title: "Write env config file",
+              depends_on: [],
+              files: ["src/env.txt"],
+              instructions: "Write env.txt",
+              acceptance_criteria: ["src/env.txt exists"],
+            },
+          ],
+        };
+        return {
+          rawOutput: `\`\`\`json\n${JSON.stringify(tasksFile)}\n\`\`\``,
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      if (opts.systemPrompt.includes("implementation engineer")) {
+        builderCwds.push(opts.cwd);
+        mkdirSync(join(opts.cwd, "src"), { recursive: true });
+        writeFileSync(join(opts.cwd, "src", "env.txt"), "hello\n", "utf-8");
+        return { rawOutput: "done", exitCode: 0, timedOut: false };
+      }
+      if (opts.systemPrompt.includes("code reviewer")) {
+        return {
+          rawOutput: JSON.stringify({ approved: true, issues: [] }),
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      throw new Error("unexpected role invocation");
+    });
+
+    // plan
+    const planIo = createIoCapture();
+    const planCode = await runCli(["plan", "Env config plan", "--base", "main"], {
+      cwd: repoRoot,
+      adapters,
+      stdout: planIo.stdout,
+      stderr: planIo.stderr,
+    });
+    expect(planCode).toBe(0);
+    const runId = planIo.getOut().match(/Run ID:\s+(\S+)/)![1]!;
+    expect(plannerModels[0]).toBe("env-planner-model");
+
+    // replan
+    const replanIo = createIoCapture();
+    const replanCode = await runCli(["replan", runId, "Keep one task"], {
+      cwd: repoRoot,
+      adapters,
+      stdout: replanIo.stdout,
+      stderr: replanIo.stderr,
+    });
+    expect(replanCode).toBe(0);
+    expect(plannerModels[1]).toBe("env-planner-model");
+
+    // foreground approve
+    const approveIo = createIoCapture();
+    const approveCode = await runCli(["approve", runId, "--foreground"], {
+      cwd: repoRoot,
+      adapters,
+      stdout: approveIo.stdout,
+      stderr: approveIo.stderr,
+    });
+    expect(approveCode).toBe(0);
+    expect(readStateFile(join(runsDir, runId, "state.json")).status).toBe("completed");
+    expect(builderCwds[0]).toBeDefined();
+    expect(builderCwds[0]!.startsWith(worktreeRoot)).toBe(true);
+
+    // foreground resume
+    const resumeRunId = "20261227-180000-envcfg-resume";
+    const resumeRunDir = join(runsDir, resumeRunId);
+    mkdirSync(resumeRunDir, { recursive: true });
+    writeFileSync(
+      join(resumeRunDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: resumeRunId,
+          base_branch: "main",
+          feature_branch: `feat/${resumeRunId}`,
+          repo_root: repoRoot,
+          tasks: [
+            {
+              id: "t1",
+              title: "Resume env config",
+              depends_on: [],
+              files: ["src/resume.txt"],
+              instructions: "Write resume.txt",
+              acceptance_criteria: [],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(resumeRunDir, "state.json"), {
+      run_id: resumeRunId,
+      repo_root: repoRoot,
+      status: "partial_failure",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "running",
+          attempts: 1,
+          investigated: false,
+          worktree: null,
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+    });
+
+    const resumeIo = createIoCapture();
+    const resumeCode = await runCli(["resume", resumeRunId, "--foreground"], {
+      cwd: repoRoot,
+      adapters,
+      stdout: resumeIo.stdout,
+      stderr: resumeIo.stderr,
+    });
+    expect(resumeCode).toBe(0);
+    expect(readStateFile(join(resumeRunDir, "state.json")).status).toBe("completed");
+    expect(builderCwds[1]).toBeDefined();
+    expect(builderCwds[1]!.startsWith(worktreeRoot)).toBe(true);
+  });
+
+  test("detached approve and _daemon use the LOOM_GLOBAL_CONFIG resolved from env", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-envcfg-outside-");
+    const worktreeRoot = createTempDir("loom-cli-envcfg-daemon-wt-");
+    const globalConfigPath = join(createTempDir("loom-cli-envcfg-daemon-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
+      "utf-8",
+    );
+    process.env.LOOM_GLOBAL_CONFIG = globalConfigPath;
+
+    const writeRun = (runId: string, stateStatus: StateFile["status"]) => {
+      const runDir = join(runsDir, runId);
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(
+        join(runDir, "tasks.json"),
+        JSON.stringify(
+          {
+            run_id: runId,
+            base_branch: "main",
+            feature_branch: `feat/${runId}`,
+            repo_root: repoRoot,
+            tasks: [
+              {
+                id: "t1",
+                title: "Daemon task",
+                depends_on: [],
+                files: ["src/daemon.txt"],
+                instructions: "Write daemon.txt",
+                acceptance_criteria: [],
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "utf-8",
+      );
+      writeStateAtomic(join(runDir, "state.json"), {
+        run_id: runId,
+        repo_root: repoRoot,
+        status: stateStatus,
+        pid: null,
+        started_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        tasks: {
+          t1: {
+            status: "pending",
+            attempts: 0,
+            investigated: false,
+            worktree: null,
+            commit_sha: null,
+            last_error: null,
+          },
+        },
+      });
+      return runDir;
+    };
+
+    const approveRunId = "20261227-180100-envcfg-detached-approve";
+    writeRun(approveRunId, "awaiting_approval");
+    let spawnOpts: SpawnDaemonOptions | undefined;
+    const approveIo = createIoCapture();
+    const approveCode = await runCli(["approve", approveRunId], {
+      cwd: outsideCwd,
+      stdout: approveIo.stdout,
+      stderr: approveIo.stderr,
+      spawnDaemon: (opts) => {
+        spawnOpts = opts;
+        return 777777;
+      },
+    });
+    expect(approveCode).toBe(0);
+    expect(spawnOpts?.globalConfigPath).toBe(globalConfigPath);
+    expect(spawnOpts?.runsDir).toBe(runsDir);
+    expect(spawnOpts?.repoRoot).toBe(repoRoot);
+
+    const builderCwds: string[] = [];
+    const adapters = createMockPlannerAdapter(async (opts) => {
+      if (opts.systemPrompt.includes("implementation engineer")) {
+        builderCwds.push(opts.cwd);
+        mkdirSync(join(opts.cwd, "src"), { recursive: true });
+        writeFileSync(join(opts.cwd, "src", "daemon.txt"), "daemon\n", "utf-8");
+        return { rawOutput: "done", exitCode: 0, timedOut: false };
+      }
+      if (opts.systemPrompt.includes("code reviewer")) {
+        return {
+          rawOutput: JSON.stringify({ approved: true, issues: [] }),
+          exitCode: 0,
+          timedOut: false,
+        };
+      }
+      throw new Error("unexpected role invocation");
+    });
+
+    const daemonRunId = "20261227-180200-envcfg-daemon";
+    const daemonRunDir = writeRun(daemonRunId, "running");
+    const daemonIo = createIoCapture();
+    const daemonCode = await runCli(["_daemon", daemonRunId], {
+      cwd: outsideCwd,
+      adapters,
+      stdout: daemonIo.stdout,
+      stderr: daemonIo.stderr,
+    });
+    expect(daemonCode).toBe(0);
+    expect(readStateFile(join(daemonRunDir, "state.json")).status).toBe("completed");
+    expect(builderCwds[0]).toBeDefined();
+    expect(builderCwds[0]!.startsWith(worktreeRoot)).toBe(true);
+  });
+
+  test("resume leaves tasks.json untouched on DAG failure and preserves annotations when backfilling repo_root", async () => {
+    const repoRoot = await createTempGitRepo();
+
+    // 1. Invalid DAG: resume must fail without rewriting tasks.json or state.json
+    const badRunId = "20261227-180300-resume-invalid-dag";
+    const badRunDir = join(runsDir, badRunId);
+    mkdirSync(badRunDir, { recursive: true });
+    const badTasksContent = `${JSON.stringify(
+      {
+        run_id: badRunId,
+        base_branch: "main",
+        feature_branch: `feat/${badRunId}`,
+        repo_root: repoRoot,
+        annotations: { owner: "alice" },
+        tasks: [
+          {
+            id: "t1",
+            title: "Broken dependency",
+            depends_on: ["does-not-exist"],
+            files: [],
+            instructions: "Do something",
+            acceptance_criteria: [],
+            owner: "alice",
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(join(badRunDir, "tasks.json"), badTasksContent, "utf-8");
+    writeStateAtomic(join(badRunDir, "state.json"), {
+      run_id: badRunId,
+      repo_root: repoRoot,
+      status: "partial_failure",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "blocked",
+          attempts: 1,
+          investigated: false,
+          worktree: null,
+          commit_sha: null,
+          last_error: "failed",
+        },
+      },
+    });
+
+    let spawnCalled = false;
+    const badIo = createIoCapture();
+    const badCode = await runCli(["resume", badRunId], {
+      cwd: repoRoot,
+      stdout: badIo.stdout,
+      stderr: badIo.stderr,
+      spawnDaemon: () => {
+        spawnCalled = true;
+        return 888888;
+      },
+    });
+    expect(badCode).toBe(1);
+    expect(badIo.getErr()).toContain("does-not-exist");
+    expect(spawnCalled).toBe(false);
+    expect(readFileSync(join(badRunDir, "tasks.json"), "utf-8")).toBe(badTasksContent);
+    const badState = readStateFile(join(badRunDir, "state.json"));
+    expect(badState.status).toBe("partial_failure");
+    expect(badState.tasks.t1?.status).toBe("blocked");
+
+    // 2. Valid legacy tasks.json without repo_root: annotations survive the backfill
+    const legacyRunId = "20261227-180400-resume-annotations";
+    const legacyRunDir = join(runsDir, legacyRunId);
+    mkdirSync(legacyRunDir, { recursive: true });
+    writeFileSync(
+      join(legacyRunDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: legacyRunId,
+          base_branch: "main",
+          feature_branch: `feat/${legacyRunId}`,
+          annotations: { owner: "alice", notes: "keep me" },
+          tasks: [
+            {
+              id: "t1",
+              title: "Legacy task",
+              depends_on: [],
+              files: ["src/legacy.txt"],
+              instructions: "Write legacy.txt",
+              acceptance_criteria: [],
+              owner: "alice",
+              note: "task annotation",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(legacyRunDir, "state.json"), {
+      run_id: legacyRunId,
+      status: "partial_failure",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "pending",
+          attempts: 0,
+          investigated: false,
+          worktree: null,
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+    });
+
+    const legacyIo = createIoCapture();
+    const legacyCode = await runCli(["resume", legacyRunId], {
+      cwd: repoRoot,
+      stdout: legacyIo.stdout,
+      stderr: legacyIo.stderr,
+      spawnDaemon: () => 999999,
+    });
+    expect(legacyCode).toBe(0);
+    const updatedRaw = JSON.parse(
+      readFileSync(join(legacyRunDir, "tasks.json"), "utf-8"),
+    ) as Record<string, unknown>;
+    expect(updatedRaw.repo_root).toBe(repoRoot);
+    expect(updatedRaw.annotations).toEqual({ owner: "alice", notes: "keep me" });
+    const updatedTasks = updatedRaw.tasks as Array<Record<string, unknown>>;
+    expect(updatedTasks[0]?.owner).toBe("alice");
+    expect(updatedTasks[0]?.note).toBe("task annotation");
+    expect(readStateFile(join(legacyRunDir, "state.json")).repo_root).toBe(repoRoot);
+  });
+
+  test("abort resolves a legacy relative worktree using repo_root from invalid tasks.json", async () => {
+    const repoRoot = await createTempGitRepo();
+    const outsideCwd = createTempDir("loom-cli-abort-relative-outside-");
+    const runId = "20261227-180500-abort-relative";
+    const featureBranch = `feat/${runId}`;
+    const worktreeRoot = join(repoRoot, "custom-worktrees");
+
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    const wt = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "t1",
+      featureBranch,
+    });
+    // Record a repo-relative worktree path like legacy runs used to store.
+    const relativeWorktreePath = `custom-worktrees/${runId}-t1`;
+    expect(wt.path).toBe(resolve(repoRoot, relativeWorktreePath));
+
+    // Create an unrelated same-named directory relative to the outside cwd.
+    const outsideTrapDir = join(outsideCwd, relativeWorktreePath);
+    mkdirSync(outsideTrapDir, { recursive: true });
+    const trapSentinel = join(outsideTrapDir, "sentinel.txt");
+    writeFileSync(trapSentinel, "must survive\n", "utf-8");
+
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      JSON.stringify(
+        {
+          run_id: runId,
+          base_branch: "main",
+          feature_branch: featureBranch,
+          repo_root: repoRoot,
+          tasks: [{ id: "t1" }], // Missing required task fields.
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      status: "running",
+      stage: "executing",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "running",
+          attempts: 1,
+          investigated: false,
+          worktree: relativeWorktreePath,
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["abort", runId], {
+      cwd: outsideCwd,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain("cleaned up 1 active worktree(s)");
+    expect(existsSync(wt.path)).toBe(false);
+    expect(existsSync(trapSentinel)).toBe(true);
+    expect(readFileSync(trapSentinel, "utf-8")).toBe("must survive\n");
+    const aborted = readStateFile(join(runDir, "state.json"));
+    expect(aborted.status).toBe("aborted");
+    expect(aborted.tasks.t1?.worktree).toBeNull();
   });
 });
 

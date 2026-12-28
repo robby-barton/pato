@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import {
   GlobalConfigInputSchema,
   RepoGatesConfigSchema,
@@ -74,6 +75,96 @@ export function getDefaultGlobalConfigPath(): string {
 
 export function getDefaultGatesConfigPath(repoRoot: string): string {
   return join(repoRoot, ".loom", "gates.yaml");
+}
+
+/**
+ * Expands a leading `~` or `~/...` to the current user's home directory.
+ * Other paths are returned unchanged.
+ */
+export function expandTilde(inputPath: string): string {
+  if (inputPath === "~") {
+    return homedir();
+  }
+  if (inputPath.startsWith("~/")) {
+    return join(homedir(), inputPath.slice(2));
+  }
+  return inputPath;
+}
+
+/**
+ * Returns the default global runs directory:
+ * ${XDG_STATE_HOME:-~/.local/state}/loom/runs (with `~` expanded).
+ */
+export function getDefaultRunsDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  const baseDir = xdgStateHome
+    ? expandTilde(xdgStateHome)
+    : join(homedir(), ".local", "state");
+  return resolve(baseDir, "loom", "runs");
+}
+
+export interface ResolveRunsDirOptions {
+  globalConfigPath?: string;
+  configuredRunsDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+// Validate only the runs_dir setting so unrelated invalid config fields do not
+// discard a valid global runs directory.
+const RunsDirConfigSchema = z
+  .object({
+    engine: z
+      .object({
+        runs_dir: z.string().min(1).optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+function getConfiguredRunsDirFromFile(globalConfigPath: string): string | undefined {
+  if (!existsSync(globalConfigPath)) {
+    return undefined;
+  }
+  try {
+    const parsed = readYamlFile(globalConfigPath);
+    const result = RunsDirConfigSchema.safeParse(parsed);
+    if (!result.success) {
+      return undefined;
+    }
+    return result.data.engine?.runs_dir;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves the global runs directory with precedence:
+ * 1. LOOM_RUNS_DIR env var
+ * 2. configuredRunsDir option
+ * 3. engine.runs_dir in the global config YAML (relative to the config's directory)
+ * 4. default XDG state path
+ */
+export function resolveRunsDir(options: ResolveRunsDirOptions = {}): string {
+  const env = options.env ?? process.env;
+
+  const envRunsDir = env.LOOM_RUNS_DIR?.trim();
+  if (envRunsDir) {
+    return resolve(expandTilde(envRunsDir));
+  }
+
+  const configuredRunsDir = options.configuredRunsDir?.trim();
+  if (configuredRunsDir) {
+    return resolve(expandTilde(configuredRunsDir));
+  }
+
+  const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
+  const fileRunsDir = getConfiguredRunsDirFromFile(globalConfigPath)?.trim();
+  if (fileRunsDir) {
+    return resolve(dirname(globalConfigPath), expandTilde(fileRunsDir));
+  }
+
+  return getDefaultRunsDir(env);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

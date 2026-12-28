@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 
 // ============================================================================
@@ -8,9 +9,19 @@ export const EngineConfigSchema = z.object({
   max_concurrent_agents: z.number().int().positive(),
   max_concurrent_gates: z.number().int().positive(),
   worktree_root: z.string().min(1),
+  runs_dir: z.string().min(1).optional(),
 });
 
+const OptionalAbsolutePathSchema = z
+  .string()
+  .min(1)
+  .refine((p) => isAbsolute(p), { message: "repo_root must be an absolute path" })
+  .optional();
+
 export const PartialEngineConfigSchema = EngineConfigSchema.partial();
+
+// Repo-local config cannot override global run storage settings.
+export const RepoEngineConfigSchema = PartialEngineConfigSchema.omit({ runs_dir: true });
 
 export const DefaultsConfigSchema = z.object({
   harness: z.string().min(1),
@@ -83,7 +94,7 @@ export const RepoGatesConfigSchema = z.object({
   gates: z.record(z.string(), z.array(z.string())).optional(),
   e2e_gates: z.array(z.string()).optional(),
   // Optional repo-local overrides (Global -> Repo-local -> CLI flags)
-  engine: PartialEngineConfigSchema.optional(),
+  engine: RepoEngineConfigSchema.optional(),
   defaults: PartialDefaultsConfigSchema.optional(),
   roles: PartialRolesConfigSchema.optional(),
 });
@@ -127,6 +138,7 @@ export const TasksFileSchema = z.object({
   run_id: z.string().min(1),
   base_branch: z.string().min(1),
   feature_branch: z.string().min(1),
+  repo_root: OptionalAbsolutePathSchema,
   tasks: z.array(TaskSchema),
 });
 
@@ -193,6 +205,7 @@ export const TaskStateSchema = z.object({
 
 export const StateFileSchema = z.object({
   run_id: z.string().min(1),
+  repo_root: OptionalAbsolutePathSchema,
   status: RunStatusSchema,
   stage: RunStageSchema.default("awaiting_approval"),
   error: z.string().nullable().default(null),

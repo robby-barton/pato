@@ -1,27 +1,49 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   formatRunsTable,
   listRuns,
   runCli,
   type RunSummary,
 } from "../src/cli.ts";
+import { runGit } from "../src/engine/git.ts";
 import { writeStateAtomic } from "../src/engine/runner.ts";
 import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
+const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+
+let runsDir = "";
 
 function createTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+async function initTempRepo(name = "repo"): Promise<string> {
+  const base = createTempDir("loom-list-git-");
+  const repoRoot = join(base, name);
+  mkdirSync(repoRoot, { recursive: true });
+
+  const init = await runGit(["init", "-b", "main"], repoRoot);
+  expect(init.exitCode).toBe(0);
+  await runGit(["config", "user.name", "Loom Test"], repoRoot);
+  await runGit(["config", "user.email", "loom@example.com"], repoRoot);
+
+  writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
+  await runGit(["add", "-A"], repoRoot);
+  await runGit(["commit", "-m", "initial commit"], repoRoot);
+  return repoRoot;
 }
 
 function createIoCapture() {
@@ -43,14 +65,16 @@ interface WriteRunOptions {
   status: RunStatus;
   startedAt: string;
   runId?: string;
+  repoRoot?: string;
+  tasksRepoRoot?: string;
 }
 
 function writeRunState(
-  repoRoot: string,
+  targetRunsRoot: string,
   dirName: string,
   opts: WriteRunOptions,
 ): string {
-  const runDir = join(repoRoot, ".loom", "runs", dirName);
+  const runDir = join(targetRunsRoot, dirName);
   mkdirSync(runDir, { recursive: true });
   const state: StateFileInput = {
     run_id: opts.runId ?? dirName,
@@ -59,30 +83,69 @@ function writeRunState(
     started_at: opts.startedAt,
     updated_at: opts.startedAt,
     tasks: {},
+    ...(opts.repoRoot !== undefined ? { repo_root: opts.repoRoot } : {}),
   };
   const statePath = join(runDir, "state.json");
   writeStateAtomic(statePath, state);
+
+  if (opts.tasksRepoRoot !== undefined) {
+    writeFileSync(
+      join(runDir, "tasks.json"),
+      `${JSON.stringify(
+        {
+          run_id: opts.runId ?? dirName,
+          base_branch: "main",
+          feature_branch: `feat/${opts.runId ?? dirName}`,
+          repo_root: opts.tasksRepoRoot,
+          tasks: [],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf-8",
+    );
+  }
+
   return statePath;
 }
 
 function expectedSummary(
   runId: string,
+  repo: string,
   status: RunStatus,
   startedAt: string,
+  repoRoot?: string,
 ): RunSummary {
-  return { run_id: runId, status, started_at: startedAt };
+  return {
+    run_id: runId,
+    repo,
+    status,
+    started_at: startedAt,
+    ...(repoRoot !== undefined ? { repo_root: repoRoot } : {}),
+  };
 }
 
 /**
  * Splits a formatted runs table into non-empty columns. The formatter separates
- * columns with two or more spaces, while IDs, statuses, and timestamps contain
- * no whitespace.
+ * columns with two or more spaces, while IDs, repos, statuses, and timestamps
+ * contain no whitespace.
  */
 function splitTableRow(line: string): string[] {
   return line.trimEnd().split(/\s{2,}/);
 }
 
+beforeEach(() => {
+  runsDir = createTempDir("loom-runs-");
+  process.env.LOOM_RUNS_DIR = runsDir;
+});
+
 afterEach(() => {
+  if (originalLoomRunsDir === undefined) {
+    delete process.env.LOOM_RUNS_DIR;
+  } else {
+    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+  }
+
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -90,98 +153,121 @@ afterEach(() => {
 });
 
 describe("listRuns", () => {
-  test("returns [] when .loom/runs does not exist", () => {
-    const repoRoot = createTempDir("loom-list-missing-");
-    expect(listRuns(repoRoot)).toEqual([]);
+  test("returns [] when the runs directory does not exist", () => {
+    const missing = join(createTempDir("loom-list-missing-"), "runs");
+    expect(listRuns(missing)).toEqual([]);
   });
 
-  test("returns [] when .loom/runs exists but is empty", () => {
-    const repoRoot = createTempDir("loom-list-empty-");
-    mkdirSync(join(repoRoot, ".loom", "runs"), { recursive: true });
-    expect(listRuns(repoRoot)).toEqual([]);
+  test("returns [] when the runs directory exists but is empty", () => {
+    const empty = createTempDir("loom-list-empty-");
+    expect(listRuns(empty)).toEqual([]);
   });
 
   test("lists runs sorted newest first by started_at, independent of creation order and run_id", () => {
-    const repoRoot = createTempDir("loom-list-sort-");
+    const repo = createTempDir("loom-list-repo-");
 
     // Timestamp order (bbbb, dddd, aaaa) differs from ascending run_id order
     // (aaaa, bbbb, dddd) and descending run_id order (dddd, bbbb, aaaa), and
     // creation order is scrambled relative to all of them.
-    writeRunState(repoRoot, "dddd-middle", {
+    writeRunState(runsDir, "dddd-middle", {
       status: "running",
       startedAt: "2026-01-02T00:00:00.000Z",
+      repoRoot: repo,
     });
-    writeRunState(repoRoot, "aaaa-oldest", {
+    writeRunState(runsDir, "aaaa-oldest", {
       status: "aborted",
       startedAt: "2026-01-01T00:00:00.000Z",
+      repoRoot: repo,
     });
-    writeRunState(repoRoot, "bbbb-newest", {
+    writeRunState(runsDir, "bbbb-newest", {
       status: "completed",
       startedAt: "2026-01-03T00:00:00.000Z",
+      repoRoot: repo,
     });
 
-    expect(listRuns(repoRoot)).toEqual([
-      expectedSummary("bbbb-newest", "completed", "2026-01-03T00:00:00.000Z"),
-      expectedSummary("dddd-middle", "running", "2026-01-02T00:00:00.000Z"),
-      expectedSummary("aaaa-oldest", "aborted", "2026-01-01T00:00:00.000Z"),
+    const repoName = basename(repo);
+    expect(listRuns(runsDir)).toEqual([
+      expectedSummary(
+        "bbbb-newest",
+        repoName,
+        "completed",
+        "2026-01-03T00:00:00.000Z",
+        repo,
+      ),
+      expectedSummary(
+        "dddd-middle",
+        repoName,
+        "running",
+        "2026-01-02T00:00:00.000Z",
+        repo,
+      ),
+      expectedSummary(
+        "aaaa-oldest",
+        repoName,
+        "aborted",
+        "2026-01-01T00:00:00.000Z",
+        repo,
+      ),
     ]);
   });
 
   test("tie-breaks identical started_at deterministically by run_id descending", () => {
-    const repoRoot = createTempDir("loom-list-tie-");
+    const repo = createTempDir("loom-list-repo-");
     const sameStartedAt = "2026-02-01T12:00:00.000Z";
 
     // Create in ascending order to prove sorting is not creation-order based.
-    writeRunState(repoRoot, "run-alpha", {
+    writeRunState(runsDir, "run-alpha", {
       status: "completed",
       startedAt: sameStartedAt,
+      repoRoot: repo,
     });
-    writeRunState(repoRoot, "run-beta", {
+    writeRunState(runsDir, "run-beta", {
       status: "running",
       startedAt: sameStartedAt,
+      repoRoot: repo,
     });
-    writeRunState(repoRoot, "run-gamma", {
+    writeRunState(runsDir, "run-gamma", {
       status: "aborted",
       startedAt: sameStartedAt,
+      repoRoot: repo,
     });
 
-    const runs = listRuns(repoRoot);
+    const runs = listRuns(runsDir);
     expect(runs.map((r) => r.run_id)).toEqual([
       "run-gamma",
       "run-beta",
       "run-alpha",
     ]);
+    const repoName = basename(repo);
     expect(runs).toEqual([
-      expectedSummary("run-gamma", "aborted", sameStartedAt),
-      expectedSummary("run-beta", "running", sameStartedAt),
-      expectedSummary("run-alpha", "completed", sameStartedAt),
+      expectedSummary("run-gamma", repoName, "aborted", sameStartedAt, repo),
+      expectedSummary("run-beta", repoName, "running", sameStartedAt, repo),
+      expectedSummary("run-alpha", repoName, "completed", sameStartedAt, repo),
     ]);
   });
 
   test("ignores files, directories without state.json, and malformed or invalid state.json", () => {
-    const repoRoot = createTempDir("loom-list-ignore-");
-    const runsRoot = join(repoRoot, ".loom", "runs");
-    mkdirSync(runsRoot, { recursive: true });
+    const repo = createTempDir("loom-list-repo-");
 
-    // Regular file inside .loom/runs
-    writeFileSync(join(runsRoot, "not-a-run.txt"), "hello", "utf-8");
+    // Regular file inside runs dir
+    writeFileSync(join(runsDir, "not-a-run.txt"), "hello", "utf-8");
 
     // Directory without state.json
-    mkdirSync(join(runsRoot, "no-state-dir"), { recursive: true });
-    writeFileSync(join(runsRoot, "no-state-dir", "other.txt"), "nope", "utf-8");
+    mkdirSync(join(runsDir, "no-state-dir"), { recursive: true });
+    writeFileSync(join(runsDir, "no-state-dir", "other.txt"), "nope", "utf-8");
 
     // Directory with invalid JSON state.json
-    mkdirSync(join(runsRoot, "corrupt-json"), { recursive: true });
+    mkdirSync(join(runsDir, "corrupt-json"), { recursive: true });
     writeFileSync(
-      join(runsRoot, "corrupt-json", "state.json"),
+      join(runsDir, "corrupt-json", "state.json"),
       "{not valid json",
       "utf-8",
     );
 
     // Directory with valid JSON that does not satisfy the state schema
-    mkdirSync(join(runsRoot, "invalid-schema"), { recursive: true });
+    mkdirSync(join(runsDir, "invalid-schema"), { recursive: true });
     writeFileSync(
-      join(runsRoot, "invalid-schema", "state.json"),
+      join(runsDir, "invalid-schema", "state.json"),
       JSON.stringify({
         run_id: "invalid-schema",
         status: "not-a-real-status",
@@ -191,19 +277,158 @@ describe("listRuns", () => {
     );
 
     // Valid runs that should still be returned
-    writeRunState(repoRoot, "valid-older", {
+    writeRunState(runsDir, "valid-older", {
       status: "running",
       startedAt: "2026-02-01T00:00:00.000Z",
+      repoRoot: repo,
     });
-    writeRunState(repoRoot, "valid-newer", {
+    writeRunState(runsDir, "valid-newer", {
       status: "completed",
       startedAt: "2026-02-02T00:00:00.000Z",
+      repoRoot: repo,
     });
 
-    expect(listRuns(repoRoot)).toEqual([
-      expectedSummary("valid-newer", "completed", "2026-02-02T00:00:00.000Z"),
-      expectedSummary("valid-older", "running", "2026-02-01T00:00:00.000Z"),
+    const repoName = basename(repo);
+    expect(listRuns(runsDir)).toEqual([
+      expectedSummary(
+        "valid-newer",
+        repoName,
+        "completed",
+        "2026-02-02T00:00:00.000Z",
+        repo,
+      ),
+      expectedSummary(
+        "valid-older",
+        repoName,
+        "running",
+        "2026-02-01T00:00:00.000Z",
+        repo,
+      ),
     ]);
+  });
+
+  test("uses '-' as REPO for legacy runs without repo_root and omits repo_root", () => {
+    writeRunState(runsDir, "legacy-run", {
+      status: "completed",
+      startedAt: "2026-04-01T00:00:00.000Z",
+    });
+
+    const runs = listRuns(runsDir);
+    expect(runs).toEqual([
+      {
+        run_id: "legacy-run",
+        repo: "-",
+        status: "completed",
+        started_at: "2026-04-01T00:00:00.000Z",
+      },
+    ]);
+    expect("repo_root" in runs[0]!).toBe(false);
+  });
+
+  test("falls back to repo_root from tasks.json when absent in state.json", () => {
+    const repo = createTempDir("loom-tasks-repo-");
+    writeRunState(runsDir, "tasks-fallback", {
+      status: "awaiting_approval",
+      startedAt: "2026-04-02T00:00:00.000Z",
+      tasksRepoRoot: repo,
+    });
+
+    expect(listRuns(runsDir)).toEqual([
+      expectedSummary(
+        "tasks-fallback",
+        basename(repo),
+        "awaiting_approval",
+        "2026-04-02T00:00:00.000Z",
+        repo,
+      ),
+    ]);
+  });
+
+  test("lists runs across multiple repositories", () => {
+    const repoA = createTempDir("loom-repo-alpha-");
+    const repoB = createTempDir("loom-repo-beta-");
+
+    writeRunState(runsDir, "run-a", {
+      status: "completed",
+      startedAt: "2026-05-01T00:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRunState(runsDir, "run-b", {
+      status: "running",
+      startedAt: "2026-05-02T00:00:00.000Z",
+      repoRoot: repoB,
+    });
+
+    const runs = listRuns(runsDir);
+    expect(runs.map((r) => `${r.run_id}:${r.repo}`)).toEqual([
+      `run-b:${basename(repoB)}`,
+      `run-a:${basename(repoA)}`,
+    ]);
+  });
+
+  test("filters by repoRoot using canonicalized paths (including symlinks)", () => {
+    const base = createTempDir("loom-filter-repo-");
+    const realRepo = join(base, "real-repo");
+    mkdirSync(realRepo, { recursive: true });
+    const symlinkRepo = join(base, "symlink-repo");
+    symlinkSync(realRepo, symlinkRepo);
+
+    const otherRepo = createTempDir("loom-other-repo-");
+
+    writeRunState(runsDir, "matching-symlink", {
+      status: "completed",
+      startedAt: "2026-06-01T00:00:00.000Z",
+      repoRoot: symlinkRepo,
+    });
+    writeRunState(runsDir, "matching-real", {
+      status: "running",
+      startedAt: "2026-06-02T00:00:00.000Z",
+      repoRoot: realpathSync(realRepo),
+    });
+    writeRunState(runsDir, "other-repo", {
+      status: "completed",
+      startedAt: "2026-06-03T00:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+    writeRunState(runsDir, "legacy-no-repo", {
+      status: "completed",
+      startedAt: "2026-06-04T00:00:00.000Z",
+    });
+
+    const matching = listRuns(runsDir, { repoRoot: realRepo });
+    expect(matching.map((r) => r.run_id)).toEqual([
+      "matching-real",
+      "matching-symlink",
+    ]);
+    const byId = new Map(matching.map((r) => [r.run_id, r]));
+    expect(byId.get("matching-real")?.repo).toBe(basename(realRepo));
+    expect(byId.get("matching-symlink")?.repo).toBe(basename(symlinkRepo));
+  });
+});
+
+describe("loom status without a run ID", () => {
+  test("matches loom list start-time ordering with run ID as the tiebreaker", async () => {
+    writeRunState(runsDir, "run-z", {
+      status: "completed",
+      startedAt: "2026-12-26T13:00:00.000Z",
+    });
+    writeRunState(runsDir, "run-a", {
+      status: "completed",
+      startedAt: "2026-12-27T13:00:00.000Z",
+    });
+    writeRunState(runsDir, "run-b", {
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000-03:00", // Same instant as run-a.
+    });
+
+    const list = createIoCapture();
+    expect(await runCli(["list", "--json"], list)).toBe(0);
+    const listedRuns = JSON.parse(list.getOut()) as RunSummary[];
+
+    const status = createIoCapture();
+    expect(await runCli(["status", "--json"], status)).toBe(0);
+    expect(JSON.parse(status.getOut()).run_id).toBe("run-b");
+    expect(listedRuns.map((run) => run.run_id)).toEqual(["run-b", "run-a", "run-z"]);
   });
 });
 
@@ -217,16 +442,19 @@ describe("formatRunsTable", () => {
     const runs: RunSummary[] = [
       {
         run_id: "20261227-110000-middle",
+        repo: "repo-alpha",
         status: "running",
         started_at: "2026-12-27T11:00:00.000Z",
       },
       {
         run_id: "20261227-130000-newest",
+        repo: "repo-gamma",
         status: "awaiting_approval",
         started_at: "2026-12-27T13:00:00.000Z",
       },
       {
         run_id: "20261227-100000-oldest",
+        repo: "repo-beta",
         status: "completed",
         started_at: "2026-12-27T10:00:00.000Z",
       },
@@ -241,25 +469,29 @@ describe("formatRunsTable", () => {
     const headerLine = lines[0]!;
     const separatorLine = lines[1]!;
     const headerRunIdCol = headerLine.indexOf("RUN ID");
+    const headerRepoCol = headerLine.indexOf("REPO");
     const headerStatusCol = headerLine.indexOf("STATUS");
     const headerStartedCol = headerLine.indexOf("STARTED");
 
     expect(headerRunIdCol).toBe(0);
-    expect(headerStatusCol).toBeGreaterThan(headerRunIdCol);
+    expect(headerRepoCol).toBeGreaterThan(headerRunIdCol);
+    expect(headerStatusCol).toBeGreaterThan(headerRepoCol);
     expect(headerStartedCol).toBeGreaterThan(headerStatusCol);
 
     // Dashed separator row with one dashed group per column
-    expect(separatorLine).toMatch(/^-+\s+-+\s+-+$/);
-    expect(separatorLine.trim().split(/\s+/)).toHaveLength(3);
+    expect(separatorLine).toMatch(/^-+\s+-+\s+-+\s+-+$/);
+    expect(separatorLine.trim().split(/\s+/)).toHaveLength(4);
 
     for (let i = 0; i < runs.length; i++) {
       const run = runs[i]!;
       const row = lines[2 + i]!;
       expect(row).toContain(run.run_id);
+      expect(row).toContain(run.repo);
       expect(row).toContain(run.status);
       expect(row).toContain(run.started_at);
       // Columns align with the header columns and rows keep input order
       expect(row.indexOf(run.run_id)).toBe(headerRunIdCol);
+      expect(row.indexOf(run.repo)).toBe(headerRepoCol);
       expect(row.indexOf(run.status)).toBe(headerStatusCol);
       expect(row.indexOf(run.started_at)).toBe(headerStartedCol);
     }
@@ -268,11 +500,11 @@ describe("formatRunsTable", () => {
 
 describe("loom list CLI command", () => {
   test("prints 'No loom runs found.' when there are no runs", async () => {
-    const repoRoot = createTempDir("loom-list-cli-empty-");
+    const cwd = createTempDir("loom-list-cli-empty-");
     const io = createIoCapture();
 
     const code = await runCli(["list"], {
-      cwd: repoRoot,
+      cwd,
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -282,31 +514,36 @@ describe("loom list CLI command", () => {
     expect(io.getOut()).toBe("No loom runs found.\n");
   });
 
-  test("lists multiple runs sorted newest first with all statuses and timestamps", async () => {
-    const repoRoot = createTempDir("loom-list-cli-multi-");
+  test("lists multiple runs sorted newest first with REPO column and all statuses", async () => {
+    const repoAlpha = createTempDir("loom-cli-repo-alpha-");
+    const repoBeta = createTempDir("loom-cli-repo-beta-");
 
     // Create in scrambled order, use neutral IDs that do not embed status
     // words, and cover all requested statuses.
-    writeRunState(repoRoot, "run-delta", {
+    writeRunState(runsDir, "run-delta", {
       status: "aborted",
       startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repoAlpha,
     });
-    writeRunState(repoRoot, "run-beta", {
+    writeRunState(runsDir, "run-beta", {
       status: "running",
       startedAt: "2026-12-27T11:00:00.000Z",
+      repoRoot: repoBeta,
     });
-    writeRunState(repoRoot, "run-alpha", {
+    writeRunState(runsDir, "run-alpha", {
       status: "completed",
       startedAt: "2026-12-27T13:00:00.000Z",
+      repoRoot: repoAlpha,
     });
-    writeRunState(repoRoot, "run-gamma", {
+    writeRunState(runsDir, "run-gamma", {
       status: "awaiting_approval",
       startedAt: "2026-12-27T12:00:00.000Z",
     });
 
     const io = createIoCapture();
+    const cwd = createTempDir("loom-list-cli-cwd-");
     const code = await runCli(["list"], {
-      cwd: repoRoot,
+      cwd,
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -319,33 +556,42 @@ describe("loom list CLI command", () => {
     expect(lines.length).toBeGreaterThanOrEqual(2);
 
     const headerCells = splitTableRow(lines[0]!);
-    expect(headerCells).toEqual(["RUN ID", "STATUS", "STARTED"]);
+    expect(headerCells).toEqual(["RUN ID", "REPO", "STATUS", "STARTED"]);
+
+    const separatorCells = splitTableRow(lines[1]!);
+    expect(separatorCells).toHaveLength(4);
+    expect(separatorCells.every((cell) => /^-+$/.test(cell))).toBe(true);
 
     const dataLines = lines.slice(2);
     expect(dataLines).toHaveLength(4);
 
     const expectedOrder: Array<{
       runId: string;
+      repo: string;
       status: RunStatus;
       startedAt: string;
     }> = [
       {
         runId: "run-alpha",
+        repo: basename(repoAlpha),
         status: "completed",
         startedAt: "2026-12-27T13:00:00.000Z",
       },
       {
         runId: "run-gamma",
+        repo: "-",
         status: "awaiting_approval",
         startedAt: "2026-12-27T12:00:00.000Z",
       },
       {
         runId: "run-beta",
+        repo: basename(repoBeta),
         status: "running",
         startedAt: "2026-12-27T11:00:00.000Z",
       },
       {
         runId: "run-delta",
+        repo: basename(repoAlpha),
         status: "aborted",
         startedAt: "2026-12-27T10:00:00.000Z",
       },
@@ -353,24 +599,30 @@ describe("loom list CLI command", () => {
 
     expectedOrder.forEach((expected, index) => {
       const cells = splitTableRow(dataLines[index]!);
-      expect(cells).toEqual([expected.runId, expected.status, expected.startedAt]);
+      expect(cells).toEqual([
+        expected.runId,
+        expected.repo,
+        expected.status,
+        expected.startedAt,
+      ]);
     });
   });
 
   test("--json outputs a valid RunSummary array sorted newest first", async () => {
-    const repoRoot = createTempDir("loom-list-cli-json-");
-    writeRunState(repoRoot, "run-old", {
+    const repo = createTempDir("loom-cli-json-repo-");
+    writeRunState(runsDir, "run-old", {
       status: "aborted",
       startedAt: "2026-12-27T08:00:00.000Z",
+      repoRoot: repo,
     });
-    writeRunState(repoRoot, "run-new", {
+    writeRunState(runsDir, "run-new", {
       status: "completed",
       startedAt: "2026-12-27T09:00:00.000Z",
     });
 
     const io = createIoCapture();
     const code = await runCli(["list", "--json"], {
-      cwd: repoRoot,
+      cwd: createTempDir("loom-list-cli-json-cwd-"),
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -381,17 +633,27 @@ describe("loom list CLI command", () => {
     const parsed = JSON.parse(io.getOut()) as RunSummary[];
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed).toEqual([
-      expectedSummary("run-new", "completed", "2026-12-27T09:00:00.000Z"),
-      expectedSummary("run-old", "aborted", "2026-12-27T08:00:00.000Z"),
+      expectedSummary(
+        "run-new",
+        "-",
+        "completed",
+        "2026-12-27T09:00:00.000Z",
+      ),
+      expectedSummary(
+        "run-old",
+        basename(repo),
+        "aborted",
+        "2026-12-27T08:00:00.000Z",
+        repo,
+      ),
     ]);
   });
 
   test("--json outputs [] when there are no runs", async () => {
-    const repoRoot = createTempDir("loom-list-cli-json-empty-");
     const io = createIoCapture();
 
     const code = await runCli(["list", "--json"], {
-      cwd: repoRoot,
+      cwd: createTempDir("loom-list-cli-json-empty-"),
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -399,6 +661,179 @@ describe("loom list CLI command", () => {
     expect(code).toBe(0);
     expect(io.getErr()).toBe("");
     expect(JSON.parse(io.getOut())).toEqual([]);
+  });
+
+  test("works from a directory outside any git repository and lists runs across repositories", async () => {
+    const repoAlpha = createTempDir("loom-cli-outside-alpha-");
+    const repoBeta = createTempDir("loom-cli-outside-beta-");
+    const outsideGit = createTempDir("loom-cli-outside-cwd-");
+
+    writeRunState(runsDir, "run-from-alpha", {
+      status: "completed",
+      startedAt: "2026-07-01T00:00:00.000Z",
+      repoRoot: repoAlpha,
+    });
+    writeRunState(runsDir, "run-from-beta", {
+      status: "running",
+      startedAt: "2026-07-02T00:00:00.000Z",
+      repoRoot: repoBeta,
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["list"], {
+      cwd: outsideGit,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+
+    expect(code).toBe(0);
+    expect(io.getErr()).toBe("");
+
+    const lines = io.getOut().trimEnd().split("\n");
+    const dataLines = lines.slice(2);
+    expect(dataLines).toHaveLength(2);
+    expect(splitTableRow(dataLines[0]!)).toEqual([
+      "run-from-beta",
+      basename(repoBeta),
+      "running",
+      "2026-07-02T00:00:00.000Z",
+    ]);
+    expect(splitTableRow(dataLines[1]!)).toEqual([
+      "run-from-alpha",
+      basename(repoAlpha),
+      "completed",
+      "2026-07-01T00:00:00.000Z",
+    ]);
+  });
+
+  test("--here filters to runs for the current git repository (including from subdirectories)", async () => {
+    const repoRoot = await initTempRepo("current-repo");
+    const otherRepo = await initTempRepo("other-repo");
+    const nestedDir = join(repoRoot, "src", "nested");
+    mkdirSync(nestedDir, { recursive: true });
+
+    writeRunState(runsDir, "run-current-old", {
+      status: "completed",
+      startedAt: "2026-08-01T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+    });
+    writeRunState(runsDir, "run-current-new", {
+      status: "running",
+      startedAt: "2026-08-02T00:00:00.000Z",
+      repoRoot: repoRoot,
+    });
+    writeRunState(runsDir, "run-other", {
+      status: "completed",
+      startedAt: "2026-08-03T00:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+    writeRunState(runsDir, "run-legacy", {
+      status: "completed",
+      startedAt: "2026-08-04T00:00:00.000Z",
+    });
+
+    // Invoke from repo root
+    const rootIo = createIoCapture();
+    const rootCode = await runCli(["list", "--here"], {
+      cwd: repoRoot,
+      stdout: rootIo.stdout,
+      stderr: rootIo.stderr,
+    });
+    expect(rootCode).toBe(0);
+    expect(rootIo.getErr()).toBe("");
+    const rootDataLines = rootIo.getOut().trimEnd().split("\n").slice(2);
+    expect(rootDataLines).toHaveLength(2);
+    for (const line of rootDataLines) {
+      expect(splitTableRow(line)[1]).toBe(basename(repoRoot));
+      expect(line).not.toContain("run-other");
+      expect(line).not.toContain("run-legacy");
+    }
+    expect(rootIo.getOut()).toContain("run-current-new");
+    expect(rootIo.getOut()).toContain("run-current-old");
+
+    // Invoke from a nested subdirectory
+    const nestedIo = createIoCapture();
+    const nestedCode = await runCli(["list", "--here"], {
+      cwd: nestedDir,
+      stdout: nestedIo.stdout,
+      stderr: nestedIo.stderr,
+    });
+    expect(nestedCode).toBe(0);
+    expect(nestedIo.getErr()).toBe("");
+    expect(nestedIo.getOut()).toBe(rootIo.getOut());
+  });
+
+  test("--here --json filters to runs for the current git repository", async () => {
+    const repoRoot = await initTempRepo("current-repo-json");
+    const otherRepo = await initTempRepo("other-repo-json");
+    const nestedDir = join(repoRoot, "sub", "dir");
+    mkdirSync(nestedDir, { recursive: true });
+
+    writeRunState(runsDir, "run-current", {
+      status: "completed",
+      startedAt: "2026-09-01T00:00:00.000Z",
+      repoRoot: realpathSync(repoRoot),
+    });
+    writeRunState(runsDir, "run-other", {
+      status: "running",
+      startedAt: "2026-09-02T00:00:00.000Z",
+      repoRoot: otherRepo,
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["list", "--here", "--json"], {
+      cwd: nestedDir,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+
+    expect(code).toBe(0);
+    expect(io.getErr()).toBe("");
+    expect(JSON.parse(io.getOut())).toEqual([
+      expectedSummary(
+        "run-current",
+        basename(repoRoot),
+        "completed",
+        "2026-09-01T00:00:00.000Z",
+        realpathSync(repoRoot),
+      ),
+    ]);
+  });
+
+  test("--here exits non-zero with an error outside a git repository", async () => {
+    const repo = createTempDir("loom-cli-here-nonrepo-repo-");
+    writeRunState(runsDir, "run-any", {
+      status: "completed",
+      startedAt: "2026-10-01T00:00:00.000Z",
+      repoRoot: repo,
+    });
+
+    const outside = createTempDir("loom-cli-here-nonrepo-cwd-");
+    const io = createIoCapture();
+    const code = await runCli(["list", "--here"], {
+      cwd: outside,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+
+    expect(code).toBe(1);
+    expect(io.getOut()).toBe("");
+    expect(io.getErr()).toMatch(/--here/);
+    expect(io.getErr()).toMatch(/git repository/i);
+  });
+
+  test("--here --json also exits non-zero outside a git repository", async () => {
+    const outside = createTempDir("loom-cli-here-json-nonrepo-");
+    const io = createIoCapture();
+    const code = await runCli(["list", "--here", "--json"], {
+      cwd: outside,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+
+    expect(code).toBe(1);
+    expect(io.getOut()).toBe("");
+    expect(io.getErr()).toMatch(/--here/);
   });
 
   test("--help usage output includes the list command", async () => {
@@ -411,6 +846,6 @@ describe("loom list CLI command", () => {
 
     expect(code).toBe(0);
     expect(io.getOut()).toContain("Usage: loom");
-    expect(io.getOut()).toMatch(/^\s*list\b/m);
+    expect(io.getOut()).toMatch(/^\s*list \[--here\] \[--json\]/m);
   });
 });

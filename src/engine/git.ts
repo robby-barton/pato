@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export type GitErrorCode =
   | "GIT_COMMAND_FAILED"
@@ -199,6 +199,19 @@ export async function getHeadSha(cwd: string): Promise<string> {
   return res.stdout.trim();
 }
 
+/**
+ * Returns the absolute path to the git repository top-level directory containing `cwd`,
+ * or `null` when `cwd` is not inside a git repository.
+ */
+export async function getRepoRoot(cwd: string): Promise<string | null> {
+  const res = await runGit(["rev-parse", "--show-toplevel"], cwd);
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  const root = res.stdout.trim();
+  return root.length > 0 ? root : null;
+}
+
 export async function getCurrentBranch(cwd: string): Promise<string | null> {
   const res = await runGit(["symbolic-ref", "--short", "-q", "HEAD"], cwd);
   if (res.exitCode !== 0) {
@@ -259,7 +272,7 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
     );
   }
 
-  const worktreePath = getWorktreePath(worktreeRoot, runId, taskId);
+  const worktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, taskId);
   const branch = getTaskBranchName(runId, taskId);
 
   if (force) {
@@ -302,10 +315,16 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
  */
 export async function removeWorktree(options: RemoveWorktreeOptions): Promise<void> {
   const { repoRoot, worktreePath, branch } = options;
+  // Legacy runs may record a repo-relative worktree path; normalize against repoRoot so
+  // git and the filesystem fallback never operate relative to an unrelated process cwd.
+  const resolvedWorktreePath = resolve(repoRoot, worktreePath);
 
-  const removeRes = await runGit(["worktree", "remove", "--force", worktreePath], repoRoot);
-  if (removeRes.exitCode !== 0 && existsSync(worktreePath)) {
-    rmSync(worktreePath, { recursive: true, force: true });
+  const removeRes = await runGit(
+    ["worktree", "remove", "--force", resolvedWorktreePath],
+    repoRoot,
+  );
+  if (removeRes.exitCode !== 0 && existsSync(resolvedWorktreePath)) {
+    rmSync(resolvedWorktreePath, { recursive: true, force: true });
   }
   await runGit(["worktree", "prune"], repoRoot);
 

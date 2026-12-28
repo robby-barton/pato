@@ -5,7 +5,7 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   buildBuilderPrompt,
   buildInvestigatorPrompt,
@@ -157,6 +157,7 @@ export function createInitialState(
         : "done";
   return {
     run_id: tasksFile.run_id,
+    ...(tasksFile.repo_root !== undefined ? { repo_root: tasksFile.repo_root } : {}),
     status,
     stage,
     error: null,
@@ -181,8 +182,11 @@ function truncateText(text: string, maxChars = 4_000): string {
 }
 
 export interface RunOrchestratorOptions {
-  /** Root directory of the target git repository. */
-  repoRoot: string;
+  /**
+   * Root directory of the target git repository. Optional; when omitted, falls back to
+   * `repo_root` recorded in `state.json`/`tasks.json`.
+   */
+  repoRoot?: string;
   /** Run directory containing `tasks.json`, `spec.md`, `state.json`, and `logs/`. */
   runDir: string;
   /** Resolved Loom configuration. */
@@ -207,7 +211,7 @@ export interface OrchestratorResult {
 export async function runOrchestrator(
   options: RunOrchestratorOptions,
 ): Promise<OrchestratorResult> {
-  const { repoRoot, runDir, config } = options;
+  const { runDir, config } = options;
   const adapters = options.adapters ?? createDefaultAdapterRegistry();
   const log = options.log ?? (() => {});
 
@@ -234,6 +238,13 @@ export async function runOrchestrator(
     }
   } else {
     state = createInitialState(tasksFile, "running", options.pid ?? process.pid);
+  }
+
+  const repoRoot = options.repoRoot ?? state.repo_root ?? tasksFile.repo_root;
+  if (repoRoot === undefined) {
+    throw new Error(
+      "Missing repo_root: provide options.repoRoot or record repo_root in state.json/tasks.json",
+    );
   }
 
   const persistState = () => {
@@ -266,6 +277,7 @@ export async function runOrchestrator(
     }
   };
 
+  state.repo_root = state.repo_root ?? tasksFile.repo_root ?? resolve(repoRoot);
   state.status = "running";
   state.stage = "executing";
   state.error = null;
@@ -300,6 +312,10 @@ export async function runOrchestrator(
   const gateSem = new Semaphore(config.engine.max_concurrent_gates);
   const mergeLock = new MergeLock();
 
+  // Git interprets relative worktree paths against repoRoot, while filesystem and agent
+  // operations use them relative to the process cwd. Normalize once so they always agree.
+  const worktreeRoot = resolve(repoRoot, config.engine.worktree_root);
+
   const builderAdapter = adapters.get(config.roles.builder.harness);
   const investigatorAdapter = adapters.get(config.roles.investigator.harness);
   const reviewerAdapter = adapters.get(config.roles.reviewer.harness);
@@ -312,7 +328,7 @@ export async function runOrchestrator(
     try {
       worktree = await createWorktree({
         repoRoot,
-        worktreeRoot: config.engine.worktree_root,
+        worktreeRoot,
         runId: tasksFile.run_id,
         taskId: task.id,
         featureBranch: tasksFile.feature_branch,
@@ -690,7 +706,7 @@ export async function runOrchestrator(
     log(`Running ${config.e2e_gates.length} e2e gate(s) on ${tasksFile.feature_branch}`);
     e2eResult = await runE2eGates({
       repoRoot,
-      worktreeRoot: config.engine.worktree_root,
+      worktreeRoot,
       runId: tasksFile.run_id,
       featureBranch: tasksFile.feature_branch,
       worktreeSetup: config.worktree_setup,
@@ -766,7 +782,7 @@ async function runE2eGates(options: {
     return runCommands(e2eGates, { cwd: repoRoot });
   }
 
-  const e2eWorktreePath = getWorktreePath(worktreeRoot, runId, "e2e");
+  const e2eWorktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, "e2e");
   await removeWorktree({ repoRoot, worktreePath: e2eWorktreePath });
   mkdirSync(dirname(e2eWorktreePath), { recursive: true });
 

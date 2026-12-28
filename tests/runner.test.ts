@@ -1,14 +1,15 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
@@ -37,12 +38,19 @@ import {
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
+const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+let runsDir = "";
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
 }
+
+beforeEach(() => {
+  runsDir = makeTempDir("loom-runner-runs-");
+  process.env.LOOM_RUNS_DIR = runsDir;
+});
 
 async function initTempRepo(): Promise<{
   base: string;
@@ -53,7 +61,7 @@ async function initTempRepo(): Promise<{
   const base = makeTempDir("loom-runner-test-");
   const repoRoot = join(base, "repo");
   const worktreeRoot = join(base, "worktrees");
-  const runDir = join(repoRoot, ".loom", "runs", "20261227-120000-test");
+  const runDir = join(runsDir, "20261227-120000-test");
   mkdirSync(repoRoot, { recursive: true });
   mkdirSync(runDir, { recursive: true });
 
@@ -67,7 +75,8 @@ async function initTempRepo(): Promise<{
   await runGit(["add", "-A"], repoRoot);
   await runGit(["commit", "-m", "initial commit"], repoRoot);
 
-  return { base, repoRoot, worktreeRoot, runDir };
+  // Git reports canonical paths (resolving symlinks such as /var -> /private/var on macOS).
+  return { base, repoRoot: realpathSync(repoRoot), worktreeRoot, runDir };
 }
 
 function makeTestConfig(
@@ -158,6 +167,11 @@ function detectRoleFromLogPath(logPath: string): {
 }
 
 afterEach(() => {
+  if (originalLoomRunsDir === undefined) {
+    delete process.env.LOOM_RUNS_DIR;
+  } else {
+    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -581,6 +595,7 @@ describe("runOrchestrator integration", () => {
       run_id: "20261227-120000-test",
       base_branch: "main",
       feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
       tasks: [
         {
           id: "t1",
@@ -703,6 +718,7 @@ describe("runOrchestrator integration", () => {
       run_id: "20261227-120000-test",
       base_branch: "main",
       feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
       tasks: [
         {
           id: "t1",
@@ -797,6 +813,7 @@ describe("runOrchestrator integration", () => {
       run_id: "20261227-120000-test",
       base_branch: "main",
       feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
       tasks: [
         {
           id: "t1",
@@ -924,6 +941,7 @@ describe("runOrchestrator integration", () => {
       run_id: "20261227-120000-test",
       base_branch: "main",
       feature_branch: "feat/20261227-120000-test",
+      repo_root: repoRoot,
       tasks: [
         {
           id: "t1",
@@ -1003,6 +1021,7 @@ describe("runOrchestrator integration", () => {
       run_id: runId,
       base_branch: "main",
       feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
       tasks: [
         {
           id: "t1",
@@ -1119,6 +1138,7 @@ describe("runOrchestrator integration", () => {
     // Write valid state.json, but corrupt tasks.json so _daemon throws an uncaught error
     writeStateAtomic(join(runDir, "state.json"), {
       run_id: runId,
+      repo_root: repoRoot,
       status: "running",
       stage: "executing",
       error: null,
@@ -1174,5 +1194,294 @@ describe("runOrchestrator integration", () => {
     expect(statusOut).toContain(
       "Long untruncated task failure message that exceeds eighty characters in length and spans\nmultiple lines for full visibility.",
     );
+  });
+
+  test("resolves a relative worktree_root against repoRoot", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Relative worktree task",
+          depends_on: [],
+          files: ["relative.txt"],
+          instructions: "Create relative.txt",
+          acceptance_criteria: ["relative.txt exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    let builderCwd = "";
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          builderCwd = opts.cwd;
+          writeFileSync(join(opts.cwd, "relative.txt"), "ok\n", "utf-8");
+          return { rawOutput: "implemented", exitCode: 0, timedOut: false };
+        }
+        return {
+          rawOutput: JSON.stringify({ approved: true, issues: [] }),
+          exitCode: 0,
+          timedOut: false,
+        };
+      },
+    };
+
+    const config = makeTestConfig("../worktrees");
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.status).toBe("completed");
+    expect(isAbsolute(builderCwd)).toBe(true);
+    expect(builderCwd).toBe(resolve(repoRoot, "../worktrees", `${runId}-t1`));
+    expect(existsSync(worktreeRoot)).toBe(true);
+  });
+
+  test("status and _daemon resolve runs from LOOM_RUNS_DIR when invoked outside repoRoot", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const outsideCwd = makeTempDir("loom-runner-outside-");
+    const globalConfigPath = join(makeTempDir("loom-runner-cfg-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
+      "utf-8",
+    );
+
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [],
+    };
+    writeRunFiles(runDir, tasksFile);
+    const now = new Date().toISOString();
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: now,
+      updated_at: now,
+      tasks: {},
+    });
+
+    // `loom status` reads state from LOOM_RUNS_DIR/<run-id> without relying on cwd
+    let statusOut = "";
+    const statusCode = await runCli(["status", runId], {
+      cwd: outsideCwd,
+      stdout: (text) => {
+        statusOut += text;
+      },
+      stderr: () => {},
+    });
+    expect(statusCode).toBe(0);
+    expect(statusOut).toContain(`Run:       ${runId}`);
+    expect(statusOut).toContain(`Repo:      ${repoRoot}`);
+    expect(statusOut).toContain("Status:    awaiting_approval");
+
+    // `loom _daemon` runs against the recorded repo_root from outside the repo
+    let daemonErr = "";
+    const daemonCode = await runCli(["_daemon", runId], {
+      cwd: outsideCwd,
+      globalConfigPath,
+      stdout: () => {},
+      stderr: (text) => {
+        daemonErr += text;
+      },
+    });
+    expect(daemonCode).toBe(0);
+    expect(daemonErr).not.toContain("Daemon failed:");
+
+    const persisted = readStateFile(join(runDir, "state.json"));
+    expect(persisted.status).toBe("completed");
+    expect(persisted.stage).toBe("done");
+    expect(persisted.repo_root).toBe(repoRoot);
+    expect(existsSync(join(repoRoot, ".loom", "runs"))).toBe(false);
+  });
+
+  test("legacy state.json lacking repo_root still works via tasks.json or git fallback", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const outsideCwd = makeTempDir("loom-runner-legacy-outside-");
+    const globalConfigPath = join(makeTempDir("loom-runner-legacy-cfg-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
+      "utf-8",
+    );
+
+    // tasks.json records repo_root while state.json is a legacy file without it
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [],
+    };
+    writeRunFiles(runDir, tasksFile);
+    const now = new Date().toISOString();
+    writeFileSync(
+      join(runDir, "state.json"),
+      JSON.stringify({
+        run_id: runId,
+        status: "awaiting_approval",
+        pid: null,
+        started_at: now,
+        updated_at: now,
+        tasks: {},
+      }),
+      "utf-8",
+    );
+
+    // status falls back to tasks.json repo_root when state.json lacks it
+    let statusOut = "";
+    const statusCode = await runCli(["status", runId], {
+      cwd: outsideCwd,
+      stdout: (text) => {
+        statusOut += text;
+      },
+      stderr: () => {},
+    });
+    expect(statusCode).toBe(0);
+    expect(statusOut).toContain(`Repo:      ${repoRoot}`);
+
+    // _daemon uses tasks.json repo_root and persists it into state.json
+    const daemonCode = await runCli(["_daemon", runId], {
+      cwd: outsideCwd,
+      globalConfigPath,
+      stdout: () => {},
+      stderr: () => {},
+    });
+    expect(daemonCode).toBe(0);
+    const persisted = readStateFile(join(runDir, "state.json"));
+    expect(persisted.status).toBe("completed");
+    expect(persisted.repo_root).toBe(repoRoot);
+
+    // A fully legacy run (no repo_root anywhere) still works when cwd is in the repo
+    const legacyRunId = "20261227-120000-legacy";
+    const legacyRunDir = join(runsDir, legacyRunId);
+    mkdirSync(legacyRunDir, { recursive: true });
+    writeRunFiles(legacyRunDir, {
+      run_id: legacyRunId,
+      base_branch: "main",
+      feature_branch: `feat/${legacyRunId}`,
+      tasks: [],
+    });
+    writeFileSync(
+      join(legacyRunDir, "state.json"),
+      JSON.stringify({
+        run_id: legacyRunId,
+        status: "awaiting_approval",
+        pid: null,
+        started_at: now,
+        updated_at: now,
+        tasks: {},
+      }),
+      "utf-8",
+    );
+
+    const legacyDaemonCode = await runCli(["_daemon", legacyRunId], {
+      cwd: repoRoot,
+      globalConfigPath,
+      stdout: () => {},
+      stderr: () => {},
+    });
+    expect(legacyDaemonCode).toBe(0);
+    const legacyPersisted = readStateFile(join(legacyRunDir, "state.json"));
+    expect(legacyPersisted.status).toBe("completed");
+    expect(legacyPersisted.repo_root).toBe(repoRoot);
+
+    // Without repo_root and outside any git repo, the error is clear
+    const unrecordedRunId = "20261227-120000-unrecorded";
+    const unrecordedRunDir = join(runsDir, unrecordedRunId);
+    mkdirSync(unrecordedRunDir, { recursive: true });
+    writeRunFiles(unrecordedRunDir, {
+      run_id: unrecordedRunId,
+      base_branch: "main",
+      feature_branch: `feat/${unrecordedRunId}`,
+      tasks: [],
+    });
+    writeFileSync(
+      join(unrecordedRunDir, "state.json"),
+      JSON.stringify({
+        run_id: unrecordedRunId,
+        status: "awaiting_approval",
+        pid: null,
+        started_at: now,
+        updated_at: now,
+        tasks: {},
+      }),
+      "utf-8",
+    );
+
+    let unrecordedErr = "";
+    const unrecordedCode = await runCli(["_daemon", unrecordedRunId], {
+      cwd: outsideCwd,
+      globalConfigPath,
+      stdout: () => {},
+      stderr: (text) => {
+        unrecordedErr += text;
+      },
+    });
+    expect(unrecordedCode).toBe(1);
+    expect(unrecordedErr).toContain("repo_root");
+    const unrecordedState = readStateFile(join(unrecordedRunDir, "state.json"));
+    expect(unrecordedState.status).toBe("partial_failure");
+    expect(unrecordedState.error).toContain("repo_root");
+  });
+
+  test("_daemon reports corrupt tasks.json for a legacy run without repo_root instead of a missing-repo error", async () => {
+    await initTempRepo();
+    const runId = "20261227-120000-corrupt-tasks";
+    const runDir = join(runsDir, runId);
+    const outsideCwd = makeTempDir("loom-runner-corrupt-outside-");
+    mkdirSync(runDir, { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(
+      join(runDir, "state.json"),
+      JSON.stringify({
+        run_id: runId,
+        status: "running",
+        pid: process.pid,
+        started_at: now,
+        updated_at: now,
+        tasks: {},
+      }),
+      "utf-8",
+    );
+    writeFileSync(join(runDir, "tasks.json"), "{ invalid json", "utf-8");
+
+    let daemonErr = "";
+    const daemonCode = await runCli(["_daemon", runId], {
+      cwd: outsideCwd,
+      stdout: () => {},
+      stderr: (text) => {
+        daemonErr += text;
+      },
+    });
+    expect(daemonCode).toBe(1);
+    expect(daemonErr).toContain("Daemon failed:");
+
+    const persisted = readStateFile(join(runDir, "state.json"));
+    expect(persisted.status).toBe("partial_failure");
+    expect(persisted.stage).toBe("done");
+    expect(persisted.pid).toBeNull();
+    expect(persisted.error).toBeTruthy();
+    expect(persisted.error).not.toContain("does not record repo_root");
+    expect(persisted.error).not.toContain("not inside a git repository");
   });
 });

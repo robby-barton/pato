@@ -7,12 +7,17 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  statSync,
+  realpathSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, type CliConfigOverrides } from "./config.ts";
+import {
+  expandTilde,
+  loadConfig,
+  resolveRunsDir,
+  type CliConfigOverrides,
+} from "./config.ts";
 import {
   AdapterRegistry,
   createDefaultAdapterRegistry,
@@ -22,6 +27,7 @@ import { prepareDag, renderPlanMarkdown, validateDag } from "./engine/dag.ts";
 import {
   ensureFeatureBranch,
   getCurrentBranch,
+  getRepoRoot,
   getTaskBranchName,
   removeWorktree,
 } from "./engine/git.ts";
@@ -58,6 +64,7 @@ export interface SpawnDaemonOptions {
   repoRoot: string;
   runDir: string;
   runId: string;
+  runsDir?: string;
   cliOverrides: CliConfigOverrides;
   globalConfigPath?: string;
   gatesConfigPath?: string;
@@ -67,6 +74,7 @@ export interface CliDependencies {
   cwd?: string;
   globalConfigPath?: string;
   gatesConfigPath?: string;
+  runsDir?: string;
   adapters?: AdapterRegistry;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
@@ -88,6 +96,7 @@ const VALUE_FLAGS = new Set([
 
 const BOOLEAN_FLAGS = new Set([
   "--foreground",
+  "--here",
   "--json",
   "--help",
   "-h",
@@ -182,56 +191,60 @@ export function generateRunId(input: string, now = new Date()): string {
   return `${datePart}-${timePart}-${slugify(input)}`;
 }
 
-export function getRunsRoot(repoRoot: string): string {
-  return join(repoRoot, ".loom", "runs");
+export function getRunsRoot(options: { globalConfigPath?: string; runsDir?: string } = {}): string {
+  return (
+    options.runsDir ??
+    resolveRunsDir({
+      globalConfigPath: options.globalConfigPath ?? process.env.LOOM_GLOBAL_CONFIG,
+    })
+  );
 }
 
-export function getRunDir(repoRoot: string, runId: string): string {
-  return join(getRunsRoot(repoRoot), runId);
+export function getRunDir(runsRoot: string, runId: string): string {
+  return join(runsRoot, runId);
 }
 
-export function findMostRecentRunId(repoRoot: string): string | null {
-  const runsRoot = getRunsRoot(repoRoot);
-  if (!existsSync(runsRoot)) {
-    return null;
-  }
-
-  const entries = readdirSync(runsRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(join(runsRoot, entry.name, "state.json")))
-    .map((entry) => ({
-      name: entry.name,
-      mtimeMs: statSync(join(runsRoot, entry.name, "state.json")).mtimeMs,
-    }));
-
-  if (entries.length === 0) {
-    return null;
-  }
-
-  // Prefer lexicographical descending order (YYYYMMDD-HHMMSS-<slug>), tie-break by mtime
-  entries.sort((a, b) => {
-    const cmp = b.name.localeCompare(a.name);
-    if (cmp !== 0) {
-      return cmp;
+/**
+ * Atomically reserves a new run directory under `runsRoot`.
+ *
+ * Run IDs are only unique to the second and prompt slug, so concurrent plans of the
+ * same prompt (even in different repositories) can collide in the shared runs directory.
+ * `mkdirSync` without `recursive` is atomic: the winner keeps the base ID and losers
+ * retry with a numeric suffix instead of overwriting an existing run.
+ */
+function reserveRunDir(
+  runsRoot: string,
+  baseRunId: string,
+): { runId: string; runDir: string } {
+  mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+  for (let suffix = 1; suffix <= 10_000; suffix++) {
+    const runId = suffix === 1 ? baseRunId : `${baseRunId}-${suffix}`;
+    const runDir = getRunDir(runsRoot, runId);
+    try {
+      mkdirSync(runDir, { mode: 0o700 });
+      return { runId, runDir };
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        continue;
+      }
+      throw err;
     }
-    return b.mtimeMs - a.mtimeMs;
-  });
-
-  return entries[0]!.name;
+  }
+  throw new Error(
+    `Unable to reserve a unique run directory in ${runsRoot} for "${baseRunId}"`,
+  );
 }
 
-export interface RunSummary {
-  run_id: string;
-  status: RunStatus;
-  started_at: string;
+interface StoredRun {
+  dirName: string;
+  state: StateFile;
 }
 
-export function listRuns(repoRoot: string): RunSummary[] {
-  const runsRoot = getRunsRoot(repoRoot);
+function* readStoredRuns(runsRoot: string): Generator<StoredRun> {
   if (!existsSync(runsRoot)) {
-    return [];
+    return;
   }
 
-  const runs: RunSummary[] = [];
   for (const entry of readdirSync(runsRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) {
       continue;
@@ -241,39 +254,103 @@ export function listRuns(repoRoot: string): RunSummary[] {
       continue;
     }
     try {
-      const state = readStateFile(statePath);
-      runs.push({
-        run_id: state.run_id,
-        status: state.status,
-        started_at: state.started_at,
-      });
+      yield { dirName: entry.name, state: readStateFile(statePath) };
     } catch {
-      // Skip corrupt or malformed state.json files
+      // Skip corrupt or malformed state.json files.
     }
   }
+}
 
-  runs.sort((a, b) => {
-    const aTime = Date.parse(a.started_at);
-    const bTime = Date.parse(b.started_at);
-    const aValid = Number.isFinite(aTime);
-    const bValid = Number.isFinite(bTime);
-    if (aValid && bValid && aTime !== bTime) {
-      return bTime - aTime;
-    }
-    if (aValid && !bValid) {
-      return -1;
-    }
-    if (!aValid && bValid) {
-      return 1;
-    }
-    const byStarted = b.started_at.localeCompare(a.started_at);
-    if (byStarted !== 0) {
-      return byStarted;
-    }
-    return b.run_id.localeCompare(a.run_id);
-  });
+type RunStart = Pick<StateFile, "started_at" | "run_id">;
 
-  return runs;
+function compareRunStarts(a: RunStart, b: RunStart): number {
+  const aTime = Date.parse(a.started_at);
+  const bTime = Date.parse(b.started_at);
+  const aValid = Number.isFinite(aTime);
+  const bValid = Number.isFinite(bTime);
+  if (aValid !== bValid) {
+    return aValid ? -1 : 1;
+  }
+  // Preserve deterministic ordering for legacy timestamps that cannot be parsed.
+  const byStarted = aValid ? bTime - aTime : b.started_at.localeCompare(a.started_at);
+  return byStarted || b.run_id.localeCompare(a.run_id);
+}
+
+export function findMostRecentRunId(runsRoot: string): string | null {
+  let latest: StoredRun | undefined;
+  for (const run of readStoredRuns(runsRoot)) {
+    if (latest === undefined || compareRunStarts(run.state, latest.state) < 0) {
+      latest = run;
+    }
+  }
+  return latest?.dirName ?? null;
+}
+
+export interface RunSummary {
+  run_id: string;
+  repo: string;
+  status: RunStatus;
+  started_at: string;
+  repo_root?: string;
+}
+
+/** Resolves symlinks when possible so repo comparisons are reliable. */
+export function canonicalizePath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const TasksRepoMetadataSchema = TasksFileSchema.pick({ repo_root: true });
+
+function readRunRepoRoot(runDir: string, stateRepoRoot?: string): string | undefined {
+  if (stateRepoRoot !== undefined) {
+    return stateRepoRoot;
+  }
+  const tasksPath = join(runDir, "tasks.json");
+  if (!existsSync(tasksPath)) {
+    return undefined;
+  }
+  try {
+    const metadata = TasksRepoMetadataSchema.safeParse(
+      JSON.parse(readFileSync(tasksPath, "utf-8")),
+    );
+    return metadata.success ? metadata.data.repo_root : undefined;
+  } catch {
+    // Ignore unreadable or malformed tasks.json and treat repo_root as unavailable.
+    return undefined;
+  }
+}
+
+export function listRuns(
+  runsRoot: string,
+  options: { repoRoot?: string } = {},
+): RunSummary[] {
+  const filterRepoRoot = options.repoRoot ? canonicalizePath(options.repoRoot) : undefined;
+  const runs: RunSummary[] = [];
+  for (const { dirName, state } of readStoredRuns(runsRoot)) {
+    const repoRoot = readRunRepoRoot(join(runsRoot, dirName), state.repo_root);
+    if (
+      filterRepoRoot !== undefined &&
+      (repoRoot === undefined || canonicalizePath(repoRoot) !== filterRepoRoot)
+    ) {
+      continue;
+    }
+    const summary: RunSummary = {
+      run_id: state.run_id,
+      repo: repoRoot ? basename(repoRoot) : "-",
+      status: state.status,
+      started_at: state.started_at,
+    };
+    if (repoRoot !== undefined) {
+      summary.repo_root = repoRoot;
+    }
+    runs.push(summary);
+  }
+
+  return runs.sort(compareRunStarts);
 }
 
 export function formatRunsTable(runs: RunSummary[]): string {
@@ -283,11 +360,13 @@ export function formatRunsTable(runs: RunSummary[]): string {
 
   const headers = {
     run_id: "RUN ID",
+    repo: "REPO",
     status: "STATUS",
     started_at: "STARTED",
   };
 
   const wRunId = Math.max(headers.run_id.length, ...runs.map((r) => r.run_id.length));
+  const wRepo = Math.max(headers.repo.length, ...runs.map((r) => r.repo.length));
   const wStatus = Math.max(headers.status.length, ...runs.map((r) => r.status.length));
   const wStarted = Math.max(
     headers.started_at.length,
@@ -295,13 +374,14 @@ export function formatRunsTable(runs: RunSummary[]): string {
   );
 
   const formatRow = (r: typeof headers) =>
-    `${r.run_id.padEnd(wRunId)}  ${r.status.padEnd(wStatus)}  ${r.started_at.padEnd(wStarted)}`.trimEnd();
+    `${r.run_id.padEnd(wRunId)}  ${r.repo.padEnd(wRepo)}  ${r.status.padEnd(wStatus)}  ${r.started_at.padEnd(wStarted)}`.trimEnd();
 
   const lines: string[] = [];
   lines.push(formatRow(headers));
   lines.push(
     formatRow({
       run_id: "-".repeat(wRunId),
+      repo: "-".repeat(wRepo),
       status: "-".repeat(wStatus),
       started_at: "-".repeat(wStarted),
     }),
@@ -340,8 +420,10 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
         ? `alive (pid ${state.pid})`
         : `exited (stale pid ${state.pid})`;
 
+  const repoRoot = state.repo_root ?? tasksFile?.repo_root;
   const lines: string[] = [
     `Run:       ${state.run_id}`,
+    ...(repoRoot !== undefined ? [`Repo:      ${repoRoot}`] : []),
     `Status:    ${state.status}`,
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
@@ -425,7 +507,7 @@ export function getUsageText(): string {
     '  plan "<prompt>" [--spec <file>] [--base <branch>]   Generate a task DAG and plan.md',
     '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
     "  approve <run-id> [--foreground]                     Approve plan and start daemon",
-    "  list [--json]                                       List all runs (newest first)",
+    "  list [--here] [--json]                              List all runs (newest first)",
     "  status [<run-id>] [--json]                          Show run & task statuses",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
@@ -454,14 +536,21 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
 
   const logFd = openSync(daemonLogPath, "a");
   try {
+    // The daemon changes cwd to repoRoot, so every path passed through the environment
+    // must already be resolved against the invoking process's cwd.
     const child = spawn(process.execPath, daemonArgs, {
       cwd: opts.repoRoot,
       detached: true,
       stdio: ["ignore", logFd, logFd],
       env: {
         ...process.env,
-        ...(opts.globalConfigPath ? { LOOM_GLOBAL_CONFIG: opts.globalConfigPath } : {}),
-        ...(opts.gatesConfigPath ? { LOOM_GATES_CONFIG: opts.gatesConfigPath } : {}),
+        ...(opts.runsDir ? { LOOM_RUNS_DIR: resolve(opts.runsDir) } : {}),
+        ...(opts.globalConfigPath
+          ? { LOOM_GLOBAL_CONFIG: resolve(opts.globalConfigPath) }
+          : {}),
+        ...(opts.gatesConfigPath
+          ? { LOOM_GATES_CONFIG: resolve(opts.gatesConfigPath) }
+          : {}),
       },
     });
     child.unref();
@@ -475,14 +564,14 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   }
 }
 
-function ensureRunExists(repoRoot: string, runId: string): {
+function ensureRunExists(runsRoot: string, runId: string): {
   runDir: string;
   tasksPath: string;
   planPath: string;
   specPath: string;
   statePath: string;
 } {
-  const runDir = getRunDir(repoRoot, runId);
+  const runDir = getRunDir(runsRoot, runId);
   const statePath = join(runDir, "state.json");
   if (!existsSync(runDir) || !existsSync(statePath)) {
     throw new Error(`Run "${runId}" not found at ${runDir}`);
@@ -494,6 +583,54 @@ function ensureRunExists(repoRoot: string, runId: string): {
     specPath: join(runDir, "spec.md"),
     statePath,
   };
+}
+
+/**
+ * Resolves the target repository root for a run from recorded metadata, falling back to
+ * detecting the git repo containing `fallbackCwd` only for legacy runs lacking `repo_root`.
+ */
+async function resolveRunRepoRoot(
+  runId: string,
+  recorded: string | undefined,
+  fallbackCwd: string,
+): Promise<string> {
+  if (recorded !== undefined) {
+    return recorded;
+  }
+
+  const detected = await getRepoRoot(fallbackCwd);
+  if (detected === null) {
+    throw new Error(
+      `Run "${runId}" does not record repo_root and ${fallbackCwd} is not inside a git repository; cannot determine the target repo`,
+    );
+  }
+  return detected;
+}
+
+/**
+ * Resolves a config path (CLI override or env var) against the invoking cwd once so the
+ * foreground commands, detached daemon spawn, and runs-dir lookup all read the same files.
+ */
+function resolveConfigPath(
+  configPath: string | undefined,
+  cwd: string,
+): string | undefined {
+  if (configPath === undefined) {
+    return undefined;
+  }
+  const trimmed = configPath.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const expanded = expandTilde(trimmed);
+  if (isAbsolute(expanded)) {
+    return expanded;
+  }
+  const relativeToCwd = resolve(cwd, expanded);
+  if (existsSync(relativeToCwd)) {
+    return relativeToCwd;
+  }
+  return resolve(expanded);
 }
 
 function syncStateTasksWithTasksFile(state: StateFile, tasksFile: TasksFile): StateFile {
@@ -512,7 +649,7 @@ async function handlePlan(
   flags: Map<string, string | boolean>,
   cliOverrides: CliConfigOverrides,
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath">,
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const promptArg = args.join(" ").trim();
   const specFileFlag = flags.get("--spec");
@@ -532,22 +669,33 @@ async function handlePlan(
   }
   const spec = specParts.join("\n\n");
 
+  const repoRoot = await getRepoRoot(deps.cwd);
+  if (repoRoot === null) {
+    throw new Error(
+      `Cannot run \`loom plan\`: ${deps.cwd} is not inside a git repository`,
+    );
+  }
+
   const baseFlag = flags.get("--base");
   const baseBranch =
     typeof baseFlag === "string" && baseFlag.trim().length > 0
       ? baseFlag.trim()
-      : ((await getCurrentBranch(deps.cwd)) ?? "main");
+      : ((await getCurrentBranch(repoRoot)) ?? "main");
 
-  const runId = generateRunId(promptArg || specFileContent);
+  const baseRunId = generateRunId(promptArg || specFileContent);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const { runId, runDir } = reserveRunDir(runsRoot, baseRunId);
   const featureBranch = `feat/${runId}`;
-  const runDir = getRunDir(deps.cwd, runId);
   const logsDir = join(runDir, "logs");
 
   mkdirSync(logsDir, { recursive: true });
   writeFileSync(join(runDir, "spec.md"), `${spec}\n`, "utf-8");
 
   const config = loadConfig({
-    repoRoot: deps.cwd,
+    repoRoot,
     globalConfigPath: deps.globalConfigPath,
     gatesConfigPath: deps.gatesConfigPath,
     cliOverrides,
@@ -555,7 +703,7 @@ async function handlePlan(
   });
 
   const plannerAdapter = deps.adapters.get(config.roles.planner.harness);
-  const contextFiles = loadContextFiles(deps.cwd, config.defaults.context_files);
+  const contextFiles = loadContextFiles(repoRoot, config.defaults.context_files);
   const plannerPrompt = buildPlannerPrompt({
     runId,
     baseBranch,
@@ -565,7 +713,7 @@ async function handlePlan(
   });
 
   const plannerResult = await plannerAdapter.run({
-    cwd: deps.cwd,
+    cwd: repoRoot,
     model: config.roles.planner.model,
     tools: config.roles.planner.tools,
     mcpTools: config.roles.planner.mcp_tools,
@@ -595,6 +743,7 @@ async function handlePlan(
     run_id: runId,
     base_branch: baseBranch,
     feature_branch: featureBranch,
+    repo_root: repoRoot,
     tasks: prepared.tasks,
   };
 
@@ -615,7 +764,7 @@ async function handleReplan(
   args: string[],
   cliOverrides: CliConfigOverrides,
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath">,
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const runId = args[0];
   const feedback = args.slice(1).join(" ").trim();
@@ -623,7 +772,11 @@ async function handleReplan(
     throw new Error('Usage: loom replan <run-id> "<feedback>"');
   }
 
-  const paths = ensureRunExists(deps.cwd, runId);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   if (state.status !== "awaiting_approval") {
     throw new Error(
@@ -634,10 +787,15 @@ async function handleReplan(
   const existingTasks = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
+  const repoRoot = await resolveRunRepoRoot(
+    runId,
+    state.repo_root ?? existingTasks.repo_root,
+    deps.cwd,
+  );
   const spec = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : "";
 
   const config = loadConfig({
-    repoRoot: deps.cwd,
+    repoRoot,
     globalConfigPath: deps.globalConfigPath,
     gatesConfigPath: deps.gatesConfigPath,
     cliOverrides,
@@ -645,7 +803,7 @@ async function handleReplan(
   });
 
   const plannerAdapter = deps.adapters.get(config.roles.planner.harness);
-  const contextFiles = loadContextFiles(deps.cwd, config.defaults.context_files);
+  const contextFiles = loadContextFiles(repoRoot, config.defaults.context_files);
   const replanPrompt = buildReplanPrompt({
     spec,
     existingTasks,
@@ -657,7 +815,7 @@ async function handleReplan(
   mkdirSync(logsDir, { recursive: true });
 
   const plannerResult = await plannerAdapter.run({
-    cwd: deps.cwd,
+    cwd: repoRoot,
     model: config.roles.planner.model,
     tools: config.roles.planner.tools,
     mcpTools: config.roles.planner.mcp_tools,
@@ -687,6 +845,7 @@ async function handleReplan(
     run_id: existingTasks.run_id,
     base_branch: existingTasks.base_branch,
     feature_branch: existingTasks.feature_branch,
+    repo_root: repoRoot,
     tasks: prepared.tasks,
   };
 
@@ -709,14 +868,18 @@ async function handleApprove(
   deps: Required<
     Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
   > &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath">,
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const runId = args[0];
   if (!runId) {
     throw new Error("Usage: loom approve <run-id> [--foreground]");
   }
 
-  const paths = ensureRunExists(deps.cwd, runId);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
   let state = readStateFile(paths.statePath);
 
   if (state.status === "running" && isPidAlive(state.pid)) {
@@ -732,9 +895,15 @@ async function handleApprove(
   const diskTasksFile = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
+  const repoRoot = await resolveRunRepoRoot(
+    runId,
+    state.repo_root ?? diskTasksFile.repo_root,
+    deps.cwd,
+  );
   const prepared = prepareDag(diskTasksFile.tasks);
   const validatedTasksFile: TasksFile = {
     ...diskTasksFile,
+    repo_root: repoRoot,
     tasks: prepared.tasks,
   };
 
@@ -751,10 +920,11 @@ async function handleApprove(
   );
 
   state = syncStateTasksWithTasksFile(state, validatedTasksFile);
+  state.repo_root = repoRoot;
 
   // Ensure feature branch exists from base_branch
   await ensureFeatureBranch(
-    deps.cwd,
+    repoRoot,
     validatedTasksFile.feature_branch,
     validatedTasksFile.base_branch,
   );
@@ -763,6 +933,7 @@ async function handleApprove(
   if (foreground) {
     writeStateAtomic(paths.statePath, {
       ...state,
+      repo_root: repoRoot,
       status: "running",
       stage: "executing",
       error: null,
@@ -770,7 +941,7 @@ async function handleApprove(
     });
 
     const config = loadConfig({
-      repoRoot: deps.cwd,
+      repoRoot,
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
@@ -778,7 +949,7 @@ async function handleApprove(
     });
 
     const result = await runOrchestrator({
-      repoRoot: deps.cwd,
+      repoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
@@ -791,9 +962,10 @@ async function handleApprove(
   }
 
   const pid = deps.spawnDaemon({
-    repoRoot: deps.cwd,
+    repoRoot,
     runDir: paths.runDir,
     runId,
+    runsDir: runsRoot,
     cliOverrides,
     globalConfigPath: deps.globalConfigPath,
     gatesConfigPath: deps.gatesConfigPath,
@@ -801,6 +973,7 @@ async function handleApprove(
 
   writeStateAtomic(paths.statePath, {
     ...state,
+    repo_root: repoRoot,
     status: "running",
     stage: "executing",
     error: null,
@@ -814,11 +987,33 @@ async function handleApprove(
   return 0;
 }
 
-function handleList(
+async function handleList(
   flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "cwd" | "stdout">>,
-): number {
-  const runs = listRuns(deps.cwd);
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+): Promise<number> {
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+
+  if (flags.get("--here") === true) {
+    const currentRepoRoot = await getRepoRoot(deps.cwd);
+    if (currentRepoRoot === null) {
+      throw new Error(
+        "Cannot use --here: current directory is not inside a git repository",
+      );
+    }
+    const runs = listRuns(runsRoot, { repoRoot: currentRepoRoot });
+    if (flags.get("--json") === true) {
+      deps.stdout(`${JSON.stringify(runs, null, 2)}\n`);
+      return 0;
+    }
+    deps.stdout(formatRunsTable(runs));
+    return 0;
+  }
+
+  const runs = listRuns(runsRoot);
   if (flags.get("--json") === true) {
     deps.stdout(`${JSON.stringify(runs, null, 2)}\n`);
     return 0;
@@ -830,23 +1025,21 @@ function handleList(
 function handleStatus(
   args: string[],
   flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "cwd" | "stdout">>,
+  deps: Required<Pick<CliDependencies, "stdout">> &
+    Pick<CliDependencies, "cwd" | "globalConfigPath" | "runsDir">,
 ): number {
-  const runId = args[0] ?? findMostRecentRunId(deps.cwd);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const runId = args[0] ?? findMostRecentRunId(runsRoot);
   if (!runId) {
-    throw new Error(`No loom runs found in ${getRunsRoot(deps.cwd)}`);
+    throw new Error(`No loom runs found in ${runsRoot}`);
   }
 
-  const paths = ensureRunExists(deps.cwd, runId);
+  const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
   const pidAlive = isPidAlive(state.pid);
-
-  if (flags.get("--json") === true) {
-    deps.stdout(
-      `${JSON.stringify({ ...state, pid_alive: pidAlive }, null, 2)}\n`,
-    );
-    return 0;
-  }
 
   let tasksFile: TasksFile | undefined;
   if (existsSync(paths.tasksPath)) {
@@ -857,6 +1050,17 @@ function handleStatus(
     } catch {
       // Ignore malformed tasks.json during status display
     }
+  }
+
+  if (flags.get("--json") === true) {
+    const repoRoot = state.repo_root ?? tasksFile?.repo_root;
+    const payload = {
+      ...state,
+      ...(repoRoot !== undefined ? { repo_root: repoRoot } : {}),
+      pid_alive: pidAlive,
+    };
+    deps.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+    return 0;
   }
 
   deps.stdout(formatStatusTable(state, pidAlive, tasksFile));
@@ -870,25 +1074,50 @@ async function handleResume(
   deps: Required<
     Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
   > &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath">,
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const runId = args[0];
   if (!runId) {
     throw new Error("Usage: loom resume <run-id> [--foreground]");
   }
 
-  const paths = ensureRunExists(deps.cwd, runId);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
   let state = readStateFile(paths.statePath);
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
   }
 
-  const tasksFile = TasksFileSchema.parse(
-    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
+  const rawTasksJson = JSON.parse(
+    readFileSync(paths.tasksPath, "utf-8"),
+  ) as Record<string, unknown>;
+  const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
+  // Validate and resolve the repository before touching tasks.json so a rejected
+  // resume leaves the user-edited file (including extra annotations) untouched.
+  validateDag(parsedTasksFile.tasks);
+  const repoRoot = await resolveRunRepoRoot(
+    runId,
+    state.repo_root ?? parsedTasksFile.repo_root,
+    deps.cwd,
   );
-  validateDag(tasksFile.tasks);
+  const tasksFile: TasksFile = {
+    ...parsedTasksFile,
+    repo_root: repoRoot,
+  };
+  if (rawTasksJson.repo_root !== repoRoot) {
+    // Preserve extra user annotations that the schema does not surface.
+    writeFileSync(
+      paths.tasksPath,
+      `${JSON.stringify({ ...rawTasksJson, repo_root: repoRoot }, null, 2)}\n`,
+      "utf-8",
+    );
+  }
   state = syncStateTasksWithTasksFile(state, tasksFile);
+  state.repo_root = repoRoot;
 
   let resetCount = 0;
   for (const [taskId, taskState] of Object.entries(state.tasks)) {
@@ -903,7 +1132,7 @@ async function handleResume(
   }
 
   await ensureFeatureBranch(
-    deps.cwd,
+    repoRoot,
     tasksFile.feature_branch,
     tasksFile.base_branch,
   );
@@ -912,6 +1141,7 @@ async function handleResume(
   if (foreground) {
     writeStateAtomic(paths.statePath, {
       ...state,
+      repo_root: repoRoot,
       status: "running",
       stage: "executing",
       error: null,
@@ -920,7 +1150,7 @@ async function handleResume(
     });
 
     const config = loadConfig({
-      repoRoot: deps.cwd,
+      repoRoot,
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
@@ -928,7 +1158,7 @@ async function handleResume(
     });
 
     const result = await runOrchestrator({
-      repoRoot: deps.cwd,
+      repoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
@@ -941,9 +1171,10 @@ async function handleResume(
   }
 
   const pid = deps.spawnDaemon({
-    repoRoot: deps.cwd,
+    repoRoot,
     runDir: paths.runDir,
     runId,
+    runsDir: runsRoot,
     cliOverrides,
     globalConfigPath: deps.globalConfigPath,
     gatesConfigPath: deps.gatesConfigPath,
@@ -951,6 +1182,7 @@ async function handleResume(
 
   writeStateAtomic(paths.statePath, {
     ...state,
+    repo_root: repoRoot,
     status: "running",
     stage: "executing",
     error: null,
@@ -966,15 +1198,36 @@ async function handleResume(
 
 async function handleAbort(
   args: string[],
-  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">>,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
 ): Promise<number> {
   const runId = args[0];
   if (!runId) {
     throw new Error("Usage: loom abort <run-id>");
   }
 
-  const paths = ensureRunExists(deps.cwd, runId);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
   const state = readStateFile(paths.statePath);
+
+  // Resolve the repository before signaling the daemon so a failed legacy resolution
+  // cannot leave a stopped daemon behind a run still marked running.
+  const activeWorktreeTasks = Object.entries(state.tasks).filter(
+    ([, taskState]) => taskState.worktree !== null,
+  );
+  let repoRoot: string | undefined;
+  let repoResolutionError: string | undefined;
+  if (activeWorktreeTasks.length > 0) {
+    try {
+      const recordedRepoRoot = readRunRepoRoot(paths.runDir, state.repo_root);
+      repoRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, deps.cwd);
+    } catch (err) {
+      repoResolutionError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   if (state.pid !== null && isPidAlive(state.pid)) {
     try {
@@ -990,25 +1243,39 @@ async function handleAbort(
     }
   }
 
+  if (repoResolutionError !== undefined) {
+    deps.stderr(
+      `[warn] Cannot clean up active worktrees: ${repoResolutionError}\n`,
+    );
+  }
+
   let cleanedWorktrees = 0;
   for (const [taskId, taskState] of Object.entries(state.tasks)) {
-    if (taskState.worktree) {
-      try {
-        await removeWorktree({
-          repoRoot: deps.cwd,
-          worktreePath: taskState.worktree,
-          branch: getTaskBranchName(runId, taskId),
-        });
-        cleanedWorktrees++;
-      } catch (err) {
-        deps.stderr(
-          `[warn] Failed to remove worktree ${taskState.worktree}: ${err instanceof Error ? err.message : String(err)}\n`,
-        );
-      }
+    if (!taskState.worktree) {
+      continue;
+    }
+    if (repoRoot === undefined) {
+      // Keep the recorded worktree path so a later abort from inside the repo can still
+      // locate and clean it up.
+      continue;
+    }
+    try {
+      await removeWorktree({
+        repoRoot,
+        // Legacy runs may store a repo-relative worktree path; resolve it against the
+        // recorded repo rather than the invoking process cwd.
+        worktreePath: resolve(repoRoot, taskState.worktree),
+        branch: getTaskBranchName(runId, taskId),
+      });
+      cleanedWorktrees++;
       state.tasks[taskId] = {
         ...taskState,
         worktree: null,
       };
+    } catch (err) {
+      deps.stderr(
+        `[warn] Failed to remove worktree ${taskState.worktree}: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
     }
   }
 
@@ -1027,30 +1294,48 @@ async function handleDaemon(
   args: string[],
   cliOverrides: CliConfigOverrides,
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath">,
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const runId = args[0];
   if (!runId) {
     throw new Error("Usage: loom _daemon <run-id>");
   }
 
-  const paths = ensureRunExists(deps.cwd, runId);
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
   const log = (msg: string) => {
     deps.stdout(`[${new Date().toISOString()}] ${msg}\n`);
   };
 
   try {
+    const state = readStateFile(paths.statePath);
+    // Parse tasks.json strictly when repository metadata is needed from it so corrupt
+    // task files surface as their own error instead of a misleading missing-repo error.
+    let tasksFile: TasksFile | undefined;
+    if (state.repo_root === undefined) {
+      tasksFile = TasksFileSchema.parse(
+        JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
+      );
+    }
+    const repoRoot = await resolveRunRepoRoot(
+      runId,
+      state.repo_root ?? tasksFile?.repo_root,
+      deps.cwd,
+    );
     const config = loadConfig({
-      repoRoot: deps.cwd,
-      globalConfigPath: deps.globalConfigPath ?? process.env.LOOM_GLOBAL_CONFIG,
-      gatesConfigPath: deps.gatesConfigPath ?? process.env.LOOM_GATES_CONFIG,
+      repoRoot,
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: deps.gatesConfigPath,
       cliOverrides,
       warn: (msg) => deps.stderr(`[${new Date().toISOString()}] [warn] ${msg}\n`),
     });
 
     log(`Daemon started for run "${runId}" (pid ${process.pid})`);
     const result = await runOrchestrator({
-      repoRoot: deps.cwd,
+      repoRoot,
       runDir: paths.runDir,
       config,
       adapters: deps.adapters,
@@ -1080,10 +1365,18 @@ export async function runCli(
   argv: string[],
   overrides: CliDependencies = {},
 ): Promise<number> {
+  const cwd = overrides.cwd ?? process.cwd();
   const deps = {
-    cwd: overrides.cwd ?? process.cwd(),
-    globalConfigPath: overrides.globalConfigPath,
-    gatesConfigPath: overrides.gatesConfigPath,
+    cwd,
+    globalConfigPath: resolveConfigPath(
+      overrides.globalConfigPath ?? process.env.LOOM_GLOBAL_CONFIG,
+      cwd,
+    ),
+    gatesConfigPath: resolveConfigPath(
+      overrides.gatesConfigPath ?? process.env.LOOM_GATES_CONFIG,
+      cwd,
+    ),
+    runsDir: overrides.runsDir,
     adapters: overrides.adapters ?? createDefaultAdapterRegistry(),
     stdout: overrides.stdout ?? ((text: string) => process.stdout.write(text)),
     stderr: overrides.stderr ?? ((text: string) => process.stderr.write(text)),
@@ -1114,7 +1407,7 @@ export async function runCli(
       case "approve":
         return await handleApprove(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "list":
-        return handleList(parsed.flags, deps);
+        return await handleList(parsed.flags, deps);
       case "status":
         return handleStatus(restArgs, parsed.flags, deps);
       case "resume":

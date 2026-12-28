@@ -1,12 +1,39 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_DEFAULTS_CONFIG,
   DEFAULT_ENGINE_CONFIG,
+  expandTilde,
+  getDefaultRunsDir,
   loadConfig,
+  resolveRunsDir,
 } from "../src/config.ts";
+import { RunStateSchema, TasksFileSchema } from "../src/schemas.ts";
+
+let savedLoomRunsDir: string | undefined;
+let savedXdgStateHome: string | undefined;
+
+beforeEach(() => {
+  savedLoomRunsDir = process.env.LOOM_RUNS_DIR;
+  savedXdgStateHome = process.env.XDG_STATE_HOME;
+  delete process.env.LOOM_RUNS_DIR;
+  delete process.env.XDG_STATE_HOME;
+});
+
+afterEach(() => {
+  if (savedLoomRunsDir === undefined) {
+    delete process.env.LOOM_RUNS_DIR;
+  } else {
+    process.env.LOOM_RUNS_DIR = savedLoomRunsDir;
+  }
+  if (savedXdgStateHome === undefined) {
+    delete process.env.XDG_STATE_HOME;
+  } else {
+    process.env.XDG_STATE_HOME = savedXdgStateHome;
+  }
+});
 
 describe("loadConfig", () => {
   let tempDir: string;
@@ -246,5 +273,277 @@ roles:
     expect(config.roles.reviewer.mcp_tools).toEqual(["mcp__github__get_pr"]);
     expect(config.roles.builder.mcp_tools).toEqual([]);
     expect(config.roles.investigator.mcp_tools).toEqual([]);
+  });
+
+  test("preserves engine.runs_dir from global config YAML", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+engine:
+  runs_dir: "~/custom-runs"
+`,
+      "utf-8",
+    );
+
+    const config = loadConfig({
+      globalConfigPath,
+      repoRoot,
+      warn: () => {},
+    });
+
+    expect(config.engine.runs_dir).toBe("~/custom-runs");
+  });
+
+  test("ignores engine.runs_dir in repo-local gates.yaml", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+engine:
+  runs_dir: "~/global-runs"
+`,
+      "utf-8",
+    );
+    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    writeFileSync(
+      gatesPath,
+      `
+engine:
+  runs_dir: "~/repo-runs"
+`,
+      "utf-8",
+    );
+
+    const config = loadConfig({
+      globalConfigPath,
+      repoRoot,
+      warn: () => {},
+    });
+
+    expect(config.engine.runs_dir).toBe("~/global-runs");
+  });
+
+  test("keeps .loom/gates.yaml repo-local", () => {
+    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    writeFileSync(gatesPath, `gates:\n  "src/**":\n    - "bun test"\n`, "utf-8");
+
+    const config = loadConfig({
+      globalConfigPath,
+      repoRoot,
+      warn: () => {},
+    });
+
+    expect(config.gates).toEqual({ "src/**": ["bun test"] });
+  });
+});
+
+describe("expandTilde", () => {
+  test("expands ~ and ~/...", () => {
+    expect(expandTilde("~")).toBe(homedir());
+    expect(expandTilde("~/runs")).toBe(join(homedir(), "runs"));
+    expect(expandTilde("~/.local/state/loom/runs")).toBe(
+      join(homedir(), ".local", "state", "loom", "runs"),
+    );
+  });
+
+  test("leaves other paths unchanged", () => {
+    expect(expandTilde("/abs/path")).toBe("/abs/path");
+    expect(expandTilde("relative/path")).toBe("relative/path");
+    expect(expandTilde("~user/runs")).toBe("~user/runs");
+  });
+});
+
+describe("getDefaultRunsDir", () => {
+  test("defaults to ~/.local/state/loom/runs", () => {
+    expect(getDefaultRunsDir({})).toBe(
+      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+    );
+  });
+
+  test("uses custom XDG_STATE_HOME", () => {
+    expect(getDefaultRunsDir({ XDG_STATE_HOME: "/custom/state" })).toBe(
+      resolve("/custom/state", "loom", "runs"),
+    );
+  });
+
+  test("treats empty or whitespace XDG_STATE_HOME as unset", () => {
+    const expected = resolve(join(homedir(), ".local", "state"), "loom", "runs");
+    expect(getDefaultRunsDir({ XDG_STATE_HOME: "" })).toBe(expected);
+    expect(getDefaultRunsDir({ XDG_STATE_HOME: "   " })).toBe(expected);
+  });
+
+  test("expands tilde in XDG_STATE_HOME", () => {
+    expect(getDefaultRunsDir({ XDG_STATE_HOME: "~/custom-state" })).toBe(
+      resolve(join(homedir(), "custom-state"), "loom", "runs"),
+    );
+  });
+});
+
+describe("resolveRunsDir", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "loom-runs-dir-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test("falls back to default XDG state path when nothing is configured", () => {
+    expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
+      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+    );
+  });
+
+  test("uses XDG_STATE_HOME when nothing else is configured", () => {
+    expect(
+      resolveRunsDir({ globalConfigPath, env: { XDG_STATE_HOME: "/xdg/state" } }),
+    ).toBe(resolve("/xdg/state", "loom", "runs"));
+  });
+
+  test("uses engine.runs_dir from config.yaml with tilde expansion", () => {
+    writeFileSync(
+      globalConfigPath,
+      `engine:\n  runs_dir: "~/from-config"\n`,
+      "utf-8",
+    );
+    expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
+      resolve(join(homedir(), "from-config")),
+    );
+  });
+
+  test("resolves a relative engine.runs_dir against the config directory across working directories", () => {
+    writeFileSync(globalConfigPath, "engine:\n  runs_dir: state/runs\n", "utf-8");
+    const otherCwd = join(tempDir, "other-cwd");
+    mkdirSync(otherCwd);
+    const expected = join(tempDir, "state", "runs");
+    const originalCwd = process.cwd();
+
+    try {
+      expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(expected);
+      process.chdir(otherCwd);
+      expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(expected);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  test("configuredRunsDir takes precedence over config.yaml and expands tilde", () => {
+    writeFileSync(
+      globalConfigPath,
+      `engine:\n  runs_dir: "~/from-config"\n`,
+      "utf-8",
+    );
+    expect(
+      resolveRunsDir({
+        globalConfigPath,
+        configuredRunsDir: "~/from-option",
+        env: { XDG_STATE_HOME: "/xdg/state" },
+      }),
+    ).toBe(resolve(join(homedir(), "from-option")));
+  });
+
+  test("LOOM_RUNS_DIR env var takes precedence over everything", () => {
+    writeFileSync(
+      globalConfigPath,
+      `engine:\n  runs_dir: "~/from-config"\n`,
+      "utf-8",
+    );
+    expect(
+      resolveRunsDir({
+        globalConfigPath,
+        configuredRunsDir: "~/from-option",
+        env: {
+          LOOM_RUNS_DIR: "~/from-env",
+          XDG_STATE_HOME: "/xdg/state",
+        },
+      }),
+    ).toBe(resolve(join(homedir(), "from-env")));
+  });
+
+  test("ignores empty/whitespace LOOM_RUNS_DIR and configuredRunsDir", () => {
+    expect(
+      resolveRunsDir({
+        globalConfigPath,
+        configuredRunsDir: "   ",
+        env: { LOOM_RUNS_DIR: "  ", XDG_STATE_HOME: "/xdg/state" },
+      }),
+    ).toBe(resolve("/xdg/state", "loom", "runs"));
+  });
+
+  test("handles missing and invalid config files gracefully", () => {
+    expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
+      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+    );
+    writeFileSync(globalConfigPath, `engine:\n  max_concurrent_agents: -1\n`, "utf-8");
+    expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
+      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+    );
+  });
+
+  test("keeps valid engine.runs_dir even when unrelated settings are invalid", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+engine:
+  runs_dir: "~/valid-runs"
+roles:
+  builder:
+    max_turns: -5
+`,
+      "utf-8",
+    );
+    expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
+      resolve(join(homedir(), "valid-runs")),
+    );
+  });
+});
+
+describe("run repo_root schema", () => {
+  const baseState = {
+    run_id: "run-1",
+    status: "running" as const,
+    pid: null,
+    started_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    tasks: {},
+  };
+  const baseTasks = {
+    run_id: "run-1",
+    base_branch: "main",
+    feature_branch: "feature/x",
+    tasks: [],
+  };
+
+  test("TasksFileSchema accepts omitted or absolute repo_root", () => {
+    expect(TasksFileSchema.safeParse(baseTasks).success).toBe(true);
+    expect(
+      TasksFileSchema.safeParse({ ...baseTasks, repo_root: "/tmp/repo" }).success,
+    ).toBe(true);
+  });
+
+  test("TasksFileSchema rejects relative repo_root", () => {
+    const result = TasksFileSchema.safeParse({ ...baseTasks, repo_root: "relative/repo" });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0]?.message).toContain("absolute path");
+    }
+  });
+
+  test("RunStateSchema accepts omitted or absolute repo_root", () => {
+    expect(RunStateSchema.safeParse(baseState).success).toBe(true);
+    expect(
+      RunStateSchema.safeParse({ ...baseState, repo_root: "/tmp/repo" }).success,
+    ).toBe(true);
+  });
+
+  test("RunStateSchema rejects relative repo_root", () => {
+    const result = RunStateSchema.safeParse({ ...baseState, repo_root: "./repo" });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0]?.message).toContain("absolute path");
+    }
   });
 });
