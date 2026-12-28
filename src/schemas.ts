@@ -201,6 +201,7 @@ export const TaskStateSchema = z.object({
   worktree: z.string().nullable(),
   commit_sha: z.string().nullable(),
   last_error: z.string().nullable(),
+  skip_review: z.boolean().default(false),
 });
 
 export const StateFileSchema = z.object({

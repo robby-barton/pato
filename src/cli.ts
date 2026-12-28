@@ -23,7 +23,12 @@ import {
   createDefaultAdapterRegistry,
   parseStructuredOutput,
 } from "./engine/adapters/index.ts";
-import { prepareDag, renderPlanMarkdown, validateDag } from "./engine/dag.ts";
+import {
+  getDownstreamTaskIds,
+  prepareDag,
+  renderPlanMarkdown,
+  validateDag,
+} from "./engine/dag.ts";
 import {
   ensureFeatureBranch,
   getCurrentBranch,
@@ -96,6 +101,7 @@ const VALUE_FLAGS = new Set([
 
 const BOOLEAN_FLAGS = new Set([
   "--foreground",
+  "--skip-review",
   "--here",
   "--json",
   "--help",
@@ -510,6 +516,7 @@ export function getUsageText(): string {
     "  list [--here] [--json]                              List all runs (newest first)",
     "  status [<run-id>] [--json]                          Show run & task statuses",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
+    "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
     "",
     "Global Options:",
@@ -1196,6 +1203,206 @@ async function handleResume(
   return 0;
 }
 
+async function handleRetry(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  cliOverrides: CliConfigOverrides,
+  deps: Required<
+    Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
+  > &
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
+): Promise<number> {
+  const runId = args[0];
+  const taskId = args[1];
+  if (!runId || !taskId) {
+    throw new Error(
+      "Usage: loom retry <run-id> <task-id> [--skip-review] [--foreground]",
+    );
+  }
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  const paths = ensureRunExists(runsRoot, runId);
+  const previousState = readStateFile(paths.statePath);
+  let state = previousState;
+
+  if (state.status === "running" && isPidAlive(state.pid)) {
+    throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
+  }
+
+  const rawTasksJson = JSON.parse(
+    readFileSync(paths.tasksPath, "utf-8"),
+  ) as Record<string, unknown>;
+  const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
+  validateDag(parsedTasksFile.tasks);
+
+  const targetTask = parsedTasksFile.tasks.find((task) => task.id === taskId);
+  const existingTaskState = state.tasks[taskId];
+  if (!targetTask || !existingTaskState) {
+    throw new Error(`Task "${taskId}" not found in run "${runId}"`);
+  }
+  if (existingTaskState.status !== "blocked") {
+    throw new Error(
+      `Cannot retry task "${taskId}" in run "${runId}": status is "${existingTaskState.status}" (must be "blocked")`,
+    );
+  }
+
+  const repoRoot = await resolveRunRepoRoot(
+    runId,
+    state.repo_root ?? parsedTasksFile.repo_root,
+    deps.cwd,
+  );
+  const tasksFile: TasksFile = {
+    ...parsedTasksFile,
+    repo_root: repoRoot,
+  };
+  if (rawTasksJson.repo_root !== repoRoot) {
+    // Preserve extra user annotations that the schema does not surface.
+    writeFileSync(
+      paths.tasksPath,
+      `${JSON.stringify({ ...rawTasksJson, repo_root: repoRoot }, null, 2)}\n`,
+      "utf-8",
+    );
+  }
+
+  state = syncStateTasksWithTasksFile(state, tasksFile);
+  state.repo_root = repoRoot;
+
+  await ensureFeatureBranch(
+    repoRoot,
+    tasksFile.feature_branch,
+    tasksFile.base_branch,
+  );
+
+  const preservedWorktree =
+    existingTaskState.worktree !== null &&
+    existsSync(resolve(repoRoot, existingTaskState.worktree))
+      ? existingTaskState.worktree
+      : null;
+
+  const nextTasks: StateFile["tasks"] = { ...state.tasks };
+  for (const [id, taskState] of Object.entries(nextTasks)) {
+    if (id === taskId) {
+      nextTasks[id] = {
+        ...taskState,
+        status: "pending",
+        attempts: 0,
+        investigated: false,
+        commit_sha: null,
+        last_error: null,
+        skip_review: flags.get("--skip-review") === true,
+        worktree: preservedWorktree,
+      };
+    }
+  }
+
+  const downstreamIds = new Set(getDownstreamTaskIds(tasksFile.tasks, taskId));
+  const blockedByOtherTask = new Set<string>();
+  for (const task of tasksFile.tasks) {
+    if (task.id === taskId || downstreamIds.has(task.id)) {
+      continue;
+    }
+    if (nextTasks[task.id]?.status === "blocked") {
+      // Any task that still depends on another blocked task must remain blocked,
+      // even if it is also downstream of the retried task.
+      for (const dependentId of getDownstreamTaskIds(tasksFile.tasks, task.id)) {
+        blockedByOtherTask.add(dependentId);
+      }
+    }
+  }
+  for (const depId of downstreamIds) {
+    const depState = nextTasks[depId];
+    if (
+      depState !== undefined &&
+      depState.status === "blocked" &&
+      !blockedByOtherTask.has(depId)
+    ) {
+      nextTasks[depId] = {
+        ...depState,
+        status: "pending",
+        last_error: null,
+      };
+    }
+  }
+
+  const resetState: StateFile = {
+    ...state,
+    repo_root: repoRoot,
+    status: "running",
+    stage: "executing",
+    error: null,
+    e2e_gates: { status: "pending", results: [] },
+    tasks: nextTasks,
+  };
+
+  const foreground = flags.get("--foreground") === true;
+  if (foreground) {
+    // Load config before persisting the reset so an invalid config leaves the run
+    // untouched and the same retry can be retried after the config is fixed.
+    const config = loadConfig({
+      repoRoot,
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: deps.gatesConfigPath,
+      cliOverrides,
+      warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
+    });
+
+    writeStateAtomic(paths.statePath, {
+      ...resetState,
+      pid: process.pid,
+    });
+
+    const result = await runOrchestrator({
+      repoRoot,
+      runDir: paths.runDir,
+      config,
+      adapters: deps.adapters,
+      pid: process.pid,
+      log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
+    });
+
+    deps.stdout(
+      `Retried task "${taskId}" in run "${runId}" finished with status: ${result.state.status}\n`,
+    );
+    return 0;
+  }
+
+  // Persist the reset state before spawning so the daemon never reads stale blocked state.
+  writeStateAtomic(paths.statePath, {
+    ...resetState,
+    pid: null,
+  });
+
+  let pid: number;
+  try {
+    pid = deps.spawnDaemon({
+      repoRoot,
+      runDir: paths.runDir,
+      runId,
+      runsDir: runsRoot,
+      cliOverrides,
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: deps.gatesConfigPath,
+    });
+  } catch (err) {
+    writeStateAtomic(paths.statePath, previousState);
+    throw err;
+  }
+
+  const current = readStateFile(paths.statePath);
+  if (current.status === "running" && current.pid === null) {
+    writeStateAtomic(paths.statePath, { ...current, pid });
+  }
+
+  deps.stdout(
+    `Retried task "${taskId}" in run "${runId}". Daemon started (pid ${pid}).\n` +
+      `Logs: ${join(paths.runDir, "logs", "daemon.log")}\n`,
+  );
+  return 0;
+}
+
 async function handleAbort(
   args: string[],
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
@@ -1412,6 +1619,8 @@ export async function runCli(
         return handleStatus(restArgs, parsed.flags, deps);
       case "resume":
         return await handleResume(restArgs, parsed.flags, parsed.cliOverrides, deps);
+      case "retry":
+        return await handleRetry(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "abort":
         return await handleAbort(restArgs, deps);
       case "_daemon":

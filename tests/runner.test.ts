@@ -1986,4 +1986,266 @@ describe("runOrchestrator integration", () => {
     expect(persisted.error).not.toContain("does not record repo_root");
     expect(persisted.error).not.toContain("not inside a git repository");
   });
+
+  test("reuses a recorded detached-HEAD worktree, preserves commits and uncommitted patches, and merges via runner-owned ref", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const featureBranch = `feat/${runId}`;
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Reuse detached worktree",
+          depends_on: [],
+          files: ["manual-commit.txt", "uncommitted-patch.txt", "builder.txt"],
+          instructions: "Finish task in reused detached worktree",
+          acceptance_criteria: ["all files present on feature branch"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    // Create feature branch and a linked worktree in detached-HEAD state
+    await runGit(["branch", featureBranch, "main"], repoRoot);
+    mkdirSync(worktreeRoot, { recursive: true });
+    const wtPath = join(worktreeRoot, `${runId}-t1`);
+    const addRes = await runGit(["worktree", "add", "--detach", wtPath, featureBranch], repoRoot);
+    expect(addRes.exitCode).toBe(0);
+
+    // Add an existing commit and an uncommitted patch in the detached worktree
+    writeFileSync(join(wtPath, "manual-commit.txt"), "existing commit\n", "utf-8");
+    await runGit(["add", "manual-commit.txt"], wtPath);
+    await runGit(["commit", "-m", "manual work on detached HEAD"], wtPath);
+    writeFileSync(join(wtPath, "uncommitted-patch.txt"), "uncommitted patch\n", "utf-8");
+
+    // Advance featureBranch with a disjoint commit so rebase onto featureBranch is exercised
+    const otherWtPath = join(worktreeRoot, `${runId}-other`);
+    await runGit(["worktree", "add", "--detach", otherWtPath, featureBranch], repoRoot);
+    writeFileSync(join(otherWtPath, "upstream.txt"), "upstream change\n", "utf-8");
+    await runGit(["add", "upstream.txt"], otherWtPath);
+    await runGit(["commit", "-m", "upstream commit"], otherWtPath);
+    const upstreamSha = (await runGit(["rev-parse", "HEAD"], otherWtPath)).stdout.trim();
+    await runGit(["update-ref", `refs/heads/${featureBranch}`, upstreamSha], repoRoot);
+    await runGit(["worktree", "remove", "--force", otherWtPath], repoRoot);
+
+    const now = new Date().toISOString();
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "running",
+      pid: null,
+      started_at: now,
+      updated_at: now,
+      tasks: {
+        t1: {
+          status: "pending",
+          attempts: 1,
+          investigated: false,
+          worktree: wtPath,
+          commit_sha: null,
+          last_error: "previous failure",
+          skip_review: false,
+        },
+      },
+    });
+
+    let builderCwd = "";
+    let sawExistingCommitFile = false;
+    let sawUncommittedPatchFile = false;
+    let reviewerPrompt = "";
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        const { role } = detectRoleFromLogPath(opts.logPath);
+        if (role === "builder") {
+          builderCwd = opts.cwd;
+          sawExistingCommitFile =
+            existsSync(join(opts.cwd, "manual-commit.txt")) &&
+            readFileSync(join(opts.cwd, "manual-commit.txt"), "utf-8") === "existing commit\n";
+          sawUncommittedPatchFile =
+            existsSync(join(opts.cwd, "uncommitted-patch.txt")) &&
+            readFileSync(join(opts.cwd, "uncommitted-patch.txt"), "utf-8") === "uncommitted patch\n";
+          writeFileSync(join(opts.cwd, "builder.txt"), "builder change\n", "utf-8");
+          return { rawOutput: "implemented", exitCode: 0, timedOut: false };
+        }
+        reviewerPrompt = opts.prompt;
+        return {
+          rawOutput: JSON.stringify({ approved: true, issues: [] }),
+          exitCode: 0,
+          timedOut: false,
+        };
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      gates: {
+        "*.txt": [
+          "test -f manual-commit.txt && test -f uncommitted-patch.txt && test -f builder.txt",
+        ],
+      },
+    });
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.worktree).toBeNull();
+    expect(state.tasks.t1?.commit_sha).toBeTruthy();
+
+    expect(builderCwd).toBe(wtPath);
+    expect(sawExistingCommitFile).toBe(true);
+    expect(sawUncommittedPatchFile).toBe(true);
+    expect(reviewerPrompt).toContain("manual-commit.txt");
+    expect(reviewerPrompt).toContain("uncommitted-patch.txt");
+    expect(reviewerPrompt).toContain("builder.txt");
+
+    // Merged feature branch includes upstream commit, preserved manual commit, uncommitted patch, and builder edit
+    const filesRes = await runGit(["ls-tree", "-r", "--name-only", featureBranch], repoRoot);
+    const mergedFiles = filesRes.stdout.trim().split("\n");
+    expect(mergedFiles).toContain("upstream.txt");
+    expect(mergedFiles).toContain("manual-commit.txt");
+    expect(mergedFiles).toContain("uncommitted-patch.txt");
+    expect(mergedFiles).toContain("builder.txt");
+
+    // Worktree and temporary runner-owned merge ref are cleaned up
+    expect(existsSync(wtPath)).toBe(false);
+    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/loom/${runId}/t1`], repoRoot);
+    expect(refCheck.exitCode).not.toBe(0);
+  });
+
+  test("reuses a recorded worktree on a user-owned branch without mutating, rebasing, or deleting the user branch", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const featureBranch = `feat/${runId}`;
+    const userBranch = "user-manual-fix";
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Reuse user-branch worktree",
+          depends_on: [],
+          files: ["user-commit.txt", "user-patch.txt", "builder-addition.txt"],
+          instructions: "Finish task without touching user branch",
+          acceptance_criteria: ["feature branch merged and user branch untouched"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    await runGit(["branch", featureBranch, "main"], repoRoot);
+    mkdirSync(worktreeRoot, { recursive: true });
+    const wtPath = join(worktreeRoot, `${runId}-t1`);
+    const addRes = await runGit(
+      ["worktree", "add", "-b", userBranch, wtPath, featureBranch],
+      repoRoot,
+    );
+    expect(addRes.exitCode).toBe(0);
+
+    // Existing commit on user's branch + uncommitted patch
+    writeFileSync(join(wtPath, "user-commit.txt"), "from user branch\n", "utf-8");
+    await runGit(["add", "user-commit.txt"], wtPath);
+    await runGit(["commit", "-m", "user branch commit"], wtPath);
+    const userBranchShaBefore = (
+      await runGit(["rev-parse", `refs/heads/${userBranch}`], repoRoot)
+    ).stdout.trim();
+    writeFileSync(join(wtPath, "user-patch.txt"), "user uncommitted patch\n", "utf-8");
+
+    // Advance featureBranch so rebase onto featureBranch is required
+    const otherWtPath = join(worktreeRoot, `${runId}-other`);
+    await runGit(["worktree", "add", "--detach", otherWtPath, featureBranch], repoRoot);
+    writeFileSync(join(otherWtPath, "other-task.txt"), "other task\n", "utf-8");
+    await runGit(["add", "other-task.txt"], otherWtPath);
+    await runGit(["commit", "-m", "other task commit"], otherWtPath);
+    const otherSha = (await runGit(["rev-parse", "HEAD"], otherWtPath)).stdout.trim();
+    await runGit(["update-ref", `refs/heads/${featureBranch}`, otherSha], repoRoot);
+    await runGit(["worktree", "remove", "--force", otherWtPath], repoRoot);
+
+    const now = new Date().toISOString();
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "running",
+      pid: null,
+      started_at: now,
+      updated_at: now,
+      tasks: {
+        t1: {
+          status: "pending",
+          attempts: 1,
+          investigated: false,
+          worktree: wtPath,
+          commit_sha: null,
+          last_error: "previous failure",
+          skip_review: true,
+        },
+      },
+    });
+
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        // Verify existing user commit and uncommitted patch are preserved
+        expect(readFileSync(join(opts.cwd, "user-commit.txt"), "utf-8")).toBe("from user branch\n");
+        expect(readFileSync(join(opts.cwd, "user-patch.txt"), "utf-8")).toBe(
+          "user uncommitted patch\n",
+        );
+        // Even if the builder itself creates a commit, the user's branch must remain untouched
+        writeFileSync(join(opts.cwd, "builder-addition.txt"), "builder added\n", "utf-8");
+        await runGit(["add", "builder-addition.txt"], opts.cwd);
+        await runGit(["commit", "-m", "builder wip commit"], opts.cwd);
+        return { rawOutput: "implemented", exitCode: 0, timedOut: false };
+      },
+    };
+
+    const config = makeTestConfig(worktreeRoot, {
+      gates: {
+        "*.txt": [
+          "test -f user-commit.txt && test -f user-patch.txt && test -f builder-addition.txt",
+        ],
+      },
+    });
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters: new AdapterRegistry([mockAdapter]),
+    });
+
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(state.tasks.t1?.worktree).toBeNull();
+
+    // User's branch still exists and points to its exact original commit (not advanced, rebased, or deleted)
+    const userBranchAfterRes = await runGit(["rev-parse", `refs/heads/${userBranch}`], repoRoot);
+    expect(userBranchAfterRes.exitCode).toBe(0);
+    expect(userBranchAfterRes.stdout.trim()).toBe(userBranchShaBefore);
+
+    // Feature branch contains all changes
+    const filesRes = await runGit(["ls-tree", "-r", "--name-only", featureBranch], repoRoot);
+    const mergedFiles = filesRes.stdout.trim().split("\n");
+    expect(mergedFiles).toContain("other-task.txt");
+    expect(mergedFiles).toContain("user-commit.txt");
+    expect(mergedFiles).toContain("user-patch.txt");
+    expect(mergedFiles).toContain("builder-addition.txt");
+
+    // Worktree and temporary merge ref are cleaned up
+    expect(existsSync(wtPath)).toBe(false);
+    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/loom/${runId}/t1`], repoRoot);
+    expect(refCheck.exitCode).not.toBe(0);
+  });
 });

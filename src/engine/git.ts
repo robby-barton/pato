@@ -118,10 +118,20 @@ export interface CommitResult {
 export interface MergeWorktreeOptions {
   repoRoot: string;
   worktreePath: string;
-  taskBranch: string;
+  /**
+   * Runner-owned task branch (e.g. `loom/<runId>/<taskId>`) to delete when
+   * `removeAfterMerge` is true. Omit when merging from a detached HEAD or
+   * runner-owned ref (`mergeRef`) so no `refs/heads/*` branch is deleted.
+   */
+  taskBranch?: string;
+  /**
+   * Optional runner-owned ref under `refs/loom/` (e.g. `refs/loom/<runId>/<taskId>`)
+   * used to anchor and merge the resulting commit without touching user branches.
+   */
+  mergeRef?: string;
   featureBranch: string;
   mergeLock: MergeLock;
-  /** Remove worktree and delete temporary task branch after merging (default: true). */
+  /** Remove worktree and delete temporary task branch / merge ref after merging (default: true). */
   removeAfterMerge?: boolean;
 }
 
@@ -185,8 +195,27 @@ export function getTaskBranchName(runId: string, taskId: string): string {
   return `loom/${runId}/${taskId}`;
 }
 
+export function getTaskMergeRefName(runId: string, taskId: string): string {
+  return `refs/loom/${runId}/${taskId}`;
+}
+
 export function getWorktreePath(worktreeRoot: string, runId: string, taskId: string): string {
   return join(worktreeRoot, `${runId}-${taskId}`);
+}
+
+/**
+ * Detaches `HEAD` in `worktreePath` at its current commit SHA without modifying
+ * the index, working tree, or the previously checked-out branch ref.
+ */
+export async function detachWorktreeHead(worktreePath: string): Promise<string> {
+  const headSha = await getHeadSha(worktreePath);
+  await execGitOrThrow(
+    ["update-ref", "--no-deref", "HEAD", headSha],
+    worktreePath,
+    "GIT_COMMAND_FAILED",
+    `Failed to detach HEAD in worktree "${worktreePath}"`,
+  );
+  return headSha;
 }
 
 export async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
@@ -419,19 +448,30 @@ export async function commitWorktreeChanges(
 }
 
 /**
- * Serializes rebase and fast-forward merge of a task worktree branch into `featureBranch`
- * using `mergeLock`. On rebase conflict, aborts the rebase, leaves the worktree intact,
- * releases the lock, and throws `GitError("REBASE_CONFLICT")`.
+ * Serializes rebase and fast-forward merge of a task worktree into `featureBranch`
+ * using `mergeLock`. Supports both runner-owned task branches (`taskBranch`) and
+ * detached-HEAD / runner-owned ref merges (`mergeRef` under `refs/loom/`), never
+ * rebasing or deleting a non-runner-owned branch. On rebase conflict, aborts the
+ * rebase, leaves the worktree intact, releases the lock, and throws
+ * `GitError("REBASE_CONFLICT")`.
  */
 export async function mergeWorktree(options: MergeWorktreeOptions): Promise<MergeResult> {
   const {
     repoRoot,
     worktreePath,
     taskBranch,
+    mergeRef,
     featureBranch,
     mergeLock,
     removeAfterMerge = true,
   } = options;
+
+  if (mergeRef !== undefined && !mergeRef.startsWith("refs/loom/")) {
+    throw new GitError(
+      "MERGE_FAILED",
+      `Refusing to use non-runner-owned mergeRef "${mergeRef}": must start with "refs/loom/"`,
+    );
+  }
 
   return mergeLock.runExclusive(async () => {
     const oldFeatureRes = await execGitOrThrow(
@@ -441,57 +481,99 @@ export async function mergeWorktree(options: MergeWorktreeOptions): Promise<Merg
       `Feature branch "${featureBranch}" not found`,
     );
     const oldFeatureSha = oldFeatureRes.stdout.trim();
+
+    // Never rebase a branch other than the explicit runner-owned `taskBranch`.
+    const currentBranch = await getCurrentBranch(worktreePath);
+    if (currentBranch !== null && currentBranch !== taskBranch) {
+      await detachWorktreeHead(worktreePath);
+    }
+
     const beforeRebaseSha = await getHeadSha(worktreePath);
+    const sourceLabel = taskBranch ?? mergeRef ?? beforeRebaseSha.slice(0, 7);
 
-    const rebaseRes = await runGit(["rebase", featureBranch], worktreePath);
-    if (rebaseRes.exitCode !== 0) {
-      await runGit(["rebase", "--abort"], worktreePath);
-      const detail = (rebaseRes.stderr || rebaseRes.stdout).trim();
-      throw new GitError(
-        "REBASE_CONFLICT",
-        `Rebase conflict while rebasing "${taskBranch}" onto "${featureBranch}"${detail ? `: ${detail}` : ""}`,
-        rebaseRes,
-      );
-    }
-
-    const rebasedSha = await getHeadSha(worktreePath);
-
-    const ffCheck = await runGit(
-      ["merge-base", "--is-ancestor", oldFeatureSha, rebasedSha],
-      repoRoot,
-    );
-    if (ffCheck.exitCode !== 0) {
-      throw new GitError(
-        "MERGE_FAILED",
-        `Fast-forward check failed: ${oldFeatureSha} is not an ancestor of ${rebasedSha}`,
-        ffCheck,
-      );
-    }
-
-    const currentRepoBranch = await getCurrentBranch(repoRoot);
-    if (currentRepoBranch === featureBranch) {
+    if (mergeRef) {
       await execGitOrThrow(
-        ["merge", "--ff-only", rebasedSha],
+        ["update-ref", mergeRef, beforeRebaseSha],
         repoRoot,
         "MERGE_FAILED",
-        `Fast-forward merge into checked-out "${featureBranch}" failed`,
+        `Failed to update runner-owned merge ref "${mergeRef}"`,
       );
-    } else {
-      await execGitOrThrow(
-        ["update-ref", `refs/heads/${featureBranch}`, rebasedSha, oldFeatureSha],
+    }
+
+    try {
+      const rebaseRes = await runGit(["rebase", featureBranch], worktreePath);
+      if (rebaseRes.exitCode !== 0) {
+        await runGit(["rebase", "--abort"], worktreePath);
+        const detail = (rebaseRes.stderr || rebaseRes.stdout).trim();
+        throw new GitError(
+          "REBASE_CONFLICT",
+          `Rebase conflict while rebasing "${sourceLabel}" onto "${featureBranch}"${detail ? `: ${detail}` : ""}`,
+          rebaseRes,
+        );
+      }
+
+      const rebasedSha = await getHeadSha(worktreePath);
+      let mergeTargetSha = rebasedSha;
+
+      if (mergeRef) {
+        await execGitOrThrow(
+          ["update-ref", mergeRef, rebasedSha],
+          repoRoot,
+          "MERGE_FAILED",
+          `Failed to update runner-owned merge ref "${mergeRef}"`,
+        );
+        const resolvedRefRes = await execGitOrThrow(
+          ["rev-parse", "--verify", mergeRef],
+          repoRoot,
+          "MERGE_FAILED",
+          `Failed to resolve runner-owned merge ref "${mergeRef}"`,
+        );
+        mergeTargetSha = resolvedRefRes.stdout.trim();
+      }
+
+      const ffCheck = await runGit(
+        ["merge-base", "--is-ancestor", oldFeatureSha, mergeTargetSha],
         repoRoot,
-        "MERGE_FAILED",
-        `Failed to fast-forward "${featureBranch}" to ${rebasedSha}`,
       );
-    }
+      if (ffCheck.exitCode !== 0) {
+        throw new GitError(
+          "MERGE_FAILED",
+          `Fast-forward check failed: ${oldFeatureSha} is not an ancestor of ${mergeTargetSha}`,
+          ffCheck,
+        );
+      }
 
-    if (removeAfterMerge) {
-      await removeWorktree({ repoRoot, worktreePath, branch: taskBranch });
-    }
+      const currentRepoBranch = await getCurrentBranch(repoRoot);
+      if (currentRepoBranch === featureBranch) {
+        await execGitOrThrow(
+          ["merge", "--ff-only", mergeTargetSha],
+          repoRoot,
+          "MERGE_FAILED",
+          `Fast-forward merge into checked-out "${featureBranch}" failed`,
+        );
+      } else {
+        await execGitOrThrow(
+          ["update-ref", `refs/heads/${featureBranch}`, mergeTargetSha, oldFeatureSha],
+          repoRoot,
+          "MERGE_FAILED",
+          `Failed to fast-forward "${featureBranch}" to ${mergeTargetSha}`,
+        );
+      }
 
-    return {
-      commitSha: rebasedSha,
-      rebased: rebasedSha !== beforeRebaseSha,
-    };
+      if (removeAfterMerge) {
+        const branchToDelete =
+          taskBranch && currentBranch === taskBranch ? taskBranch : undefined;
+        await removeWorktree({ repoRoot, worktreePath, branch: branchToDelete });
+      }
+
+      return {
+        commitSha: mergeTargetSha,
+        rebased: mergeTargetSha !== beforeRebaseSha,
+      };
+    } finally {
+      if (mergeRef) {
+        await runGit(["update-ref", "-d", mergeRef], repoRoot);
+      }
+    }
   });
 }

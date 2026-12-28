@@ -2,7 +2,9 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -43,10 +45,13 @@ import {
   MergeLock,
   commitWorktreeChanges,
   createWorktree,
+  detachWorktreeHead,
   ensureFeatureBranch,
   getChangedFiles,
   getCurrentBranch,
   getDiff,
+  getTaskBranchName,
+  getTaskMergeRefName,
   getWorktreePath,
   mergeWorktree,
   removeWorktree,
@@ -136,6 +141,7 @@ export function createInitialTaskState(): TaskState {
     worktree: null,
     commit_sha: null,
     last_error: null,
+    skip_review: false,
   };
 }
 
@@ -324,26 +330,200 @@ export async function runOrchestrator(
     log(`[${task.id}] Starting task: ${task.title}`);
     updateTaskState(task.id, { status: "running", last_error: null });
 
-    let worktree: WorktreeInfo;
-    try {
-      worktree = await createWorktree({
-        repoRoot,
-        worktreeRoot,
-        runId: tasksFile.run_id,
+    const canonicalizePath = (inputPath: string): string => {
+      try {
+        return realpathSync(inputPath);
+      } catch {
+        return resolve(inputPath);
+      }
+    };
+
+    const isRegisteredLinkedWorktree = async (resolvedPath: string): Promise<boolean> => {
+      // Verify the path's `.git` metadata is a linked-worktree pointer file, not a
+      // standalone checkout (whose `.git` is a directory) or an unrelated directory.
+      const dotGitPath = join(resolvedPath, ".git");
+      try {
+        if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+
+      let dotGitContent: string;
+      try {
+        dotGitContent = readFileSync(dotGitPath, "utf-8");
+      } catch {
+        return false;
+      }
+      const gitdirMatch = dotGitContent.match(/^gitdir:\s*(.+)$/m);
+      if (!gitdirMatch?.[1]) {
+        return false;
+      }
+      const linkedGitDir = canonicalizePath(
+        resolve(resolvedPath, gitdirMatch[1].trim()),
+      );
+      try {
+        if (!statSync(linkedGitDir).isDirectory()) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+
+      const commonDirRes = await runGit(["rev-parse", "--git-common-dir"], repoRoot);
+      if (commonDirRes.exitCode !== 0) {
+        return false;
+      }
+      const commonDirRaw = commonDirRes.stdout.trim();
+      if (commonDirRaw.length === 0) {
+        return false;
+      }
+      const repoCommonDir = canonicalizePath(resolve(repoRoot, commonDirRaw));
+      if (dirname(linkedGitDir) !== canonicalizePath(join(repoCommonDir, "worktrees"))) {
+        return false;
+      }
+
+      const backlinkPath = join(linkedGitDir, "gitdir");
+      try {
+        if (!existsSync(backlinkPath) || !statSync(backlinkPath).isFile()) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+      let backlinkContent: string;
+      try {
+        backlinkContent = readFileSync(backlinkPath, "utf-8").trim();
+      } catch {
+        return false;
+      }
+      if (backlinkContent.length === 0) {
+        return false;
+      }
+      if (
+        canonicalizePath(resolve(linkedGitDir, backlinkContent)) !==
+        canonicalizePath(dotGitPath)
+      ) {
+        return false;
+      }
+
+      const listRes = await runGit(["worktree", "list", "--porcelain"], repoRoot);
+      if (listRes.exitCode !== 0) {
+        return false;
+      }
+      const registeredPaths = listRes.stdout
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("worktree "))
+        .map((line) => line.slice("worktree ".length).trim())
+        .filter((line) => line.length > 0)
+        .map((line) => canonicalizePath(line));
+      const target = canonicalizePath(resolvedPath);
+      const primary = canonicalizePath(repoRoot);
+      // The first entry is the repository's primary worktree; only accept linked worktrees
+      // registered to this repository, never the primary checkout itself.
+      const index = registeredPaths.indexOf(target);
+      return index > 0 && target !== primary;
+    };
+
+    type ResolvedWorktree = Omit<WorktreeInfo, "branch"> & { branch: string | null };
+
+    const resolveExistingWorktree = async (): Promise<ResolvedWorktree | null> => {
+      const existingWorktree = state.tasks[task.id]?.worktree ?? null;
+      if (!existingWorktree) {
+        return null;
+      }
+      const resolvedPath = resolve(repoRoot, existingWorktree);
+      if (!existsSync(resolvedPath) || !existsSync(join(resolvedPath, ".git"))) {
+        return null;
+      }
+      const insideRes = await runGit(["rev-parse", "--is-inside-work-tree"], resolvedPath);
+      if (insideRes.exitCode !== 0 || insideRes.stdout.trim() !== "true") {
+        return null;
+      }
+      if (!(await isRegisteredLinkedWorktree(resolvedPath))) {
+        return null;
+      }
+      const taskBranch = getTaskBranchName(tasksFile.run_id, task.id);
+      const currentBranch = await getCurrentBranch(resolvedPath);
+      if (currentBranch !== null && currentBranch !== taskBranch) {
+        // Detach HEAD at the current commit without touching the index, working tree,
+        // or the checked-out branch ref so builder commits, rebases, and cleanup never
+        // mutate or delete a user-owned branch.
+        await detachWorktreeHead(resolvedPath);
+        log(
+          `[${task.id}] Detached HEAD from branch "${currentBranch}" in reused worktree to preserve user branch`,
+        );
+      }
+      return {
+        path: resolvedPath,
+        branch: currentBranch === taskBranch ? taskBranch : null,
         taskId: task.id,
-        featureBranch: tasksFile.feature_branch,
-        worktreeSetup: config.worktree_setup,
-        force: true,
-      });
-      updateTaskState(task.id, { worktree: worktree.path });
+        runId: tasksFile.run_id,
+      };
+    };
+
+    let worktree: ResolvedWorktree | null;
+    try {
+      worktree = await resolveExistingWorktree();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       updateTaskState(task.id, {
         status: "blocked",
         last_error: truncateText(msg),
       });
+      log(`[${task.id}] ${msg}`);
       return "blocked";
     }
+    if (worktree) {
+      updateTaskState(task.id, { worktree: worktree.path });
+      log(`[${task.id}] Reusing existing worktree at ${worktree.path}`);
+    } else {
+      const targetWorktreePath = getWorktreePath(
+        worktreeRoot,
+        tasksFile.run_id,
+        task.id,
+      );
+      if (
+        existsSync(targetWorktreePath) &&
+        !(await isRegisteredLinkedWorktree(targetWorktreePath))
+      ) {
+        // Force-creating over a standalone checkout or unrelated directory would let
+        // removeWorktree recursively delete it after git refuses to remove it.
+        const msg = `Refusing to overwrite existing path "${targetWorktreePath}": it is not a registered linked worktree for this repository`;
+        updateTaskState(task.id, {
+          status: "blocked",
+          last_error: truncateText(msg),
+        });
+        log(`[${task.id}] ${msg}`);
+        return "blocked";
+      }
+      try {
+        worktree = await createWorktree({
+          repoRoot,
+          worktreeRoot,
+          runId: tasksFile.run_id,
+          taskId: task.id,
+          featureBranch: tasksFile.feature_branch,
+          worktreeSetup: config.worktree_setup,
+          force: true,
+        });
+        updateTaskState(task.id, { worktree: worktree.path });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        updateTaskState(task.id, {
+          status: "blocked",
+          last_error: truncateText(msg),
+        });
+        return "blocked";
+      }
+    }
+    const skipReview = state.tasks[task.id]?.skip_review ?? false;
+    const resolveDiffBaseRef = async (): Promise<string> => {
+      const res = await runGit(["merge-base", tasksFile.feature_branch, "HEAD"], worktree.path);
+      const ref = res.stdout.trim();
+      return res.exitCode === 0 && ref.length > 0 ? ref : "HEAD";
+    };
 
     const contextFiles = loadContextFiles(worktree.path, config.defaults.context_files);
     const maxNormalAttempts = 1 + config.roles.builder.max_retries;
@@ -386,7 +566,8 @@ export async function runOrchestrator(
         updateTaskState(task.id, { status: "investigating", investigated: true });
         log(`[${task.id}] Escalating to investigator`);
 
-        const diff = await getDiff(worktree.path).catch(() => "");
+        const invBaseRef = await resolveDiffBaseRef();
+        const diff = await getDiff(worktree.path, invBaseRef).catch(() => "");
         const invPrompt = buildInvestigatorPrompt({
           task,
           spec,
@@ -528,7 +709,8 @@ export async function runOrchestrator(
 
       // --- Verification Gates ---
       updateTaskState(task.id, { status: "verifying" });
-      const changedFiles = await getChangedFiles(worktree.path);
+      const gateBaseRef = await resolveDiffBaseRef();
+      const changedFiles = await getChangedFiles(worktree.path, gateBaseRef);
       const gateResult = await gateSem.runExclusive(() =>
         runGates({
           cwd: worktree.path,
@@ -547,10 +729,16 @@ export async function runOrchestrator(
         continue;
       }
 
+      if (skipReview) {
+        log(`[${task.id}] Skipping reviewer (skip_review enabled)`);
+        break;
+      }
+
       // --- Adversarial Review ---
       reviewerCallCount++;
       updateTaskState(task.id, { status: "reviewing" });
-      const diff = await getDiff(worktree.path);
+      const reviewBaseRef = await resolveDiffBaseRef();
+      const diff = await getDiff(worktree.path, reviewBaseRef);
       const reviewPrompt = buildReviewerPrompt({
         task,
         diff,
@@ -620,6 +808,15 @@ export async function runOrchestrator(
 
     // --- Serialized Merge ---
     try {
+      const expectedTaskBranch = getTaskBranchName(tasksFile.run_id, task.id);
+      const branchBeforeMerge = await getCurrentBranch(worktree.path);
+      const isRunnerOwnedTaskBranch = branchBeforeMerge === expectedTaskBranch;
+
+      if (!isRunnerOwnedTaskBranch && branchBeforeMerge !== null) {
+        // Never commit onto, rebase, or delete a non-runner-owned branch.
+        await detachWorktreeHead(worktree.path);
+      }
+
       await commitWorktreeChanges({
         worktreePath: worktree.path,
         taskId: task.id,
@@ -629,7 +826,9 @@ export async function runOrchestrator(
       const mergeResult = await mergeWorktree({
         repoRoot,
         worktreePath: worktree.path,
-        taskBranch: worktree.branch,
+        ...(isRunnerOwnedTaskBranch
+          ? { taskBranch: expectedTaskBranch }
+          : { mergeRef: getTaskMergeRefName(tasksFile.run_id, task.id) }),
         featureBranch: tasksFile.feature_branch,
         mergeLock,
         removeAfterMerge: true,
@@ -640,6 +839,7 @@ export async function runOrchestrator(
         worktree: null,
         commit_sha: mergeResult.commitSha,
         last_error: null,
+        skip_review: false,
       });
       log(`[${task.id}] Merged (${mergeResult.commitSha.slice(0, 7)})`);
       return "merged";
