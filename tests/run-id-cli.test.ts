@@ -40,8 +40,8 @@ import type {
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
-const originalLoomGlobalConfig = process.env.LOOM_GLOBAL_CONFIG;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
+const originalPatoGlobalConfig = process.env.PATO_GLOBAL_CONFIG;
 
 const STARTED_AT = "2026-12-28T12:00:00.000Z";
 
@@ -82,10 +82,10 @@ async function runCapture(
 }
 
 async function createGitRepo(): Promise<string> {
-  const repoRoot = createTempDir("loom-run-id-repo-");
+  const repoRoot = createTempDir("pato-run-id-repo-");
   expect((await runGit(["init", "-b", "main"], repoRoot)).exitCode).toBe(0);
-  await runGit(["config", "user.email", "loom-test@example.com"], repoRoot);
-  await runGit(["config", "user.name", "Loom Test"], repoRoot);
+  await runGit(["config", "user.email", "pato-test@example.com"], repoRoot);
+  await runGit(["config", "user.name", "Pato Test"], repoRoot);
   writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
   await runGit(["add", "-A"], repoRoot);
   expect((await runGit(["commit", "-m", "initial commit"], repoRoot)).exitCode).toBe(0);
@@ -221,34 +221,34 @@ function createPlannerAdapters(): AdapterRegistry {
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-run-id-cli-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
+  runsDir = createTempDir("pato-run-id-cli-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
 
-  const globalConfigPath = join(createTempDir("loom-run-id-cli-config-"), "config.yaml");
+  const globalConfigPath = join(createTempDir("pato-run-id-cli-config-"), "config.yaml");
   writeFileSync(
     globalConfigPath,
     [
       "engine:",
-      `  worktree_root: "${createTempDir("loom-run-id-cli-wt-")}"`,
+      `  worktree_root: "${createTempDir("pato-run-id-cli-wt-")}"`,
       "roles:",
       "  planner:",
       "    model: run-id-planner-model",
     ].join("\n"),
     "utf-8",
   );
-  process.env.LOOM_GLOBAL_CONFIG = globalConfigPath;
+  process.env.PATO_GLOBAL_CONFIG = globalConfigPath;
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
-  if (originalLoomGlobalConfig === undefined) {
-    delete process.env.LOOM_GLOBAL_CONFIG;
+  if (originalPatoGlobalConfig === undefined) {
+    delete process.env.PATO_GLOBAL_CONFIG;
   } else {
-    process.env.LOOM_GLOBAL_CONFIG = originalLoomGlobalConfig;
+    process.env.PATO_GLOBAL_CONFIG = originalPatoGlobalConfig;
   }
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -256,9 +256,9 @@ afterEach(() => {
 });
 
 describe("CLI <run-id> resolution by short hash", () => {
-  test("loom status accepts a 7-char short hash, an uppercase short hash, and a 4-char prefix", async () => {
+  test("pato status accepts a 7-char short hash, an uppercase short hash, and a 4-char prefix", async () => {
     const runId = "20261228-120000-status-short";
-    const repoRoot = createTempDir("loom-run-id-status-repo-");
+    const repoRoot = createTempDir("pato-run-id-status-repo-");
     writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
 
     const byShort = await runCapture(["status", shortIdOf(runId), "--json"]);
@@ -274,9 +274,9 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(JSON.parse(byPrefix.out).run_id).toBe(runId);
   });
 
-  test("loom show prints the plan for the canonical run when given a 7-char short hash", async () => {
+  test("pato show prints the plan for the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120001-show-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-show-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-show-repo-"), status: "awaiting_approval" });
 
     const result = await runCapture(["show", shortIdOf(runId)]);
     expect(result.code).toBe(0);
@@ -284,7 +284,7 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(result.out.endsWith(`\n\n# Plan for ${runId}\n`)).toBe(true);
   });
 
-  test("loom approve starts the daemon for the canonical run when given a 7-char short hash", async () => {
+  test("pato approve starts the daemon for the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120002-approve-short";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
@@ -307,9 +307,9 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(readStateFile(statePath).pid).toBe(424242);
   });
 
-  test("loom replan revises the plan of the canonical run when given a 7-char short hash", async () => {
+  test("pato replan revises the plan of the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120003-replan-short";
-    const repoRoot = createTempDir("loom-run-id-replan-repo-");
+    const repoRoot = createTempDir("pato-run-id-replan-repo-");
     const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
 
     const result = await runCapture(["replan", shortIdOf(runId), "Keep one task"], {
@@ -324,7 +324,7 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(tasks.tasks[0]?.title).toBe("Replanned task");
   });
 
-  test("loom resume restarts the daemon for the canonical run when given a 7-char short hash", async () => {
+  test("pato resume restarts the daemon for the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120004-resume-short";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({
@@ -351,7 +351,7 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(readStateFile(statePath).pid).toBe(424243);
   });
 
-  test("loom retry re-queues the blocked task of the canonical run when given a 7-char short hash", async () => {
+  test("pato retry re-queues the blocked task of the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120005-retry-short";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({
@@ -376,7 +376,7 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(readStateFile(statePath).tasks.t1?.status).not.toBe("blocked");
   });
 
-  test("loom merge merges the feature branch of the canonical run when given a 7-char short hash", async () => {
+  test("pato merge merges the feature branch of the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120006-merge-short";
     const featureBranch = `feat/${runId}`;
     const repoRoot = await createGitRepo();
@@ -397,10 +397,10 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect((await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot)).exitCode).not.toBe(0);
   });
 
-  test("loom pr --dry-run previews the canonical run when given a 7-char short hash", async () => {
+  test("pato pr --dry-run previews the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120007-pr-short";
     const repoRoot = await createGitRepo();
-    const remoteDir = createTempDir("loom-run-id-pr-remote-");
+    const remoteDir = createTempDir("pato-run-id-pr-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
     await runGit(["branch", `feat/${runId}`], repoRoot);
@@ -417,9 +417,9 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(readStateFile(statePath).pr_url).toBeUndefined();
   });
 
-  test("loom abort stops the canonical run when given a 7-char short hash", async () => {
+  test("pato abort stops the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120008-abort-short";
-    const repoRoot = createTempDir("loom-run-id-abort-repo-");
+    const repoRoot = createTempDir("pato-run-id-abort-repo-");
     const statePath = writeRunFixture({
       runId,
       repoRoot,
@@ -439,7 +439,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("a 4-char uppercase prefix resolves for show", async () => {
     const runId = "20261228-120009-prefix-forms";
-    const repoRoot = createTempDir("loom-run-id-prefix-repo-");
+    const repoRoot = createTempDir("pato-run-id-prefix-repo-");
     writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
 
     const shown = await runCapture(["show", shortIdOf(runId, 4).toUpperCase()]);
@@ -473,7 +473,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("an uppercase 4-char prefix resolves to the canonical run for replan", async () => {
     const runId = "20261228-120013-replan-upper";
-    const repoRoot = createTempDir("loom-run-id-replan-upper-repo-");
+    const repoRoot = createTempDir("pato-run-id-replan-upper-repo-");
     const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
 
     const result = await runCapture(["replan", shortIdOf(runId, 4).toUpperCase(), "Keep one task"], {
@@ -564,7 +564,7 @@ describe("CLI <run-id> resolution by short hash", () => {
   test("an uppercase 4-char prefix resolves to the canonical run for pr --dry-run", async () => {
     const runId = "20261228-120017-pr-upper";
     const repoRoot = await createGitRepo();
-    const remoteDir = createTempDir("loom-run-id-pr-upper-remote-");
+    const remoteDir = createTempDir("pato-run-id-pr-upper-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
     await runGit(["branch", `feat/${runId}`], repoRoot);
@@ -583,7 +583,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("an uppercase 4-char prefix resolves to the canonical run for abort", async () => {
     const runId = "20261228-120018-abort-upper";
-    const repoRoot = createTempDir("loom-run-id-abort-upper-repo-");
+    const repoRoot = createTempDir("pato-run-id-abort-upper-repo-");
     const statePath = writeRunFixture({
       runId,
       repoRoot,
@@ -603,7 +603,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("a prefix shorter than 4 hex characters fails with a clear error", async () => {
     const runId = "20261228-120010-too-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-short-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-short-repo-"), status: "awaiting_approval" });
 
     const result = await runCapture(["status", shortIdOf(runId, 3)]);
 
@@ -614,7 +614,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("unknown run IDs and non-matching prefixes fail with a not-found error", async () => {
     const runId = "20261228-120011-unknown";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-unknown-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-unknown-repo-"), status: "awaiting_approval" });
     const missingPrefix = computeRunHash(runId).startsWith("0000") ? "1111" : "0000";
 
     for (const input of ["no-such-run", "zzzz", missingPrefix]) {
@@ -639,7 +639,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("an ambiguous 4-char prefix lists each colliding run with its short hash, status, local time, and full run ID", async () => {
     const [mergedRunId, runningRunId] = findFourCharCollision();
-    const repoRoot = createTempDir("loom-run-id-ambiguous-repo-");
+    const repoRoot = createTempDir("pato-run-id-ambiguous-repo-");
     const mergedStartedAt = "2026-12-28T12:00:00.000Z";
     const runningStartedAt = "2026-12-28T13:00:00.000Z";
     writeRunFixture({
@@ -693,7 +693,7 @@ describe("CLI <run-id> resolution by short hash", () => {
 });
 
 /**
- * Command runner for `loom pr` whose `git push` is rejected, so the run reports a push failure.
+ * Command runner for `pato pr` whose `git push` is rejected, so the run reports a push failure.
  * `gh auth status` is stubbed as logged in, and the push URL is a GitHub stand-in so preflight
  * accepts the remote. No PR is ever created.
  */
@@ -706,7 +706,7 @@ function createPushFailingRunner(): PrCommandRunner {
       if (args[0] === "remote" && args[1] === "get-url" && args[2] === "--push") {
         return {
           exitCode: 0,
-          stdout: `https://github.com/loom-test/${basename(cwd)}.git\n`,
+          stdout: `https://github.com/pato-test/${basename(cwd)}.git\n`,
           stderr: "",
         };
       }
@@ -721,16 +721,16 @@ function createPushFailingRunner(): PrCommandRunner {
   };
 }
 
-/** Returns the run reference that follows `loom <command>` in CLI output (the first match). */
+/** Returns the run reference that follows `pato <command>` in CLI output (the first match). */
 function hintRef(output: string, command: string): string {
-  const match = output.match(new RegExp(`loom ${command} ([^\\s\`]+)`));
+  const match = output.match(new RegExp(`pato ${command} ([^\\s\`]+)`));
   if (!match?.[1]) {
-    throw new Error(`Expected "loom ${command} <ref>" in output:\n${output}`);
+    throw new Error(`Expected "pato ${command} <ref>" in output:\n${output}`);
   }
   return match[1];
 }
 
-describe("short hash IDs in loom plan output and next-step hints", () => {
+describe("short hash IDs in pato plan output and next-step hints", () => {
   /** The single run directory under the (per-test, empty) runs root. */
   function onlyRunId(): string {
     const runIds = readdirSync(runsDir).filter((name) =>
@@ -740,7 +740,7 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     return runIds[0]!;
   }
 
-  test("detached loom plan prints the 7-char short ID, keeps full paths, and the ID resolves back", async () => {
+  test("detached pato plan prints the 7-char short ID, keeps full paths, and the ID resolves back", async () => {
     const repoRoot = await createGitRepo();
     const spawned: SpawnPlannerOptions[] = [];
 
@@ -767,10 +767,10 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect(plan.out).toContain("Status: planning (pid 515151)\n");
     expect(plan.out).toContain(`Logs:   ${planLogPath}\n`);
     expect(plan.out).toContain(
-      `Check progress with \`loom list\` or \`loom status ${shortId}\`, then view the plan with \`loom show ${shortId}\`.\n`,
+      `Check progress with \`pato list\` or \`pato status ${shortId}\`, then view the plan with \`pato show ${shortId}\`.\n`,
     );
-    expect(plan.out).not.toContain(`loom status ${runId}`);
-    expect(plan.out).not.toContain(`loom show ${runId}`);
+    expect(plan.out).not.toContain(`pato status ${runId}`);
+    expect(plan.out).not.toContain(`pato show ${runId}`);
 
     // state.json keeps the canonical full run_id.
     const state = readStateFile(statePath);
@@ -787,18 +787,18 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect(payload.short_id).toBe(shortId);
     expect(payload.status).toBe("planning");
 
-    // The exact plain `loom status <short-id>` command from the hint displays the canonical run.
+    // The exact plain `pato status <short-id>` command from the hint displays the canonical run.
     const plainStatus = await runCapture(["status", shortId]);
     expect(plainStatus.code).toBe(0);
     expect(plainStatus.out).toContain(`Run:       ${runId} (${shortId})\n`);
-    expect(plainStatus.out).not.toContain(`loom status ${runId}`);
+    expect(plainStatus.out).not.toContain(`pato status ${runId}`);
 
     const shown = await runCapture(["show", shortId]);
     expect(shown.code).toBe(0);
     expect(shown.out).toContain(`Planning is still in progress for run "${runId}" (${shortId})`);
   });
 
-  test("loom plan --foreground prints the short ID and approve hint, and the printed ID resolves back", async () => {
+  test("pato plan --foreground prints the short ID and approve hint, and the printed ID resolves back", async () => {
     const repoRoot = await createGitRepo();
 
     const plan = await runCapture(["plan", "Foreground short id plan", "--base", "main", "--foreground"], {
@@ -811,9 +811,9 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     const shortId = shortIdOf(runId);
     expect(plan.out).toContain(`\nRun ID: ${shortId} (${runId})\n`);
     expect(plan.out).toContain(
-      `Status: awaiting_approval (run \`loom approve ${shortId}\` to start)\n`,
+      `Status: awaiting_approval (run \`pato approve ${shortId}\` to start)\n`,
     );
-    expect(plan.out).not.toContain(`loom approve ${runId}`);
+    expect(plan.out).not.toContain(`pato approve ${runId}`);
 
     expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
     const status = await runCapture(["status", shortId]);
@@ -827,9 +827,9 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect(shown.out).toContain(`Run:       ${runId} (${shortId})\n`);
   });
 
-  test("loom status for an awaiting_approval run prints short IDs in Next steps that resolve back", async () => {
+  test("pato status for an awaiting_approval run prints short IDs in Next steps that resolve back", async () => {
     const runId = "20261228-120020-status-hints";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-hints-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-hints-repo-"), status: "awaiting_approval" });
     const shortId = shortIdOf(runId);
 
     const status = await runCapture(["status", shortId]);
@@ -838,8 +838,8 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect(status.out).toContain("Next steps:\n");
     expect(hintRef(status.out, "show")).toBe(shortId);
     expect(hintRef(status.out, "approve")).toBe(shortId);
-    expect(status.out).not.toContain(`loom show ${runId}`);
-    expect(status.out).not.toContain(`loom approve ${runId}`);
+    expect(status.out).not.toContain(`pato show ${runId}`);
+    expect(status.out).not.toContain(`pato approve ${runId}`);
 
     expect(resolveRunIdInDir(runsDir, hintRef(status.out, "approve"))).toBe(runId);
     expect(resolveRunIdInDir(runsDir, hintRef(status.out, "show"))).toBe(runId);
@@ -847,7 +847,7 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
 
   test("formatStatusTable honours an explicit extended colliding short ID in Next steps", async () => {
     const [runA, runB] = findSevenCharCollision();
-    const repoRoot = createTempDir("loom-run-id-collide-status-repo-");
+    const repoRoot = createTempDir("pato-run-id-collide-status-repo-");
     const statePathA = writeRunFixture({ runId: runA, repoRoot, status: "awaiting_approval" });
     writeRunFixture({ runId: runB, repoRoot, status: "awaiting_approval" });
 
@@ -862,7 +862,7 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect(direct).toContain(`Run:       ${runA} (${extended})\n`);
     expect(hintRef(direct, "show")).toBe(extended);
     expect(hintRef(direct, "approve")).toBe(extended);
-    expect(direct).not.toContain(`loom approve ${runA}`);
+    expect(direct).not.toContain(`pato approve ${runA}`);
 
     // Through the CLI, the extended ID is what the hints print and it resolves to runA.
     expect(resolveRunIdInDir(runsDir, extended)).toBe(runA);
@@ -873,11 +873,11 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect(hintRef(status.out, "show")).toBe(extended);
   });
 
-  test("loom show for a planning run prints the status hint with the short ID and keeps the full Plan Log path", async () => {
+  test("pato show for a planning run prints the status hint with the short ID and keeps the full Plan Log path", async () => {
     const runId = "20261228-120021-show-planning";
     const statePath = writeRunFixture({
       runId,
-      repoRoot: createTempDir("loom-run-id-planning-repo-"),
+      repoRoot: createTempDir("pato-run-id-planning-repo-"),
       status: "planning",
     });
     const planLog = join(runsDir, runId, "logs", "plan.log");
@@ -887,8 +887,8 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     const shown = await runCapture(["show", shortId]);
 
     expect(shown.code).toBe(0);
-    expect(shown.out).toContain(`Check progress with: loom status ${shortId}\n`);
-    expect(shown.out).not.toContain(`loom status ${runId}`);
+    expect(shown.out).toContain(`Check progress with: pato status ${shortId}\n`);
+    expect(shown.out).not.toContain(`pato status ${runId}`);
     expect(shown.out).toContain(`Plan Log:  ${planLog}\n`);
     expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
 
@@ -897,9 +897,9 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     expect((JSON.parse(status.out) as { run_id: string }).run_id).toBe(runId);
   });
 
-  test("loom approve on a partial_failure run points at loom resume with the short ID", async () => {
+  test("pato approve on a partial_failure run points at pato resume with the short ID", async () => {
     const runId = "20261228-120022-approve-partial";
-    const repoRoot = createTempDir("loom-run-id-partial-repo-");
+    const repoRoot = createTempDir("pato-run-id-partial-repo-");
     const statePath = writeRunFixture({
       runId,
       repoRoot,
@@ -919,18 +919,18 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
 
     expect(result.code).toBe(1);
     expect(result.out).toBe("");
-    expect(result.err).toContain(`use \`loom resume ${shortId}\``);
-    expect(result.err).not.toContain(`loom resume ${runId}`);
+    expect(result.err).toContain(`use \`pato resume ${shortId}\``);
+    expect(result.err).not.toContain(`pato resume ${runId}`);
     expect(spawned).toHaveLength(0);
     expect(readStateFile(statePath).status).toBe("partial_failure");
 
     expect(resolveRunIdInDir(runsDir, hintRef(result.err, "resume"))).toBe(runId);
   });
 
-  test("loom pr push failure prints a rerun hint with the short ID and preserved flags that resolves back", async () => {
+  test("pato pr push failure prints a rerun hint with the short ID and preserved flags that resolves back", async () => {
     const runId = "20261228-120023-pr-push-fail";
     const repoRoot = await createGitRepo();
-    const remoteDir = createTempDir("loom-run-id-pr-push-remote-");
+    const remoteDir = createTempDir("pato-run-id-pr-push-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
     await runGit(["remote", "add", "upstream", remoteDir], repoRoot);
@@ -944,8 +944,8 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     );
 
     expect(result.code).toBe(1);
-    expect(result.out).toContain(`loom pr ${shortId} --draft --title 'Ship it now' --remote upstream`);
-    expect(result.out).not.toContain(`loom pr ${runId}`);
+    expect(result.out).toContain(`pato pr ${shortId} --draft --title 'Ship it now' --remote upstream`);
+    expect(result.out).not.toContain(`pato pr ${runId}`);
     expect(readStateFile(statePath).pr_url).toBeUndefined();
 
     expect(resolveRunIdInDir(runsDir, hintRef(result.out, "pr"))).toBe(runId);
@@ -955,7 +955,7 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
     const runId = "20261228-120024-merge-recovery";
     const statePath = writeRunFixture({
       runId,
-      repoRoot: createTempDir("loom-run-id-merge-recovery-repo-"),
+      repoRoot: createTempDir("pato-run-id-merge-recovery-repo-"),
       status: "completed",
     });
     const runDir = join(runsDir, runId);
@@ -978,7 +978,7 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
         "Merge of this run",
         shortId,
       ),
-    ).toThrow(`Re-run "loom merge ${shortId}" to record the merge metadata`);
+    ).toThrow(`Re-run "pato merge ${shortId}" to record the merge metadata`);
     expect(existsSync(join(runDir, "merge-pending.json"))).toBe(true);
 
     // The supplied short ID printed in the re-run hint resolves back to the canonical run.
@@ -999,7 +999,7 @@ function thrownBy(fn: () => unknown): unknown {
 describe("centralized <run-id> resolution helpers", () => {
   test("resolveRunIdInDir rejects the empty string with NOT_FOUND even when a stray state.json sits in the runs root", () => {
     const runId = "20261228-120020-empty-input";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-empty-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-empty-repo-"), status: "awaiting_approval" });
     writeFileSync(
       join(runsDir, "state.json"),
       readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
@@ -1011,9 +1011,9 @@ describe("centralized <run-id> resolution helpers", () => {
     expect((err as RunIdError).code).toBe("NOT_FOUND");
   });
 
-  test("loom status with an empty run ID does not read a stray state.json in the runs root", async () => {
+  test("pato status with an empty run ID does not read a stray state.json in the runs root", async () => {
     const runId = "20261228-120021-empty-cli";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-empty-cli-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-empty-cli-repo-"), status: "awaiting_approval" });
     writeFileSync(
       join(runsDir, "state.json"),
       readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
@@ -1028,7 +1028,7 @@ describe("centralized <run-id> resolution helpers", () => {
 
   test("resolveRunByInput resolves a 7-char short hash to the canonical run paths", () => {
     const runId = "20261228-120022-resolve-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-resolve-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-resolve-repo-"), status: "awaiting_approval" });
 
     const resolved = resolveRunByInput(shortIdOf(runId), { runsDir });
     const runDir = join(runsDir, runId);
@@ -1049,7 +1049,7 @@ describe("centralized <run-id> resolution helpers", () => {
     const runId = "20261228-120023-load-short";
     writeRunFixture({
       runId,
-      repoRoot: createTempDir("loom-run-id-load-repo-"),
+      repoRoot: createTempDir("pato-run-id-load-repo-"),
       status: "planning_failed",
     });
 
@@ -1064,13 +1064,13 @@ describe("centralized <run-id> resolution helpers", () => {
     const newer = "20261228-120025-newer-run";
     writeRunFixture({
       runId: older,
-      repoRoot: createTempDir("loom-run-id-latest-repo-"),
+      repoRoot: createTempDir("pato-run-id-latest-repo-"),
       status: "completed",
       startedAt: "2026-12-28T10:00:00.000Z",
     });
     writeRunFixture({
       runId: newer,
-      repoRoot: createTempDir("loom-run-id-latest-repo-"),
+      repoRoot: createTempDir("pato-run-id-latest-repo-"),
       status: "awaiting_approval",
       startedAt: "2026-12-28T11:00:00.000Z",
     });
@@ -1083,14 +1083,14 @@ describe("centralized <run-id> resolution helpers", () => {
   });
 
   test("resolveRunByInput reports the runs root when falling back to the latest run finds none", () => {
-    const emptyRoot = join(createTempDir("loom-run-id-no-runs-"), "runs");
+    const emptyRoot = join(createTempDir("pato-run-id-no-runs-"), "runs");
     expect(() => resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
-      `No loom runs found in ${emptyRoot}`,
+      `No pato runs found in ${emptyRoot}`,
     );
   });
 });
 
-describe("loom <run-id> commands resolve 7-char short hashes for every run status", () => {
+describe("pato <run-id> commands resolve 7-char short hashes for every run status", () => {
   const cases: Array<{ label: string; status: RunStatus; mergedAt?: string }> = [
     { label: "awaiting-approval", status: "awaiting_approval" },
     { label: "planning", status: "planning" },
@@ -1104,7 +1104,7 @@ describe("loom <run-id> commands resolve 7-char short hashes for every run statu
       const runId = `20261228-12003${index}-short-${testCase.label}`;
       writeRunFixture({
         runId,
-        repoRoot: createTempDir("loom-run-id-status-matrix-repo-"),
+        repoRoot: createTempDir("pato-run-id-status-matrix-repo-"),
         status: testCase.status,
         ...(testCase.mergedAt !== undefined ? { mergedAt: testCase.mergedAt } : {}),
       });
@@ -1133,7 +1133,7 @@ describe("loom <run-id> commands resolve 7-char short hashes for every run statu
 describe("resolveRunByInput and loadRunByInput direct resolution", () => {
   test("resolve the exact full run_id, a 7-char lowercase short hash, a 4-char uppercase short hash, and a 7-char uppercase short hash to the same run", () => {
     const runId = "20261228-130100-direct-forms";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-direct-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-direct-repo-"), status: "awaiting_approval" });
     const statePath = join(runsDir, runId, "state.json");
 
     const inputs = [
@@ -1160,13 +1160,13 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
     const newer = "20261228-130102-fallback-newer";
     writeRunFixture({
       runId: older,
-      repoRoot: createTempDir("loom-run-id-fallback-repo-"),
+      repoRoot: createTempDir("pato-run-id-fallback-repo-"),
       status: "completed",
       startedAt: "2026-12-28T09:00:00.000Z",
     });
     writeRunFixture({
       runId: newer,
-      repoRoot: createTempDir("loom-run-id-fallback-repo-"),
+      repoRoot: createTempDir("pato-run-id-fallback-repo-"),
       status: "awaiting_approval",
       startedAt: "2026-12-28T10:00:00.000Z",
     });
@@ -1178,19 +1178,19 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
     expect(resolveRunByInput(older, { runsDir, fallbackToLatest: true }).runId).toBe(older);
   });
 
-  test("fallbackToLatest throws 'No loom runs found' when the runs directory holds no runs", () => {
-    const emptyRoot = createTempDir("loom-run-id-empty-root-");
+  test("fallbackToLatest throws 'No pato runs found' when the runs directory holds no runs", () => {
+    const emptyRoot = createTempDir("pato-run-id-empty-root-");
     expect(() => resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
-      `No loom runs found in ${emptyRoot}`,
+      `No pato runs found in ${emptyRoot}`,
     );
     expect(() => loadRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
-      `No loom runs found in ${emptyRoot}`,
+      `No pato runs found in ${emptyRoot}`,
     );
   });
 
   test("the empty string is rejected with NOT_FOUND even when a stray state.json sits directly in the runs root", () => {
     const runId = "20261228-130103-stray-root-state";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-stray-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-stray-repo-"), status: "awaiting_approval" });
     writeFileSync(
       join(runsDir, "state.json"),
       readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
@@ -1212,7 +1212,7 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("a hex prefix shorter than 4 characters throws RunIdError PREFIX_TOO_SHORT", () => {
     const runId = "20261228-130104-direct-too-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-direct-short-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-direct-short-repo-"), status: "awaiting_approval" });
 
     for (const load of [resolveRunByInput, loadRunByInput]) {
       const err = thrownBy(() => load(shortIdOf(runId, 3), { runsDir }));
@@ -1224,7 +1224,7 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("an input matching no run throws RunIdError NOT_FOUND", () => {
     const runId = "20261228-130105-direct-missing";
-    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-direct-missing-repo-"), status: "awaiting_approval" });
+    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-direct-missing-repo-"), status: "awaiting_approval" });
     const missingPrefix = computeRunHash(runId).startsWith("0000") ? "1111" : "0000";
 
     for (const input of ["no-such-run", "zzzz", missingPrefix]) {
@@ -1239,7 +1239,7 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("a colliding 4-char prefix throws RunIdError AMBIGUOUS listing every matching run", () => {
     const [runA, runB] = findFourCharCollision();
-    const repoRoot = createTempDir("loom-run-id-direct-ambiguous-repo-");
+    const repoRoot = createTempDir("pato-run-id-direct-ambiguous-repo-");
     writeRunFixture({ runId: runA, repoRoot, status: "awaiting_approval" });
     writeRunFixture({ runId: runB, repoRoot, status: "awaiting_approval" });
     const prefix = computeRunHash(runA).slice(0, 4);
@@ -1296,9 +1296,9 @@ function patchRunState(statePath: string, patch: Partial<StateFile>): void {
 }
 
 describe("7-char short hash input with sibling runs present", () => {
-  test("loom show <short-id> prints the header and plan.md for an awaiting_approval run and leaves siblings untouched", async () => {
+  test("pato show <short-id> prints the header and plan.md for an awaiting_approval run and leaves siblings untouched", async () => {
     const runId = "20261228-130210-multi-show-ready";
-    const repoRoot = createTempDir("loom-run-id-multi-show-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-show-repo-");
     writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
     writeSiblingRuns(repoRoot);
     const shortId = sevenCharShortIdAmongSiblings(runId);
@@ -1314,9 +1314,9 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom show <short-id> prints the in-progress message and status hint for a planning run", async () => {
+  test("pato show <short-id> prints the in-progress message and status hint for a planning run", async () => {
     const runId = "20261228-130211-multi-show-planning";
-    const repoRoot = createTempDir("loom-run-id-multi-planning-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-planning-repo-");
     const statePath = writeRunFixture({ runId, repoRoot, status: "planning" });
     const planLog = join(runsDir, runId, "logs", "plan.log");
     patchRunState(statePath, { plan_log: planLog });
@@ -1329,15 +1329,15 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(shown.code).toBe(0);
     expect(shown.err).toBe("");
     expect(shown.out).toContain(`Planning is still in progress for run "${runId}" (${shortId}) (status: planning).\n`);
-    expect(shown.out).toContain(`Check progress with: loom status ${shortId}\n`);
+    expect(shown.out).toContain(`Check progress with: pato status ${shortId}\n`);
     expect(shown.out).toContain(`Plan Log:  ${planLog}\n`);
-    expect(shown.out).not.toContain(`loom status ${runId}`);
+    expect(shown.out).not.toContain(`pato status ${runId}`);
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom show <short-id> reports the planning error on stderr and exits 1 for a planning_failed run", async () => {
+  test("pato show <short-id> reports the planning error on stderr and exits 1 for a planning_failed run", async () => {
     const runId = "20261228-130212-multi-show-failed";
-    const repoRoot = createTempDir("loom-run-id-multi-failed-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-failed-repo-");
     const statePath = writeRunFixture({ runId, repoRoot, status: "planning_failed" });
     patchRunState(statePath, { planning_error: "planner exited with code 2" });
     writeSiblingRuns(repoRoot);
@@ -1353,10 +1353,10 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom show <short-id> prints a Merged header and plan.md for a merged run, and a Status line for a completed run", async () => {
+  test("pato show <short-id> prints a Merged header and plan.md for a merged run, and a Status line for a completed run", async () => {
     const mergedId = "20261228-130213-multi-show-merged";
     const completedId = "20261228-130214-multi-show-completed";
-    const repoRoot = createTempDir("loom-run-id-multi-merged-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-merged-repo-");
     writeRunFixture({
       runId: mergedId,
       repoRoot,
@@ -1386,9 +1386,9 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom status <short-id> renders the table and JSON for the target run and leaves siblings untouched", async () => {
+  test("pato status <short-id> renders the table and JSON for the target run and leaves siblings untouched", async () => {
     const runId = "20261228-130215-multi-status";
-    const repoRoot = createTempDir("loom-run-id-multi-status-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-status-repo-");
     writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
     writeSiblingRuns(repoRoot);
     const shortId = sevenCharShortIdAmongSiblings(runId);
@@ -1411,7 +1411,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom approve <short-id> starts only the target run and leaves siblings untouched", async () => {
+  test("pato approve <short-id> starts only the target run and leaves siblings untouched", async () => {
     const runId = "20261228-130216-multi-approve";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
@@ -1437,7 +1437,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom retry <short-id> <task-id> re-queues only the target run's blocked task and leaves siblings untouched", async () => {
+  test("pato retry <short-id> <task-id> re-queues only the target run's blocked task and leaves siblings untouched", async () => {
     const runId = "20261228-130217-multi-retry";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({
@@ -1466,7 +1466,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom merge <short-id> merges only the target run's feature branch and leaves siblings untouched", async () => {
+  test("pato merge <short-id> merges only the target run's feature branch and leaves siblings untouched", async () => {
     const runId = "20261228-130218-multi-merge";
     const featureBranch = `feat/${runId}`;
     const repoRoot = await createGitRepo();
@@ -1492,7 +1492,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom abort <short-id> aborts only the target run and leaves a running sibling untouched", async () => {
+  test("pato abort <short-id> aborts only the target run and leaves a running sibling untouched", async () => {
     const runId = "20261228-130219-multi-abort";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({
@@ -1517,10 +1517,10 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom pr <short-id> pushes, opens the PR, prints its URL, and persists pr_url on the target run only", async () => {
+  test("pato pr <short-id> pushes, opens the PR, prints its URL, and persists pr_url on the target run only", async () => {
     const runId = "20261228-130220-multi-pr-create";
     const repoRoot = await createGitRepo();
-    const remoteDir = createTempDir("loom-run-id-multi-pr-remote-");
+    const remoteDir = createTempDir("pato-run-id-multi-pr-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
     await runGit(["branch", `feat/${runId}`], repoRoot);
@@ -1528,7 +1528,7 @@ describe("7-char short hash input with sibling runs present", () => {
     writeSiblingRuns(repoRoot);
     const shortId = sevenCharShortIdAmongSiblings(runId);
     const before = snapshotRunFiles(SIBLING_RUN_IDS);
-    const prUrl = "https://github.com/loom-test/short-id-target/pull/7";
+    const prUrl = "https://github.com/pato-test/short-id-target/pull/7";
 
     const pushes: string[][] = [];
     const ghCalls: string[][] = [];
@@ -1540,7 +1540,7 @@ describe("7-char short hash input with sibling runs present", () => {
           return ok("");
         }
         if (args[0] === "remote" && args[1] === "get-url" && args[2] === "--push") {
-          return ok("https://github.com/loom-test/short-id-target.git\n");
+          return ok("https://github.com/pato-test/short-id-target.git\n");
         }
         return defaultPrCommandRunner.runGit(args, cwd);
       },
@@ -1575,9 +1575,9 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom replan <short-id> revises only the target run's plan and leaves siblings untouched", async () => {
+  test("pato replan <short-id> revises only the target run's plan and leaves siblings untouched", async () => {
     const runId = "20261228-130221-multi-replan";
-    const repoRoot = createTempDir("loom-run-id-multi-replan-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-replan-repo-");
     const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
     writeSiblingRuns(repoRoot);
     const shortId = sevenCharShortIdAmongSiblings(runId);
@@ -1596,7 +1596,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom resume <short-id> restarts only the target run's daemon and leaves siblings untouched", async () => {
+  test("pato resume <short-id> restarts only the target run's daemon and leaves siblings untouched", async () => {
     const runId = "20261228-130222-multi-resume";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({
@@ -1627,7 +1627,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom _plan <short-id> runs the planner for only the target run and leaves siblings untouched", async () => {
+  test("pato _plan <short-id> runs the planner for only the target run and leaves siblings untouched", async () => {
     const runId = "20261228-130223-multi-worker-plan";
     const repoRoot = await createGitRepo();
     const runDir = join(runsDir, runId);
@@ -1655,9 +1655,9 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom _daemon <short-id> reports a failure for a corrupt tasks.json, marks only the target partial_failure, and leaves siblings untouched", async () => {
+  test("pato _daemon <short-id> reports a failure for a corrupt tasks.json, marks only the target partial_failure, and leaves siblings untouched", async () => {
     const runId = "20261228-130224-multi-worker-daemon";
-    const repoRoot = createTempDir("loom-run-id-multi-daemon-repo-");
+    const repoRoot = createTempDir("pato-run-id-multi-daemon-repo-");
     const statePath = writeRunFixture({
       runId,
       repoRoot,
@@ -1690,7 +1690,7 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
-  test("loom _daemon <short-id> runs a valid target run to completion, exits 0, and leaves siblings untouched", async () => {
+  test("pato _daemon <short-id> runs a valid target run to completion, exits 0, and leaves siblings untouched", async () => {
     const runId = "20261228-130225-multi-worker-daemon-ok";
     const repoRoot = await createGitRepo();
     const statePath = writeRunFixture({
@@ -1791,13 +1791,13 @@ async function runRecordingSideEffects(
 describe("cross-subcommand <run-id> error consistency", () => {
   test("a 3-char hex prefix fails with PREFIX_TOO_SHORT on every subcommand, without touching any run", async () => {
     const runId = "20261228-130230-consistency-short";
-    const repoRoot = createTempDir("loom-run-id-consistency-short-repo-");
+    const repoRoot = createTempDir("pato-run-id-consistency-short-repo-");
     writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
     writeSiblingRuns(repoRoot);
     const allRuns = [runId, ...SIBLING_RUN_IDS];
     const before = snapshotRunFiles(allRuns);
     const threeChar = shortIdOf(runId, 3);
-    const outside = createTempDir("loom-run-id-consistency-cwd-");
+    const outside = createTempDir("pato-run-id-consistency-cwd-");
 
     for (const command of RUN_REF_COMMANDS) {
       const result = await runRecordingSideEffects(command.argv(threeChar), outside);
@@ -1817,12 +1817,12 @@ describe("cross-subcommand <run-id> error consistency", () => {
 
   test("an ambiguous 4-char prefix fails with AMBIGUOUS on every subcommand, lists both runs, and touches neither", async () => {
     const [runA, runB] = findFourCharCollision();
-    const repoRoot = createTempDir("loom-run-id-consistency-ambiguous-repo-");
+    const repoRoot = createTempDir("pato-run-id-consistency-ambiguous-repo-");
     writeRunFixture({ runId: runA, repoRoot, status: "awaiting_approval" });
     writeRunFixture({ runId: runB, repoRoot, status: "running", taskStatus: "running" });
     const prefix = computeRunHash(runA).slice(0, 4);
     const before = snapshotRunFiles([runA, runB]);
-    const outside = createTempDir("loom-run-id-consistency-ambiguous-cwd-");
+    const outside = createTempDir("pato-run-id-consistency-ambiguous-cwd-");
 
     for (const command of RUN_REF_COMMANDS) {
       const result = await runRecordingSideEffects(command.argv(prefix), outside);

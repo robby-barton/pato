@@ -2,7 +2,7 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 
 // ============================================================================
-// Global Config Schemas (~/.config/loom/config.yaml)
+// Global Config Schemas (~/.config/pato/config.yaml)
 // ============================================================================
 
 export const EngineConfigSchema = z.object({
@@ -44,7 +44,7 @@ export const DefaultsConfigSchema = z.object({
 export const PartialDefaultsConfigSchema = DefaultsConfigSchema.partial();
 
 // Per-role thinking levels passed through to Pi's `--thinking <level>` flag.
-// Limited to the six levels in the Loom spec; Pi's help also lists `max`, which is intentionally excluded.
+// Limited to the six levels in the Pato spec; Pi's help also lists `max`, which is intentionally excluded.
 export const ThinkingLevelSchema = z.enum([
   "off",
   "minimal",
@@ -110,7 +110,7 @@ export const GlobalConfigInputSchema = z.object({
 });
 
 // ============================================================================
-// Repo-Local Config Schema (<repo>/.loom/gates.yaml)
+// Repo-Local Config Schema (<repo>/.pato/gates.yaml)
 // ============================================================================
 
 export const RepoGatesConfigSchema = z.object({
@@ -145,7 +145,7 @@ export type RolesConfig = z.infer<typeof RolesConfigSchema>;
 export type RoleName = keyof RolesConfig;
 export type GlobalConfigInput = z.infer<typeof GlobalConfigInputSchema>;
 export type RepoGatesConfig = z.infer<typeof RepoGatesConfigSchema>;
-export type LoomConfig = z.infer<typeof ResolvedConfigSchema>;
+export type PatoConfig = z.infer<typeof ResolvedConfigSchema>;
 
 // ============================================================================
 // Task & DAG Schemas (tasks.json)

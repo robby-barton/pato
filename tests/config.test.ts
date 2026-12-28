@@ -21,21 +21,21 @@ import {
   TasksFileSchema,
 } from "../src/schemas.ts";
 
-let savedLoomRunsDir: string | undefined;
+let savedPatoRunsDir: string | undefined;
 let savedXdgStateHome: string | undefined;
 
 beforeEach(() => {
-  savedLoomRunsDir = process.env.LOOM_RUNS_DIR;
+  savedPatoRunsDir = process.env.PATO_RUNS_DIR;
   savedXdgStateHome = process.env.XDG_STATE_HOME;
-  delete process.env.LOOM_RUNS_DIR;
+  delete process.env.PATO_RUNS_DIR;
   delete process.env.XDG_STATE_HOME;
 });
 
 afterEach(() => {
-  if (savedLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (savedPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = savedLoomRunsDir;
+    process.env.PATO_RUNS_DIR = savedPatoRunsDir;
   }
   if (savedXdgStateHome === undefined) {
     delete process.env.XDG_STATE_HOME;
@@ -51,11 +51,11 @@ describe("loadConfig", () => {
   let gatesPath: string;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "loom-config-test-"));
+    tempDir = mkdtempSync(join(tmpdir(), "pato-config-test-"));
     globalConfigPath = join(tempDir, "global-config.yaml");
     repoRoot = join(tempDir, "repo");
     mkdirSync(repoRoot, { recursive: true });
-    gatesPath = join(repoRoot, ".loom", "gates.yaml");
+    gatesPath = join(repoRoot, ".pato", "gates.yaml");
   });
 
   afterEach(() => {
@@ -115,7 +115,7 @@ roles:
     // Engine deep merge
     expect(config.engine.max_concurrent_agents).toBe(6);
     expect(config.engine.max_concurrent_gates).toBe(4);
-    expect(config.engine.worktree_root).toBe("/tmp/loom-worktrees");
+    expect(config.engine.worktree_root).toBe("/tmp/pato-worktrees");
 
     // Defaults fallback
     expect(config.roles.planner.harness).toBe("codex");
@@ -140,8 +140,8 @@ roles:
     expect(config.roles.reviewer.tools).toEqual(["read", "grep"]);
   });
 
-  test("loads repo-local .loom/gates.yaml without warning", () => {
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+  test("loads repo-local .pato/gates.yaml without warning", () => {
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
     writeFileSync(
       gatesPath,
       `
@@ -188,7 +188,7 @@ defaults:
       "utf-8",
     );
 
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
     writeFileSync(
       gatesPath,
       `
@@ -225,7 +225,7 @@ gates:
 
   test("handles empty YAML files gracefully", () => {
     writeFileSync(globalConfigPath, "", "utf-8");
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
     writeFileSync(gatesPath, "# comments only\n", "utf-8");
 
     const config = loadConfig({
@@ -312,7 +312,7 @@ engine:
 `,
       "utf-8",
     );
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
     writeFileSync(
       gatesPath,
       `
@@ -331,8 +331,8 @@ engine:
     expect(config.engine.runs_dir).toBe("~/global-runs");
   });
 
-  test("keeps .loom/gates.yaml repo-local", () => {
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+  test("keeps .pato/gates.yaml repo-local", () => {
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
     writeFileSync(gatesPath, `gates:\n  "src/**":\n    - "bun test"\n`, "utf-8");
 
     const config = loadConfig({
@@ -353,7 +353,7 @@ describe("resolveRepoConfig", () => {
   let baseGatesPath: string;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "loom-resolve-repo-config-test-"));
+    tempDir = mkdtempSync(join(tmpdir(), "pato-resolve-repo-config-test-"));
     globalConfigPath = join(tempDir, "config.yaml");
     baseRepoRoot = join(tempDir, "base-repo");
     targetRepoRoot = join(tempDir, "target-repo");
@@ -375,8 +375,8 @@ workspaces:
       "utf-8",
     );
 
-    baseGatesPath = join(baseRepoRoot, ".loom", "gates.yaml");
-    mkdirSync(join(baseRepoRoot, ".loom"), { recursive: true });
+    baseGatesPath = join(baseRepoRoot, ".pato", "gates.yaml");
+    mkdirSync(join(baseRepoRoot, ".pato"), { recursive: true });
     writeFileSync(
       baseGatesPath,
       `
@@ -405,11 +405,11 @@ e2e_gates:
   }
 
   function writeTargetGates(contents: string) {
-    mkdirSync(join(targetRepoRoot, ".loom"), { recursive: true });
-    writeFileSync(join(targetRepoRoot, ".loom", "gates.yaml"), contents, "utf-8");
+    mkdirSync(join(targetRepoRoot, ".pato"), { recursive: true });
+    writeFileSync(join(targetRepoRoot, ".pato", "gates.yaml"), contents, "utf-8");
   }
 
-  test("loads per-repo .loom/gates.yaml onto baseConfig and preserves worktree_root", () => {
+  test("loads per-repo .pato/gates.yaml onto baseConfig and preserves worktree_root", () => {
     const baseConfig = makeBaseConfig();
     expect(baseConfig.engine.worktree_root).toBe("/tmp/custom-worktrees");
     expect(baseConfig.gates).toEqual({ "base/**": ["base-gate"] });
@@ -611,7 +611,7 @@ engine:
     expect(resolved.engine.worktree_root).toBe("/repo/worktrees");
   });
 
-  test("clears gates when .loom/gates.yaml is missing and inheritBaseGatesIfMissing is false", () => {
+  test("clears gates when .pato/gates.yaml is missing and inheritBaseGatesIfMissing is false", () => {
     const baseConfig = makeBaseConfig();
     expect(baseConfig.gates).toEqual({ "base/**": ["base-gate"] });
     expect(baseConfig.e2e_gates).toEqual(["base-e2e"]);
@@ -634,7 +634,7 @@ engine:
     expect(resolved.workspaces).toEqual(baseConfig.workspaces);
   });
 
-  test("preserves baseConfig gates when .loom/gates.yaml is missing and inheritBaseGatesIfMissing is true", () => {
+  test("preserves baseConfig gates when .pato/gates.yaml is missing and inheritBaseGatesIfMissing is true", () => {
     const baseConfig = makeBaseConfig();
     const warnings: string[] = [];
     const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
@@ -672,8 +672,8 @@ describe("expandTilde", () => {
   test("expands ~ and ~/...", () => {
     expect(expandTilde("~")).toBe(homedir());
     expect(expandTilde("~/runs")).toBe(join(homedir(), "runs"));
-    expect(expandTilde("~/.local/state/loom/runs")).toBe(
-      join(homedir(), ".local", "state", "loom", "runs"),
+    expect(expandTilde("~/.local/state/pato/runs")).toBe(
+      join(homedir(), ".local", "state", "pato", "runs"),
     );
   });
 
@@ -685,27 +685,27 @@ describe("expandTilde", () => {
 });
 
 describe("getDefaultRunsDir", () => {
-  test("defaults to ~/.local/state/loom/runs", () => {
+  test("defaults to ~/.local/state/pato/runs", () => {
     expect(getDefaultRunsDir({})).toBe(
-      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+      resolve(join(homedir(), ".local", "state"), "pato", "runs"),
     );
   });
 
   test("uses custom XDG_STATE_HOME", () => {
     expect(getDefaultRunsDir({ XDG_STATE_HOME: "/custom/state" })).toBe(
-      resolve("/custom/state", "loom", "runs"),
+      resolve("/custom/state", "pato", "runs"),
     );
   });
 
   test("treats empty or whitespace XDG_STATE_HOME as unset", () => {
-    const expected = resolve(join(homedir(), ".local", "state"), "loom", "runs");
+    const expected = resolve(join(homedir(), ".local", "state"), "pato", "runs");
     expect(getDefaultRunsDir({ XDG_STATE_HOME: "" })).toBe(expected);
     expect(getDefaultRunsDir({ XDG_STATE_HOME: "   " })).toBe(expected);
   });
 
   test("expands tilde in XDG_STATE_HOME", () => {
     expect(getDefaultRunsDir({ XDG_STATE_HOME: "~/custom-state" })).toBe(
-      resolve(join(homedir(), "custom-state"), "loom", "runs"),
+      resolve(join(homedir(), "custom-state"), "pato", "runs"),
     );
   });
 });
@@ -715,7 +715,7 @@ describe("resolveRunsDir", () => {
   let globalConfigPath: string;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "loom-runs-dir-test-"));
+    tempDir = mkdtempSync(join(tmpdir(), "pato-runs-dir-test-"));
     globalConfigPath = join(tempDir, "config.yaml");
   });
 
@@ -725,14 +725,14 @@ describe("resolveRunsDir", () => {
 
   test("falls back to default XDG state path when nothing is configured", () => {
     expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
-      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+      resolve(join(homedir(), ".local", "state"), "pato", "runs"),
     );
   });
 
   test("uses XDG_STATE_HOME when nothing else is configured", () => {
     expect(
       resolveRunsDir({ globalConfigPath, env: { XDG_STATE_HOME: "/xdg/state" } }),
-    ).toBe(resolve("/xdg/state", "loom", "runs"));
+    ).toBe(resolve("/xdg/state", "pato", "runs"));
   });
 
   test("uses engine.runs_dir from config.yaml with tilde expansion", () => {
@@ -777,7 +777,7 @@ describe("resolveRunsDir", () => {
     ).toBe(resolve(join(homedir(), "from-option")));
   });
 
-  test("LOOM_RUNS_DIR env var takes precedence over everything", () => {
+  test("PATO_RUNS_DIR env var takes precedence over everything", () => {
     writeFileSync(
       globalConfigPath,
       `engine:\n  runs_dir: "~/from-config"\n`,
@@ -788,30 +788,30 @@ describe("resolveRunsDir", () => {
         globalConfigPath,
         configuredRunsDir: "~/from-option",
         env: {
-          LOOM_RUNS_DIR: "~/from-env",
+          PATO_RUNS_DIR: "~/from-env",
           XDG_STATE_HOME: "/xdg/state",
         },
       }),
     ).toBe(resolve(join(homedir(), "from-env")));
   });
 
-  test("ignores empty/whitespace LOOM_RUNS_DIR and configuredRunsDir", () => {
+  test("ignores empty/whitespace PATO_RUNS_DIR and configuredRunsDir", () => {
     expect(
       resolveRunsDir({
         globalConfigPath,
         configuredRunsDir: "   ",
-        env: { LOOM_RUNS_DIR: "  ", XDG_STATE_HOME: "/xdg/state" },
+        env: { PATO_RUNS_DIR: "  ", XDG_STATE_HOME: "/xdg/state" },
       }),
-    ).toBe(resolve("/xdg/state", "loom", "runs"));
+    ).toBe(resolve("/xdg/state", "pato", "runs"));
   });
 
   test("handles missing and invalid config files gracefully", () => {
     expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
-      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+      resolve(join(homedir(), ".local", "state"), "pato", "runs"),
     );
     writeFileSync(globalConfigPath, `engine:\n  max_concurrent_agents: -1\n`, "utf-8");
     expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
-      resolve(join(homedir(), ".local", "state"), "loom", "runs"),
+      resolve(join(homedir(), ".local", "state"), "pato", "runs"),
     );
   });
 
@@ -914,7 +914,7 @@ describe("named workspaces", () => {
   let repoRoot: string;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "loom-workspaces-test-"));
+    tempDir = mkdtempSync(join(tmpdir(), "pato-workspaces-test-"));
     globalConfigPath = join(tempDir, "config.yaml");
     repoRoot = join(tempDir, "repo");
     mkdirSync(repoRoot, { recursive: true });
@@ -1180,11 +1180,11 @@ describe("per-role thinking config", () => {
   let gatesPath: string;
 
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "loom-thinking-config-test-"));
+    tempDir = mkdtempSync(join(tmpdir(), "pato-thinking-config-test-"));
     globalConfigPath = join(tempDir, "global-config.yaml");
     repoRoot = join(tempDir, "repo");
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
-    gatesPath = join(repoRoot, ".loom", "gates.yaml");
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+    gatesPath = join(repoRoot, ".pato", "gates.yaml");
   });
 
   afterEach(() => {
@@ -1428,9 +1428,9 @@ defaults:
       cliOverrides: { thinking: "medium" },
     });
     const repoWithDefaults = join(tempDir, "defaults-repo");
-    mkdirSync(join(repoWithDefaults, ".loom"), { recursive: true });
+    mkdirSync(join(repoWithDefaults, ".pato"), { recursive: true });
     writeFileSync(
-      join(repoWithDefaults, ".loom", "gates.yaml"),
+      join(repoWithDefaults, ".pato", "gates.yaml"),
       "defaults:\n  max_turns: 40\n",
       "utf-8",
     );

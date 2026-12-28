@@ -22,7 +22,7 @@ import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
 
 let runsDir = "";
 
@@ -52,10 +52,10 @@ function git(repoRoot: string, args: string[]): Promise<{ exitCode: number; stdo
 }
 
 async function initRepo(): Promise<string> {
-  const repoDir = createTempDir("loom-merge-repo-");
+  const repoDir = createTempDir("pato-merge-repo-");
   expect((await git(repoDir, ["init", "-b", "main"])).exitCode).toBe(0);
-  await git(repoDir, ["config", "user.email", "loom-test@example.com"]);
-  await git(repoDir, ["config", "user.name", "Loom Test"]);
+  await git(repoDir, ["config", "user.email", "pato-test@example.com"]);
+  await git(repoDir, ["config", "user.name", "Pato Test"]);
   writeFileSync(join(repoDir, "README.md"), "# Test Repo\n", "utf-8");
   await git(repoDir, ["add", "-A"]);
   await git(repoDir, ["commit", "-m", "initial commit"]);
@@ -194,15 +194,15 @@ function gitPathMarker(repoRoot: string, name: string): string {
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-merge-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
+  runsDir = createTempDir("pato-merge-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -210,7 +210,7 @@ afterEach(() => {
   }
 });
 
-describe("loom merge", () => {
+describe("pato merge", () => {
   test("default --no-ff merge creates merge commit, deletes branch, updates state, and shows in status", async () => {
     const repoRoot = await initRepo();
     const runId = "20261228-100000-merge-default";
@@ -587,7 +587,7 @@ describe("loom merge", () => {
 
   test("merge resolves repo_root from run metadata when invoked from an unrelated cwd", async () => {
     const repoRoot = await initRepo();
-    const outsideCwd = createTempDir("loom-merge-outside-");
+    const outsideCwd = createTempDir("pato-merge-outside-");
     const runId = "20261228-100900-merge-outside";
     const featureBranch = `feat/${runId}`;
     await addFeatureCommits(repoRoot, featureBranch, { "outside.txt": "outside\n" });
@@ -611,7 +611,7 @@ describe("loom merge", () => {
     expect((await git(mainRepo, ["branch", "release"])).exitCode).toBe(0);
     await addFeatureCommits(mainRepo, featureBranch, { "shared.txt": "feature\n" });
 
-    const linkedParent = createTempDir("loom-merge-linked-");
+    const linkedParent = createTempDir("pato-merge-linked-");
     const linkedRepo = join(linkedParent, "release-wt");
     expect((await git(mainRepo, ["worktree", "add", linkedRepo, "release"])).exitCode).toBe(0);
     const linkedReal = realpathSync(linkedRepo);

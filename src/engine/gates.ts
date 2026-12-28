@@ -53,7 +53,7 @@ function normalizePath(filePath: string): string {
 }
 
 /**
- * Matches normalized changed file paths against path-scoped glob patterns from `.loom/gates.yaml`.
+ * Matches normalized changed file paths against path-scoped glob patterns from `.pato/gates.yaml`.
  * Returns the matched groups and a deduplicated ordered list of commands to execute.
  */
 export function matchGates(

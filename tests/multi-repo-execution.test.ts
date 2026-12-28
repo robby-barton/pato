@@ -42,9 +42,9 @@ import type {
 setDefaultTimeout(30_000);
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
-const originalLoomGlobalConfig = process.env.LOOM_GLOBAL_CONFIG;
-const originalLoomGatesConfig = process.env.LOOM_GATES_CONFIG;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
+const originalPatoGlobalConfig = process.env.PATO_GLOBAL_CONFIG;
+const originalPatoGatesConfig = process.env.PATO_GATES_CONFIG;
 
 let runsDir = "";
 let configDir = "";
@@ -73,32 +73,32 @@ function createIoCapture() {
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-multi-exec-runs-");
-  configDir = createTempDir("loom-multi-exec-config-");
+  runsDir = createTempDir("pato-multi-exec-runs-");
+  configDir = createTempDir("pato-multi-exec-config-");
   globalConfigPath = join(configDir, "config.yaml");
   gatesConfigPath = join(configDir, "gates.yaml");
   // An empty gates file keeps plan's primary-repo config resolution isolated from the host.
   writeFileSync(gatesConfigPath, "gates: {}\n", "utf-8");
-  process.env.LOOM_RUNS_DIR = runsDir;
-  process.env.LOOM_GLOBAL_CONFIG = globalConfigPath;
-  process.env.LOOM_GATES_CONFIG = gatesConfigPath;
+  process.env.PATO_RUNS_DIR = runsDir;
+  process.env.PATO_GLOBAL_CONFIG = globalConfigPath;
+  process.env.PATO_GATES_CONFIG = gatesConfigPath;
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
-  if (originalLoomGlobalConfig === undefined) {
-    delete process.env.LOOM_GLOBAL_CONFIG;
+  if (originalPatoGlobalConfig === undefined) {
+    delete process.env.PATO_GLOBAL_CONFIG;
   } else {
-    process.env.LOOM_GLOBAL_CONFIG = originalLoomGlobalConfig;
+    process.env.PATO_GLOBAL_CONFIG = originalPatoGlobalConfig;
   }
-  if (originalLoomGatesConfig === undefined) {
-    delete process.env.LOOM_GATES_CONFIG;
+  if (originalPatoGatesConfig === undefined) {
+    delete process.env.PATO_GATES_CONFIG;
   } else {
-    process.env.LOOM_GATES_CONFIG = originalLoomGatesConfig;
+    process.env.PATO_GATES_CONFIG = originalPatoGatesConfig;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -132,11 +132,11 @@ async function initGitRepoAt(dir: string, branch: string): Promise<string> {
   mkdirSync(dir, { recursive: true });
   const init = await runGit(["init", "-b", branch], dir);
   expect(init.exitCode).toBe(0);
-  await runGit(["config", "user.email", "loom-test@example.com"], dir);
-  await runGit(["config", "user.name", "Loom Test"], dir);
+  await runGit(["config", "user.email", "pato-test@example.com"], dir);
+  await runGit(["config", "user.name", "Pato Test"], dir);
   writeFileSync(join(dir, "README.md"), `# ${branch} repo\n`, "utf-8");
-  // Ignore repo-local config so writing `.loom/gates.yaml` never dirties the tree.
-  writeFileSync(join(dir, ".gitignore"), ".loom/\n", "utf-8");
+  // Ignore repo-local config so writing `.pato/gates.yaml` never dirties the tree.
+  writeFileSync(join(dir, ".gitignore"), ".pato/\n", "utf-8");
   await runGit(["add", "-A"], dir);
   const commit = await runGit(["commit", "-m", "initial commit"], dir);
   expect(commit.exitCode).toBe(0);
@@ -144,7 +144,7 @@ async function initGitRepoAt(dir: string, branch: string): Promise<string> {
 }
 
 async function createRepo(branch: string): Promise<string> {
-  return initGitRepoAt(createTempDir("loom-multi-exec-repo-"), branch);
+  return initGitRepoAt(createTempDir("pato-multi-exec-repo-"), branch);
 }
 
 function writeRepoGatesFile(
@@ -177,8 +177,8 @@ function writeRepoGatesFile(
       lines.push(`  - ${JSON.stringify(command)}`);
     }
   }
-  mkdirSync(join(repoRoot, ".loom"), { recursive: true });
-  writeFileSync(join(repoRoot, ".loom", "gates.yaml"), `${lines.join("\n")}\n`, "utf-8");
+  mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+  writeFileSync(join(repoRoot, ".pato", "gates.yaml"), `${lines.join("\n")}\n`, "utf-8");
 }
 
 function createMockAdapter(
@@ -487,9 +487,9 @@ describe("multi-repo DAG execution and cross-repo diffs", () => {
   test("runs a 2-repo DAG, isolates commits per repo, and passes the upstream api diff to the downstream web builder", async () => {
     const apiRepo = await createRepo("main");
     const webRepo = await createRepo("develop");
-    const worktreeRoot = createTempDir("loom-multi-exec-wt-");
+    const worktreeRoot = createTempDir("pato-multi-exec-wt-");
     writeGlobalConfig(worktreeRoot);
-    const elsewhere = createTempDir("loom-multi-exec-cwd-");
+    const elsewhere = createTempDir("pato-multi-exec-cwd-");
 
     const apiBaseBefore = await getHeadSha(apiRepo);
     const webBaseBefore = await getHeadSha(webRepo);
@@ -720,7 +720,7 @@ describe("multi-repo DAG execution and cross-repo diffs", () => {
   test("uses distinct per-repo merge locks for concurrent cross-repo merges while serializing same-repo merges", async () => {
     const apiRepo = await createRepo("main");
     const webRepo = await createRepo("develop");
-    const worktreeRoot = createTempDir("loom-multi-exec-lock-wt-");
+    const worktreeRoot = createTempDir("pato-multi-exec-lock-wt-");
     writeGlobalConfig(worktreeRoot);
     const config = loadConfig({
       repoRoot: apiRepo,
@@ -765,7 +765,7 @@ describe("multi-repo DAG execution and cross-repo diffs", () => {
     // Reference-transaction hooks synchronize the first feature-branch update in each
     // repo. With per-repo merge locks both hooks enter concurrently; a single global
     // lock would force the first hook to time out before the other repo could enter.
-    const syncDir = createTempDir("loom-multi-exec-lock-sync-");
+    const syncDir = createTempDir("pato-multi-exec-lock-sync-");
     const buildHook = (own: "api" | "web", other: "api" | "web"): string => {
       const resultPath = JSON.stringify(join(syncDir, `${own}.result`));
       const ownEntered = JSON.stringify(join(syncDir, `${own}.entered`));
@@ -890,13 +890,13 @@ exit 0
 });
 
 describe("per-repo gates and E2E gates", () => {
-  test("runs each repo's own .loom/gates.yaml task gates (with retry) and per-repo E2E gates", async () => {
+  test("runs each repo's own .pato/gates.yaml task gates (with retry) and per-repo E2E gates", async () => {
     const apiRepo = await createRepo("main");
     const webRepo = await createRepo("develop");
-    const worktreeRoot = createTempDir("loom-multi-exec-gates-wt-");
-    const markerDir = createTempDir("loom-multi-exec-gates-markers-");
+    const worktreeRoot = createTempDir("pato-multi-exec-gates-wt-");
+    const markerDir = createTempDir("pato-multi-exec-gates-markers-");
     writeGlobalConfig(worktreeRoot);
-    const elsewhere = createTempDir("loom-multi-exec-gates-cwd-");
+    const elsewhere = createTempDir("pato-multi-exec-gates-cwd-");
 
     const apiTaskMarker = join(markerDir, "api-task.marker");
     const webTaskMarker = join(markerDir, "web-task.marker");
@@ -1070,10 +1070,10 @@ describe("per-repo gates and E2E gates", () => {
   test("records per-repo E2E results and partial_failure when web E2E fails while api passes", async () => {
     const apiRepo = await createRepo("main");
     const webRepo = await createRepo("develop");
-    const worktreeRoot = createTempDir("loom-multi-exec-e2e-wt-");
-    const markerDir = createTempDir("loom-multi-exec-e2e-markers-");
+    const worktreeRoot = createTempDir("pato-multi-exec-e2e-wt-");
+    const markerDir = createTempDir("pato-multi-exec-e2e-markers-");
     writeGlobalConfig(worktreeRoot);
-    const elsewhere = createTempDir("loom-multi-exec-e2e-cwd-");
+    const elsewhere = createTempDir("pato-multi-exec-e2e-cwd-");
 
     const apiTaskMarker = join(markerDir, "api-task.marker");
     const webTaskMarker = join(markerDir, "web-task.marker");
@@ -1167,7 +1167,7 @@ describe("per-repo gates and E2E gates", () => {
   });
 });
 
-describe("multi-repo loom merge", () => {
+describe("multi-repo pato merge", () => {
   test("standard --no-ff merge merges both base branches, supports --keep-branch and --message, and records merge_commits", async () => {
     for (const keepBranch of [false, true]) {
       const runId = `20261228-1200${keepBranch ? "1" : "0"}-merge-standard-${keepBranch ? "keep" : "delete"}`;
@@ -1181,7 +1181,7 @@ describe("multi-repo loom merge", () => {
       const result = await merge(
         runId,
         flags,
-        createTempDir("loom-multi-exec-merge-cwd-"),
+        createTempDir("pato-multi-exec-merge-cwd-"),
       );
       expect(result.code).toBe(0);
       expect(result.out).toContain("across 2 repositories");
@@ -1249,7 +1249,7 @@ describe("multi-repo loom merge", () => {
     const result = await merge(
       runId,
       ["--squash"],
-      createTempDir("loom-multi-exec-squash-cwd-"),
+      createTempDir("pato-multi-exec-squash-cwd-"),
     );
     expect(result.code).toBe(0);
     expect(result.out).toContain("squash merge");
@@ -1307,7 +1307,7 @@ describe("multi-repo loom merge", () => {
     const result = await merge(
       runId,
       [],
-      createTempDir("loom-multi-exec-dirty-cwd-"),
+      createTempDir("pato-multi-exec-dirty-cwd-"),
     );
     expect(result.code).toBe(1);
     expect(result.err).toContain('repository "web" failed pre-flight checks');
@@ -1382,7 +1382,7 @@ describe("multi-repo loom merge", () => {
     const result = await merge(
       runId,
       [],
-      createTempDir("loom-multi-exec-conflict-cwd-"),
+      createTempDir("pato-multi-exec-conflict-cwd-"),
     );
     expect(result.code).toBe(1);
     expect(result.err).toContain("Failed to merge run");
@@ -1424,14 +1424,14 @@ describe("multi-repo loom merge", () => {
   });
 });
 
-describe("multi-repo loom abort", () => {
+describe("multi-repo pato abort", () => {
   test("cleans up active worktrees and runner refs across all repos", async () => {
     const apiRepo = await createRepo("main");
     const webRepo = await createRepo("develop");
     const runId = "20261228-123000-multi-abort";
     const featureBranch = `feat/${runId}`;
-    const worktreeRoot = createTempDir("loom-multi-exec-abort-wt-");
-    const outsideCwd = createTempDir("loom-multi-exec-abort-cwd-");
+    const worktreeRoot = createTempDir("pato-multi-exec-abort-wt-");
+    const outsideCwd = createTempDir("pato-multi-exec-abort-cwd-");
 
     expect((await runGit(["branch", featureBranch, "main"], apiRepo)).exitCode).toBe(0);
     expect((await runGit(["branch", featureBranch, "develop"], webRepo)).exitCode).toBe(0);
@@ -1446,13 +1446,13 @@ describe("multi-repo loom abort", () => {
       expect(
         (
           await runGit(
-            ["worktree", "add", "-b", `loom/${runId}/${taskId}`, taskWorktreePath, featureBranch],
+            ["worktree", "add", "-b", `pato/${runId}/${taskId}`, taskWorktreePath, featureBranch],
             repo,
           )
         ).exitCode,
       ).toBe(0);
       expect(
-        (await runGit(["update-ref", `refs/loom/${runId}/${taskId}`, "HEAD"], repo)).exitCode,
+        (await runGit(["update-ref", `refs/pato/${runId}/${taskId}`, "HEAD"], repo)).exitCode,
       ).toBe(0);
 
       const orphanWorktreePath = join(worktreeRoot, `${runId}-${alias}-orphan`);
@@ -1463,7 +1463,7 @@ describe("multi-repo loom abort", () => {
               "worktree",
               "add",
               "-b",
-              `loom/${runId}/orphan-${alias}`,
+              `pato/${runId}/orphan-${alias}`,
               orphanWorktreePath,
               featureBranch,
             ],
@@ -1473,7 +1473,7 @@ describe("multi-repo loom abort", () => {
       ).toBe(0);
       expect(
         (
-          await runGit(["update-ref", `refs/loom/${runId}/extra-${alias}`, "HEAD"], repo)
+          await runGit(["update-ref", `refs/pato/${runId}/extra-${alias}`, "HEAD"], repo)
         ).exitCode,
       ).toBe(0);
       expect(
@@ -1485,16 +1485,16 @@ describe("multi-repo loom abort", () => {
           [
             "for-each-ref",
             "--format=%(refname)",
-            `refs/heads/loom/${runId}`,
-            `refs/loom/${runId}`,
+            `refs/heads/pato/${runId}`,
+            `refs/pato/${runId}`,
           ],
           repo,
         )
       ).stdout;
-      expect(refsBefore).toContain(`refs/heads/loom/${runId}/${taskId}`);
-      expect(refsBefore).toContain(`refs/heads/loom/${runId}/orphan-${alias}`);
-      expect(refsBefore).toContain(`refs/loom/${runId}/${taskId}`);
-      expect(refsBefore).toContain(`refs/loom/${runId}/extra-${alias}`);
+      expect(refsBefore).toContain(`refs/heads/pato/${runId}/${taskId}`);
+      expect(refsBefore).toContain(`refs/heads/pato/${runId}/orphan-${alias}`);
+      expect(refsBefore).toContain(`refs/pato/${runId}/${taskId}`);
+      expect(refsBefore).toContain(`refs/pato/${runId}/extra-${alias}`);
 
       return { taskWorktreePath, orphanWorktreePath };
     }
@@ -1586,8 +1586,8 @@ describe("multi-repo loom abort", () => {
           [
             "for-each-ref",
             "--format=%(refname)",
-            `refs/heads/loom/${runId}`,
-            `refs/loom/${runId}`,
+            `refs/heads/pato/${runId}`,
+            `refs/pato/${runId}`,
           ],
           repo,
         )
@@ -1598,7 +1598,7 @@ describe("multi-repo loom abort", () => {
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line.length > 0);
-      expect(branches.some((branch) => branch.startsWith(`loom/${runId}/`))).toBe(false);
+      expect(branches.some((branch) => branch.startsWith(`pato/${runId}/`))).toBe(false);
       expect(branches).toContain(`keep-${alias}`);
       expect(await branchExists(repo, featureBranch)).toBe(true);
     }

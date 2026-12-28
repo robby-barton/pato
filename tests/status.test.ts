@@ -29,14 +29,14 @@ function createTempDir(prefix: string): string {
 }
 
 async function initTempRepo(name: string): Promise<string> {
-  const base = createTempDir("loom-status-git-");
+  const base = createTempDir("pato-status-git-");
   const repoRoot = join(base, name);
   mkdirSync(repoRoot, { recursive: true });
 
   const init = await runGit(["init", "-b", "main"], repoRoot);
   expect(init.exitCode).toBe(0);
-  await runGit(["config", "user.name", "Loom Test"], repoRoot);
-  await runGit(["config", "user.email", "loom@example.com"], repoRoot);
+  await runGit(["config", "user.name", "Pato Test"], repoRoot);
+  await runGit(["config", "user.email", "pato@example.com"], repoRoot);
 
   writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
   await runGit(["add", "-A"], repoRoot);
@@ -166,7 +166,7 @@ function dashboardRows(stdout: string): string[][] {
 }
 
 beforeEach(() => {
-  runsRoot = join(createTempDir("loom-status-runs-"), "runs");
+  runsRoot = join(createTempDir("pato-status-runs-"), "runs");
   mkdirSync(runsRoot, { recursive: true });
 });
 
@@ -176,7 +176,7 @@ afterEach(() => {
   }
 });
 
-describe("bare loom status: no active runs in scope", () => {
+describe("bare pato status: no active runs in scope", () => {
   // Each terminal kind is, in turn, the newest run by started_at. Every decoy starts earlier but
   // has the latest updated_at, so selecting by updated_at (or by fixture order) would fail.
   const TERMINAL_KINDS: Array<{
@@ -243,11 +243,11 @@ describe("bare loom status: no active runs in scope", () => {
   }
 });
 
-describe("bare loom status: no runs in scope", () => {
+describe("bare pato status: no runs in scope", () => {
   test("prints a clean 'No runs found.' with exit 0 when no runs exist at all", async () => {
     // The runs directory itself does not exist yet.
-    runsRoot = join(createTempDir("loom-status-none-"), "runs");
-    const cwd = createTempDir("loom-status-nongit-");
+    runsRoot = join(createTempDir("pato-status-none-"), "runs");
+    const cwd = createTempDir("pato-status-nongit-");
 
     expect(await stdoutOf(["status"], cwd)).toBe("No runs found.\n");
     expect(await stdoutOf(["status", "--json"], cwd)).toBe("[]\n");
@@ -263,7 +263,7 @@ describe("bare loom status: no runs in scope", () => {
   });
 });
 
-describe("bare loom status: exactly one active run in scope", () => {
+describe("bare pato status: exactly one active run in scope", () => {
   for (const status of ACTIVE_STATUSES) {
     test(`renders the identical full view for a single '${status}' run, beating newer completed and merged runs`, async () => {
       const repo = await initTempRepo(`single-${status}`);
@@ -287,7 +287,7 @@ describe("bare loom status: exactly one active run in scope", () => {
       const bare = await stdoutOf(["status"], repo);
       expect(bare).toBe(await stdoutOf(["status", runId], repo));
       expect(bare).not.toContain("No active runs");
-      expect(bare).not.toContain("Run \"loom status <id>\" for details.");
+      expect(bare).not.toContain("Run \"pato status <id>\" for details.");
       expect(bare).toContain(`Run:       ${runId}`);
       expect(bare).toContain(`Status:    ${status}`);
 
@@ -298,7 +298,7 @@ describe("bare loom status: exactly one active run in scope", () => {
   }
 });
 
-describe("bare loom status: two or more active runs in scope", () => {
+describe("bare pato status: two or more active runs in scope", () => {
   const longPrompt =
     "Refactor the billing pipeline so every invoice is reconciled against ledger entries nightly TAILMARK";
   const truncatedGoal = `${longPrompt.slice(0, 47).trimEnd()}...`;
@@ -406,7 +406,7 @@ describe("bare loom status: two or more active runs in scope", () => {
       expect(human).not.toContain(ids.get(excluded)!);
     }
 
-    expect(human.endsWith('\nRun "loom status <id>" for details.\n')).toBe(true);
+    expect(human.endsWith('\nRun "pato status <id>" for details.\n')).toBe(true);
   });
 
   test("renders the same dashboard for --json as a structured array of active runs", async () => {
@@ -466,7 +466,7 @@ describe("bare loom status: two or more active runs in scope", () => {
   });
 });
 
-describe("bare loom status: repo scoping", () => {
+describe("bare pato status: repo scoping", () => {
   test("ignores active runs from other repos when run inside a git repo", async () => {
     const repoA = await initTempRepo("scope-a");
     const repoB = await initTempRepo("scope-b");
@@ -523,7 +523,7 @@ describe("bare loom status: repo scoping", () => {
     const ids = shortIdsForStoredRuns();
     const withAll = await stdoutOf(["status", "--all"], repoA);
     expect(dashboardRows(withAll).map((row) => row[0])).toEqual([ids.get("b-awaiting"), ids.get("a-running")]);
-    expect(withAll.endsWith('\nRun "loom status <id>" for details.\n')).toBe(true);
+    expect(withAll.endsWith('\nRun "pato status <id>" for details.\n')).toBe(true);
 
     const json = JSON.parse(await stdoutOf(["status", "--all", "--json"], repoA)) as Array<{ run_id: string }>;
     expect(json.map((run) => run.run_id)).toEqual(["b-awaiting", "a-running"]);
@@ -534,7 +534,7 @@ describe("bare loom status: repo scoping", () => {
     const repoB = await initTempRepo("nongit-b");
     writeRun({ runId: "a-running", status: "running", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
     writeRun({ runId: "b-partial", status: "partial_failure", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoB });
-    const nonGit = createTempDir("loom-status-nongit-");
+    const nonGit = createTempDir("pato-status-nongit-");
 
     const human = await stdoutOf(["status"], nonGit);
     expect(human).toBe(await stdoutOf(["status", "--all"], nonGit));
@@ -551,7 +551,7 @@ describe("bare loom status: repo scoping", () => {
     writeRun({ runId: "a-planning", status: "planning", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
     writeRun({ runId: "a-running", status: "running", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoA });
     writeRun({ runId: "b-completed", status: "completed", startedAt: "2026-12-25T10:00:00.000Z", repoRoot: repoB });
-    const nonGit = createTempDir("loom-status-nongit-");
+    const nonGit = createTempDir("pato-status-nongit-");
 
     const fromB = await stdoutOf(["status", "b-completed"], repoB);
     expect(await stdoutOf(["status", "b-completed"], repoA)).toBe(fromB);
@@ -566,7 +566,7 @@ describe("bare loom status: repo scoping", () => {
   test("matches runs through symlinked repo paths and the tasks.json repo_root fallback", async () => {
     const repoA = await initTempRepo("symlink-a");
     const repoB = await initTempRepo("symlink-b");
-    const linkDir = createTempDir("loom-status-links-");
+    const linkDir = createTempDir("pato-status-links-");
     const linkToA = join(linkDir, "a-link");
     symlinkSync(repoA, linkToA);
 
@@ -611,21 +611,21 @@ describe("bare loom status: repo scoping", () => {
 });
 
 describe("getUsageText", () => {
-  test("documents bare 'loom status' behavior and the --all flag", () => {
+  test("documents bare 'pato status' behavior and the --all flag", () => {
     const usage = getUsageText();
     expect(usage).toContain("status [<run-id>] [--all] [--json]");
     expect(usage).toContain("Bare: details of the one active run in this repo");
     expect(usage).toContain("--all includes runs from every repo");
   });
 
-  test("documents the multi-run dashboard and the most-recent-run fallback for bare 'loom status'", () => {
+  test("documents the multi-run dashboard and the most-recent-run fallback for bare 'pato status'", () => {
     const usage = getUsageText();
     expect(usage).toContain("a dashboard of");
     expect(usage).toContain("several, else the most recent run");
   });
 
   test("is printed by --help", async () => {
-    const result = await cli(["--help"], createTempDir("loom-status-help-"));
+    const result = await cli(["--help"], createTempDir("pato-status-help-"));
     expect(result.code).toBe(0);
     expect(result.stdout).toBe(getUsageText());
   });

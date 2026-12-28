@@ -318,7 +318,7 @@ export function renderPlanMarkdown(
   const repoEntries = Object.entries(tasksFile.repos ?? {});
   const isMultiRepo = repoEntries.length > 1;
   const lines: string[] = [
-    `# Loom Plan: ${tasksFile.run_id}`,
+    `# Pato Plan: ${tasksFile.run_id}`,
     "",
     `- **Base Branch:** \`${tasksFile.base_branch}\``,
     `- **Feature Branch:** \`${tasksFile.feature_branch}\``,

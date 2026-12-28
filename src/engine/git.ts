@@ -159,13 +159,13 @@ export interface MergeWorktreeOptions {
   repoRoot: string;
   worktreePath: string;
   /**
-   * Runner-owned task branch (e.g. `loom/<runId>/<taskId>`) to delete when
+   * Runner-owned task branch (e.g. `pato/<runId>/<taskId>`) to delete when
    * `removeAfterMerge` is true. Omit when merging from a detached HEAD or
    * runner-owned ref (`mergeRef`) so no `refs/heads/*` branch is deleted.
    */
   taskBranch?: string;
   /**
-   * Optional runner-owned ref under `refs/loom/` (e.g. `refs/loom/<runId>/<taskId>`)
+   * Optional runner-owned ref under `refs/pato/` (e.g. `refs/pato/<runId>/<taskId>`)
    * used to anchor and merge the resulting commit without touching user branches.
    */
   mergeRef?: string;
@@ -232,11 +232,11 @@ async function execGitOrThrow(
 }
 
 export function getTaskBranchName(runId: string, taskId: string): string {
-  return `loom/${runId}/${taskId}`;
+  return `pato/${runId}/${taskId}`;
 }
 
 export function getTaskMergeRefName(runId: string, taskId: string): string {
-  return `refs/loom/${runId}/${taskId}`;
+  return `refs/pato/${runId}/${taskId}`;
 }
 
 export function getWorktreePath(worktreeRoot: string, runId: string, taskId: string): string {
@@ -601,7 +601,7 @@ export async function commitWorktreeChanges(
 /**
  * Serializes rebase and fast-forward merge of a task worktree into `featureBranch`
  * using `mergeLock`. Supports both runner-owned task branches (`taskBranch`) and
- * detached-HEAD / runner-owned ref merges (`mergeRef` under `refs/loom/`), never
+ * detached-HEAD / runner-owned ref merges (`mergeRef` under `refs/pato/`), never
  * rebasing or deleting a non-runner-owned branch. On rebase conflict, aborts the
  * rebase, leaves the worktree intact, releases the lock, and throws
  * `GitError("REBASE_CONFLICT")`.
@@ -617,10 +617,10 @@ export async function mergeWorktree(options: MergeWorktreeOptions): Promise<Merg
     removeAfterMerge = true,
   } = options;
 
-  if (mergeRef !== undefined && !mergeRef.startsWith("refs/loom/")) {
+  if (mergeRef !== undefined && !mergeRef.startsWith("refs/pato/")) {
     throw new GitError(
       "MERGE_FAILED",
-      `Refusing to use non-runner-owned mergeRef "${mergeRef}": must start with "refs/loom/"`,
+      `Refusing to use non-runner-owned mergeRef "${mergeRef}": must start with "refs/pato/"`,
     );
   }
 
@@ -1112,9 +1112,9 @@ async function removeLinkedWorktreeForCleanup(
 }
 
 /**
- * Removes linked worktrees checked out on `loom/<runId>/*` branches (never the
+ * Removes linked worktrees checked out on `pato/<runId>/*` branches (never the
  * primary checkout), prunes worktree metadata, and deletes all runner-owned refs
- * under `refs/loom/<runId>` and `refs/heads/loom/<runId>`.
+ * under `refs/pato/<runId>` and `refs/heads/pato/<runId>`.
  *
  * All mutating commands run from the primary worktree so `repoRoot` can itself be
  * a linked task worktree that gets removed during cleanup.
@@ -1131,7 +1131,7 @@ export async function cleanupRunRefs(
   );
 
   const worktrees = parseWorktreeListPorcelainZ(worktreeListRes.stdout);
-  const branchPrefix = `refs/heads/loom/${runId}/`;
+  const branchPrefix = `refs/heads/pato/${runId}/`;
   // `git worktree list` reports the primary worktree first; never remove it.
   const primaryWorktreePath = worktrees[0]?.path;
   const commandCwd =
@@ -1160,7 +1160,7 @@ export async function cleanupRunRefs(
     "Failed to prune worktrees",
   );
 
-  const refPrefixes = [`refs/loom/${runId}`, `refs/heads/loom/${runId}`];
+  const refPrefixes = [`refs/pato/${runId}`, `refs/heads/pato/${runId}`];
   const refsRes = await execGitOrThrow(
     ["for-each-ref", "--format=%(refname)", ...refPrefixes],
     commandCwd,

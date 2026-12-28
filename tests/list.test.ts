@@ -31,7 +31,7 @@ import {
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
 
 let runsDir = "";
 
@@ -42,14 +42,14 @@ function createTempDir(prefix: string): string {
 }
 
 async function initTempRepo(name = "repo"): Promise<string> {
-  const base = createTempDir("loom-list-git-");
+  const base = createTempDir("pato-list-git-");
   const repoRoot = join(base, name);
   mkdirSync(repoRoot, { recursive: true });
 
   const init = await runGit(["init", "-b", "main"], repoRoot);
   expect(init.exitCode).toBe(0);
-  await runGit(["config", "user.name", "Loom Test"], repoRoot);
-  await runGit(["config", "user.email", "loom@example.com"], repoRoot);
+  await runGit(["config", "user.name", "Pato Test"], repoRoot);
+  await runGit(["config", "user.email", "pato@example.com"], repoRoot);
 
   writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
   await runGit(["add", "-A"], repoRoot);
@@ -190,15 +190,15 @@ function splitTableRow(line: string): string[] {
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
+  runsDir = createTempDir("pato-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
 
   while (tempDirs.length > 0) {
@@ -209,17 +209,17 @@ afterEach(() => {
 
 describe("listRuns", () => {
   test("returns [] when the runs directory does not exist", () => {
-    const missing = join(createTempDir("loom-list-missing-"), "runs");
+    const missing = join(createTempDir("pato-list-missing-"), "runs");
     expect(listRuns(missing)).toEqual([]);
   });
 
   test("returns [] when the runs directory exists but is empty", () => {
-    const empty = createTempDir("loom-list-empty-");
+    const empty = createTempDir("pato-list-empty-");
     expect(listRuns(empty)).toEqual([]);
   });
 
   test("lists runs sorted newest first by started_at, independent of creation order and run_id", () => {
-    const repo = createTempDir("loom-list-repo-");
+    const repo = createTempDir("pato-list-repo-");
 
     // Timestamp order (bbbb, dddd, aaaa) differs from ascending run_id order
     // (aaaa, bbbb, dddd) and descending run_id order (dddd, bbbb, aaaa), and
@@ -267,7 +267,7 @@ describe("listRuns", () => {
   });
 
   test("tie-breaks identical started_at deterministically by run_id descending", () => {
-    const repo = createTempDir("loom-list-repo-");
+    const repo = createTempDir("pato-list-repo-");
     const sameStartedAt = "2026-02-01T12:00:00.000Z";
 
     // Create in ascending order to prove sorting is not creation-order based.
@@ -302,7 +302,7 @@ describe("listRuns", () => {
   });
 
   test("ignores files, directories without state.json, and malformed or invalid state.json", () => {
-    const repo = createTempDir("loom-list-repo-");
+    const repo = createTempDir("pato-list-repo-");
 
     // Regular file inside runs dir
     writeFileSync(join(runsDir, "not-a-run.txt"), "hello", "utf-8");
@@ -382,7 +382,7 @@ describe("listRuns", () => {
   });
 
   test("falls back to repo_root from tasks.json when absent in state.json", () => {
-    const repo = createTempDir("loom-tasks-repo-");
+    const repo = createTempDir("pato-tasks-repo-");
     writeRunState(runsDir, "tasks-fallback", {
       status: "awaiting_approval",
       startedAt: "2026-04-02T00:00:00.000Z",
@@ -401,8 +401,8 @@ describe("listRuns", () => {
   });
 
   test("lists runs across multiple repositories", () => {
-    const repoA = createTempDir("loom-repo-alpha-");
-    const repoB = createTempDir("loom-repo-beta-");
+    const repoA = createTempDir("pato-repo-alpha-");
+    const repoB = createTempDir("pato-repo-beta-");
 
     writeRunState(runsDir, "run-a", {
       status: "completed",
@@ -423,13 +423,13 @@ describe("listRuns", () => {
   });
 
   test("filters by repoRoot using canonicalized paths (including symlinks)", () => {
-    const base = createTempDir("loom-filter-repo-");
+    const base = createTempDir("pato-filter-repo-");
     const realRepo = join(base, "real-repo");
     mkdirSync(realRepo, { recursive: true });
     const symlinkRepo = join(base, "symlink-repo");
     symlinkSync(realRepo, symlinkRepo);
 
-    const otherRepo = createTempDir("loom-other-repo-");
+    const otherRepo = createTempDir("pato-other-repo-");
 
     writeRunState(runsDir, "matching-symlink", {
       status: "completed",
@@ -462,8 +462,8 @@ describe("listRuns", () => {
   });
 });
 
-describe("loom status without a run ID", () => {
-  test("matches loom list start-time ordering with run ID as the tiebreaker", async () => {
+describe("pato status without a run ID", () => {
+  test("matches pato list start-time ordering with run ID as the tiebreaker", async () => {
     // All runs are inactive so the fallback to the most recent run exercises the ordering.
     // `--all` keeps the view independent of the git repo the test runner happens to run in.
     writeRunState(runsDir, "run-z", {
@@ -490,7 +490,7 @@ describe("loom status without a run ID", () => {
   });
 });
 
-describe("loom status bare invocation: active runs and repo scoping", () => {
+describe("pato status bare invocation: active runs and repo scoping", () => {
   function runStatus(args: string[], cwd: string): { code: Promise<number>; io: ReturnType<typeof createIoCapture> } {
     const io = createIoCapture();
     return { code: runCli(args, { cwd, stdout: io.stdout, stderr: io.stderr }), io };
@@ -507,7 +507,7 @@ describe("loom status bare invocation: active runs and repo scoping", () => {
   }
 
   test("prints 'No runs found.' (or [] with --json) when no runs exist", async () => {
-    const cwd = createTempDir("loom-status-empty-");
+    const cwd = createTempDir("pato-status-empty-");
     expect(await capture(["status"], cwd)).toBe("No runs found.\n");
     expect(await capture(["status", "--json"], cwd)).toBe("[]\n");
   });
@@ -592,7 +592,7 @@ describe("loom status bare invocation: active runs and repo scoping", () => {
     expect(human).not.toContain(ids.get("run-other-repo")!);
     expect(human).toContain("planning");
     expect(human).toContain("running");
-    expect(human).toContain('Run "loom status <id>" for details.');
+    expect(human).toContain('Run "pato status <id>" for details.');
     expect(ids.get("run-running")).toHaveLength(7);
 
     const json = JSON.parse(await capture(["status", "--json"], repo)) as Array<
@@ -632,14 +632,14 @@ describe("loom status bare invocation: active runs and repo scoping", () => {
     const scoped = await capture(["status", "--json"], repo);
     expect(JSON.parse(scoped).run_id).toBe("all-here");
 
-    for (const cwd of [repo, createTempDir("loom-status-nongit-")]) {
+    for (const cwd of [repo, createTempDir("pato-status-nongit-")]) {
       const all = JSON.parse(await capture(["status", "--all", "--json"], cwd)) as Array<{
         run_id: string;
       }>;
       expect(all.map((run) => run.run_id)).toEqual(["all-elsewhere", "all-here"]);
     }
 
-    const nonGit = createTempDir("loom-status-nongit-");
+    const nonGit = createTempDir("pato-status-nongit-");
     const human = await capture(["status"], nonGit);
     expect(human).toContain(ids.get("all-here")!);
     expect(human).toContain(ids.get("all-elsewhere")!);
@@ -647,8 +647,8 @@ describe("loom status bare invocation: active runs and repo scoping", () => {
 });
 
 describe("formatRunsTable", () => {
-  test("formats an empty list as 'No loom runs found.\\n'", () => {
-    expect(formatRunsTable([])).toBe("No loom runs found.\n");
+  test("formats an empty list as the no-runs message", () => {
+    expect(formatRunsTable([])).toBe("No pato runs found.\n");
   });
 
   test("formats multiple runs into an aligned table preserving the provided order", () => {
@@ -794,9 +794,9 @@ describe("formatRunsTable", () => {
   });
 });
 
-describe("loom list CLI command", () => {
-  test("prints 'No loom runs found.' when there are no runs", async () => {
-    const cwd = createTempDir("loom-list-cli-empty-");
+describe("pato list CLI command", () => {
+  test("prints the no-runs message when there are no runs", async () => {
+    const cwd = createTempDir("pato-list-cli-empty-");
     const io = createIoCapture();
 
     const code = await runCli(["list"], {
@@ -807,12 +807,12 @@ describe("loom list CLI command", () => {
 
     expect(code).toBe(0);
     expect(io.getErr()).toBe("");
-    expect(io.getOut()).toBe("No loom runs found.\n");
+    expect(io.getOut()).toBe("No pato runs found.\n");
   });
 
   test("lists multiple runs sorted newest first with REPO column and all statuses", async () => {
-    const repoAlpha = createTempDir("loom-cli-repo-alpha-");
-    const repoBeta = createTempDir("loom-cli-repo-beta-");
+    const repoAlpha = createTempDir("pato-cli-repo-alpha-");
+    const repoBeta = createTempDir("pato-cli-repo-beta-");
 
     // Create in scrambled order, use neutral IDs that do not embed status
     // words, and cover all requested statuses.
@@ -837,7 +837,7 @@ describe("loom list CLI command", () => {
     });
 
     const io = createIoCapture();
-    const cwd = createTempDir("loom-list-cli-cwd-");
+    const cwd = createTempDir("pato-list-cli-cwd-");
     const code = await runCli(["list"], {
       cwd,
       stdout: io.stdout,
@@ -906,7 +906,7 @@ describe("loom list CLI command", () => {
   });
 
   test("--json outputs a valid RunSummary array sorted newest first", async () => {
-    const repo = createTempDir("loom-cli-json-repo-");
+    const repo = createTempDir("pato-cli-json-repo-");
     writeRunState(runsDir, "run-old", {
       status: "aborted",
       startedAt: "2026-12-27T08:00:00.000Z",
@@ -919,7 +919,7 @@ describe("loom list CLI command", () => {
 
     const io = createIoCapture();
     const code = await runCli(["list", "--json"], {
-      cwd: createTempDir("loom-list-cli-json-cwd-"),
+      cwd: createTempDir("pato-list-cli-json-cwd-"),
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -950,7 +950,7 @@ describe("loom list CLI command", () => {
     const io = createIoCapture();
 
     const code = await runCli(["list", "--json"], {
-      cwd: createTempDir("loom-list-cli-json-empty-"),
+      cwd: createTempDir("pato-list-cli-json-empty-"),
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -961,9 +961,9 @@ describe("loom list CLI command", () => {
   });
 
   test("works from a directory outside any git repository and lists runs across repositories", async () => {
-    const repoAlpha = createTempDir("loom-cli-outside-alpha-");
-    const repoBeta = createTempDir("loom-cli-outside-beta-");
-    const outsideGit = createTempDir("loom-cli-outside-cwd-");
+    const repoAlpha = createTempDir("pato-cli-outside-alpha-");
+    const repoBeta = createTempDir("pato-cli-outside-beta-");
+    const outsideGit = createTempDir("pato-cli-outside-cwd-");
 
     writeRunState(runsDir, "run-from-alpha", {
       status: "completed",
@@ -1100,14 +1100,14 @@ describe("loom list CLI command", () => {
   });
 
   test("--here exits non-zero with an error outside a git repository", async () => {
-    const repo = createTempDir("loom-cli-here-nonrepo-repo-");
+    const repo = createTempDir("pato-cli-here-nonrepo-repo-");
     writeRunState(runsDir, "run-any", {
       status: "completed",
       startedAt: "2026-10-01T00:00:00.000Z",
       repoRoot: repo,
     });
 
-    const outside = createTempDir("loom-cli-here-nonrepo-cwd-");
+    const outside = createTempDir("pato-cli-here-nonrepo-cwd-");
     const io = createIoCapture();
     const code = await runCli(["list", "--here"], {
       cwd: outside,
@@ -1122,7 +1122,7 @@ describe("loom list CLI command", () => {
   });
 
   test("--here --json also exits non-zero outside a git repository", async () => {
-    const outside = createTempDir("loom-cli-here-json-nonrepo-");
+    const outside = createTempDir("pato-cli-here-json-nonrepo-");
     const io = createIoCapture();
     const code = await runCli(["list", "--here", "--json"], {
       cwd: outside,
@@ -1144,7 +1144,7 @@ describe("loom list CLI command", () => {
     });
 
     expect(code).toBe(0);
-    expect(io.getOut()).toContain("Usage: loom");
+    expect(io.getOut()).toContain("Usage: pato");
     expect(io.getOut()).toMatch(/^\s*list \[--here\] \[--json\]/m);
   });
 });
@@ -1173,7 +1173,7 @@ describe("formatRunStatus", () => {
 
 describe("merged display status", () => {
   test("listRuns keeps raw status and exposes merged_at only when recorded", () => {
-    const repo = createTempDir("loom-merged-repo-");
+    const repo = createTempDir("pato-merged-repo-");
     writeRunState(runsDir, "run-merged", {
       status: "completed",
       startedAt: "2026-12-29T00:00:00.000Z",
@@ -1256,7 +1256,7 @@ describe("merged display status", () => {
     expect(runs.map((r) => r.status)).toEqual(["completed", "completed", "completed", "running"]);
   });
 
-  test("loom list and loom list --here display merged, while --json keeps raw status", async () => {
+  test("pato list and pato list --here display merged, while --json keeps raw status", async () => {
     const repoRoot = await initTempRepo("merged-list-repo");
     writeRunState(runsDir, "run-merged", {
       status: "completed",
@@ -1298,7 +1298,7 @@ describe("merged display status", () => {
     expect("merged_at" in parsed[1]!).toBe(false);
   });
 
-  test("loom status displays merged for merged runs and completed otherwise; --json stays raw", async () => {
+  test("pato status displays merged for merged runs and completed otherwise; --json stays raw", async () => {
     writeRunState(runsDir, "run-status-merged", {
       status: "completed",
       startedAt: "2026-12-29T00:00:00.000Z",
@@ -1327,7 +1327,7 @@ describe("merged display status", () => {
     expect(JSON.parse(jsonIo.getOut()).merged_at).toBe(MERGED_AT);
   });
 
-  test("loom status --json keeps raw UTC timestamps and includes short_id", async () => {
+  test("pato status --json keeps raw UTC timestamps and includes short_id", async () => {
     const runId = "run-status-json-short";
     const startedAt = "2026-12-29T00:00:00.000Z";
     const statePath = writeRunState(runsDir, runId, {
@@ -1350,7 +1350,7 @@ describe("merged display status", () => {
     expect(io.getOut()).not.toContain(formatLocalTimestamp(startedAt));
   });
 
-  test("loom status human output shows the 7-char short ID in the Run header", async () => {
+  test("pato status human output shows the 7-char short ID in the Run header", async () => {
     const runId = "run-status-header-short";
     writeRunState(runsDir, runId, {
       status: "running",
@@ -1575,7 +1575,7 @@ describe("merged display CLI integration", () => {
   });
 });
 
-describe("loom list short IDs and timestamps", () => {
+describe("pato list short IDs and timestamps", () => {
   const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
   test("human STARTED uses formatLocalTimestamp while --json keeps raw UTC started_at and merged_at", async () => {
@@ -1653,7 +1653,7 @@ describe("loom list short IDs and timestamps", () => {
     expect(shortIdOf(collideA)).toBe(shortIdOf(collideB));
 
     const repoRoot = await initTempRepo("collide-here-repo");
-    const otherRepo = createTempDir("loom-collide-other-");
+    const otherRepo = createTempDir("pato-collide-other-");
     writeRunState(runsDir, collideA, {
       status: "completed",
       startedAt: "2026-11-01T00:00:00.000Z",

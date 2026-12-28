@@ -222,7 +222,7 @@ describe("calculateWaves & prepareDag", () => {
     };
 
     const md = renderPlanMarkdown(tasksFile, prepared);
-    expect(md).toContain("# Loom Plan: 20261227-120000-test");
+    expect(md).toContain("# Pato Plan: 20261227-120000-test");
     expect(md).toContain("## Auto-Serialized File Overlaps");
     expect(md).toContain("`t2` now depends on `t1`");
     expect(md).toContain("## Wave 1");

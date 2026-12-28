@@ -13,9 +13,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import loomExtension, {
-  LOOM_SUBCOMMANDS,
-  executeLoomCommand,
+import patoExtension, {
+  PATO_SUBCOMMANDS,
+  executePatoCommand,
   splitShellArgs,
   type PiCommandContext,
   type PiExtensionAPI,
@@ -63,13 +63,13 @@ import {
 import { computeRunHash, formatShortIds } from "../src/engine/run-id.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
-const originalLoomGlobalConfig = process.env.LOOM_GLOBAL_CONFIG;
-const originalLoomGatesConfig = process.env.LOOM_GATES_CONFIG;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
+const originalPatoGlobalConfig = process.env.PATO_GLOBAL_CONFIG;
+const originalPatoGatesConfig = process.env.PATO_GATES_CONFIG;
 let runsDir = "";
 
 /**
- * Extracts the canonical full run ID from `loom plan` output, which prints
+ * Extracts the canonical full run ID from `pato plan` output, which prints
  * `Run ID: <short-id> (<run-id>)`.
  */
 function extractPlanRunId(output: string): string {
@@ -87,10 +87,10 @@ function createTempDir(prefix: string): string {
 }
 
 async function createTempGitRepo(): Promise<string> {
-  const repoDir = createTempDir("loom-cli-repo-");
+  const repoDir = createTempDir("pato-cli-repo-");
   await runGit(["init", "-b", "main"], repoDir);
-  await runGit(["config", "user.email", "loom-test@example.com"], repoDir);
-  await runGit(["config", "user.name", "Loom Test"], repoDir);
+  await runGit(["config", "user.email", "pato-test@example.com"], repoDir);
+  await runGit(["config", "user.name", "Pato Test"], repoDir);
   writeFileSync(join(repoDir, "README.md"), "# Test Repo\n", "utf-8");
   await runGit(["add", "-A"], repoDir);
   await runGit(["commit", "-m", "initial commit"], repoDir);
@@ -126,25 +126,25 @@ function createMockPlannerAdapter(
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-cli-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
+  runsDir = createTempDir("pato-cli-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
-  if (originalLoomGlobalConfig === undefined) {
-    delete process.env.LOOM_GLOBAL_CONFIG;
+  if (originalPatoGlobalConfig === undefined) {
+    delete process.env.PATO_GLOBAL_CONFIG;
   } else {
-    process.env.LOOM_GLOBAL_CONFIG = originalLoomGlobalConfig;
+    process.env.PATO_GLOBAL_CONFIG = originalPatoGlobalConfig;
   }
-  if (originalLoomGatesConfig === undefined) {
-    delete process.env.LOOM_GATES_CONFIG;
+  if (originalPatoGatesConfig === undefined) {
+    delete process.env.PATO_GATES_CONFIG;
   } else {
-    process.env.LOOM_GATES_CONFIG = originalLoomGatesConfig;
+    process.env.PATO_GATES_CONFIG = originalPatoGatesConfig;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -261,8 +261,8 @@ describe("CLI --thinking role propagation", () => {
   }
 
   function writeGlobalConfig(lines: string[]): string {
-    const worktreeRoot = createTempDir("loom-cli-thinking-wt-");
-    const globalConfigPath = join(createTempDir("loom-cli-thinking-cfg-"), "config.yaml");
+    const worktreeRoot = createTempDir("pato-cli-thinking-wt-");
+    const globalConfigPath = join(createTempDir("pato-cli-thinking-cfg-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`, ...lines].join("\n"),
@@ -293,7 +293,7 @@ describe("CLI --thinking role propagation", () => {
     const shortId = computeRunHash(runId).slice(0, 7);
     expect(planIo.getOut()).toContain(`\nRun ID: ${shortId} (${runId})\n`);
     expect(planIo.getOut()).toContain(
-      `Status: awaiting_approval (run \`loom approve ${shortId}\` to start)`,
+      `Status: awaiting_approval (run \`pato approve ${shortId}\` to start)`,
     );
 
     const statusIo = createIoCapture();
@@ -498,8 +498,8 @@ describe("CLI --thinking role propagation", () => {
 describe("CLI plan, replan, status, resume, abort", () => {
   test("plan -> replan -> status -> approve (--foreground) end-to-end with mock adapter", async () => {
     const repoRoot = await createTempGitRepo();
-    const worktreeRoot = createTempDir("loom-cli-wt-");
-    const globalConfigPath = join(createTempDir("loom-cli-cfg-"), "config.yaml");
+    const worktreeRoot = createTempDir("pato-cli-wt-");
+    const globalConfigPath = join(createTempDir("pato-cli-cfg-"), "config.yaml");
 
     writeFileSync(
       globalConfigPath,
@@ -512,7 +512,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       "utf-8",
     );
 
-    const gatesDir = join(repoRoot, ".loom");
+    const gatesDir = join(repoRoot, ".pato");
     mkdirSync(gatesDir, { recursive: true });
     writeFileSync(
       join(gatesDir, "gates.yaml"),
@@ -610,9 +610,9 @@ describe("CLI plan, replan, status, resume, abort", () => {
     expect(plannedState.status).toBe("awaiting_approval");
     expect(plannedState.repo_root).toBe(repoRoot);
 
-    // .loom/gates.yaml stays repo-local and no repo-local runs directory is created
-    expect(existsSync(join(repoRoot, ".loom", "gates.yaml"))).toBe(true);
-    expect(existsSync(join(repoRoot, ".loom", "runs"))).toBe(false);
+    // .pato/gates.yaml stays repo-local and no repo-local runs directory is created
+    expect(existsSync(join(repoRoot, ".pato", "gates.yaml"))).toBe(true);
+    expect(existsSync(join(repoRoot, ".pato", "runs"))).toBe(false);
 
     // 2. replan
     const replanIo = createIoCapture();
@@ -683,8 +683,8 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("approve detaches _daemon, writes PID to state.json, and exits immediately", async () => {
     const repoRoot = await createTempGitRepo();
-    const worktreeRoot = createTempDir("loom-cli-wt-detached-");
-    const globalConfigPath = join(createTempDir("loom-cli-cfg-detached-"), "config.yaml");
+    const worktreeRoot = createTempDir("pato-cli-wt-detached-");
+    const globalConfigPath = join(createTempDir("pato-cli-cfg-detached-"), "config.yaml");
 
     writeFileSync(
       globalConfigPath,
@@ -910,7 +910,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("abort kills live daemon PID, cleans up active worktrees, and marks state aborted", async () => {
     const repoRoot = await createTempGitRepo();
-    const worktreeRoot = createTempDir("loom-cli-wt-abort-");
+    const worktreeRoot = createTempDir("pato-cli-wt-abort-");
     const runId = "20261227-150000-abort-test";
     const featureBranch = `feat/${runId}`;
     const runDir = join(runsDir, runId);
@@ -983,16 +983,16 @@ describe("CLI plan, replan, status, resume, abort", () => {
     }
   });
 
-  test("plan from a nested subdirectory records the git repo root and creates private directories under LOOM_RUNS_DIR", async () => {
+  test("plan from a nested subdirectory records the git repo root and creates private directories under PATO_RUNS_DIR", async () => {
     const storageRoot = join(runsDir, "new-runs");
-    process.env.LOOM_RUNS_DIR = storageRoot;
+    process.env.PATO_RUNS_DIR = storageRoot;
     const repoRoot = await createTempGitRepo();
     const nestedDir = join(repoRoot, "packages", "app", "src");
     mkdirSync(nestedDir, { recursive: true });
     writeFileSync(join(nestedDir, "notes.md"), "Spec from nested cwd\n", "utf-8");
 
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
-    writeFileSync(join(repoRoot, ".loom", "gates.yaml"), "gates: {}\n", "utf-8");
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+    writeFileSync(join(repoRoot, ".pato", "gates.yaml"), "gates: {}\n", "utf-8");
 
     let plannerCwd = "";
     let plannerPrompt = "";
@@ -1052,14 +1052,14 @@ describe("CLI plan, replan, status, resume, abort", () => {
     expect(plannedTasks.repo_root).toBe(repoRoot);
     expect(readStateFile(join(runDir, "state.json")).repo_root).toBe(repoRoot);
 
-    // .loom/gates.yaml stays repo-local; runs never land in the repo
-    expect(existsSync(join(repoRoot, ".loom", "gates.yaml"))).toBe(true);
-    expect(existsSync(join(repoRoot, ".loom", "runs"))).toBe(false);
+    // .pato/gates.yaml stays repo-local; runs never land in the repo
+    expect(existsSync(join(repoRoot, ".pato", "gates.yaml"))).toBe(true);
+    expect(existsSync(join(repoRoot, ".pato", "runs"))).toBe(false);
   });
 
   test("status works from a cwd outside the target git repo", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-outside-status-");
+    const outsideCwd = createTempDir("pato-cli-outside-status-");
     const runId = "20261227-160000-status-outside";
     const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
@@ -1116,9 +1116,9 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("approve works from a cwd outside the target git repo", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-outside-approve-");
-    const worktreeRoot = createTempDir("loom-cli-wt-outside-approve-");
-    const globalConfigPath = join(createTempDir("loom-cli-cfg-outside-approve-"), "config.yaml");
+    const outsideCwd = createTempDir("pato-cli-outside-approve-");
+    const worktreeRoot = createTempDir("pato-cli-wt-outside-approve-");
+    const globalConfigPath = join(createTempDir("pato-cli-cfg-outside-approve-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
@@ -1175,7 +1175,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("resume works from a cwd outside the target git repo", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-outside-resume-");
+    const outsideCwd = createTempDir("pato-cli-outside-resume-");
     const runId = "20261227-160200-resume-outside";
     const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
@@ -1257,8 +1257,8 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("abort works from a cwd outside the target git repo", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-outside-abort-");
-    const worktreeRoot = createTempDir("loom-cli-wt-outside-abort-");
+    const outsideCwd = createTempDir("pato-cli-outside-abort-");
+    const worktreeRoot = createTempDir("pato-cli-wt-outside-abort-");
     const runId = "20261227-160300-abort-outside";
     const featureBranch = `feat/${runId}`;
     const runDir = join(runsDir, runId);
@@ -1386,10 +1386,10 @@ describe("CLI plan, replan, status, resume, abort", () => {
     }
   });
 
-  test("approve passes an absolute LOOM_RUNS_DIR to a detached daemon when runsDir is relative", async () => {
+  test("approve passes an absolute PATO_RUNS_DIR to a detached daemon when runsDir is relative", async () => {
     const repoRoot = await createTempGitRepo();
-    const worktreeRoot = createTempDir("loom-cli-wt-relative-");
-    const globalConfigPath = join(createTempDir("loom-cli-cfg-relative-"), "config.yaml");
+    const worktreeRoot = createTempDir("pato-cli-wt-relative-");
+    const globalConfigPath = join(createTempDir("pato-cli-cfg-relative-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
@@ -1448,16 +1448,16 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("approve resolves relative config paths before spawning a detached daemon", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-relative-cfg-outside-");
-    const worktreeRoot = join(createTempDir("loom-cli-relative-cfg-wt-"), "worktrees");
-    const configDir = createTempDir("loom-cli-relative-cfg-");
+    const outsideCwd = createTempDir("pato-cli-relative-cfg-outside-");
+    const worktreeRoot = join(createTempDir("pato-cli-relative-cfg-wt-"), "worktrees");
+    const configDir = createTempDir("pato-cli-relative-cfg-");
     const globalConfigPath = join(configDir, "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
       "utf-8",
     );
-    const markerPath = join(createTempDir("loom-cli-relative-cfg-marker-"), "ran");
+    const markerPath = join(createTempDir("pato-cli-relative-cfg-marker-"), "ran");
     const gatesConfigPath = join(configDir, "gates.yaml");
     writeFileSync(
       gatesConfigPath,
@@ -1517,7 +1517,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
   });
 
   test("abort rejects a relative repo_root in legacy tasks and still marks the run aborted", async () => {
-    const outsideCwd = createTempDir("loom-cli-abort-legacy-outside-");
+    const outsideCwd = createTempDir("pato-cli-abort-legacy-outside-");
     const runId = "20261227-170100-abort-legacy";
     const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
@@ -1595,10 +1595,10 @@ describe("CLI plan, replan, status, resume, abort", () => {
     }
   });
 
-  test("plan, replan, foreground approve and resume honor LOOM_GLOBAL_CONFIG", async () => {
+  test("plan, replan, foreground approve and resume honor PATO_GLOBAL_CONFIG", async () => {
     const repoRoot = await createTempGitRepo();
-    const worktreeRoot = createTempDir("loom-cli-envcfg-wt-");
-    const globalConfigPath = join(createTempDir("loom-cli-envcfg-"), "config.yaml");
+    const worktreeRoot = createTempDir("pato-cli-envcfg-wt-");
+    const globalConfigPath = join(createTempDir("pato-cli-envcfg-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       [
@@ -1612,7 +1612,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       ].join("\n"),
       "utf-8",
     );
-    process.env.LOOM_GLOBAL_CONFIG = globalConfigPath;
+    process.env.PATO_GLOBAL_CONFIG = globalConfigPath;
 
     const plannerModels: string[] = [];
     const builderCwds: string[] = [];
@@ -1752,17 +1752,17 @@ describe("CLI plan, replan, status, resume, abort", () => {
     expect(builderCwds[1]!.startsWith(worktreeRoot)).toBe(true);
   });
 
-  test("detached approve and _daemon use the LOOM_GLOBAL_CONFIG resolved from env", async () => {
+  test("detached approve and _daemon use the PATO_GLOBAL_CONFIG resolved from env", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-envcfg-outside-");
-    const worktreeRoot = createTempDir("loom-cli-envcfg-daemon-wt-");
-    const globalConfigPath = join(createTempDir("loom-cli-envcfg-daemon-"), "config.yaml");
+    const outsideCwd = createTempDir("pato-cli-envcfg-outside-");
+    const worktreeRoot = createTempDir("pato-cli-envcfg-daemon-wt-");
+    const globalConfigPath = join(createTempDir("pato-cli-envcfg-daemon-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
       "utf-8",
     );
-    process.env.LOOM_GLOBAL_CONFIG = globalConfigPath;
+    process.env.PATO_GLOBAL_CONFIG = globalConfigPath;
 
     const writeRun = (runId: string, stateStatus: StateFile["status"]) => {
       const runDir = join(runsDir, runId);
@@ -2000,7 +2000,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
   test("abort resolves a legacy relative worktree using repo_root from invalid tasks.json", async () => {
     const repoRoot = await createTempGitRepo();
-    const outsideCwd = createTempDir("loom-cli-abort-relative-outside-");
+    const outsideCwd = createTempDir("pato-cli-abort-relative-outside-");
     const runId = "20261227-180500-abort-relative";
     const featureBranch = `feat/${runId}`;
     const worktreeRoot = join(repoRoot, "custom-worktrees");
@@ -2076,7 +2076,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
   });
 });
 
-describe("CLI loom pr flags, usage, and status PR display", () => {
+describe("CLI pato pr flags, usage, and status PR display", () => {
   const apiPr = "https://github.com/acme/api/pull/7";
   const webPr = "https://github.com/acme/web/pull/9";
 
@@ -2129,7 +2129,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
           title: "Add PR command",
           depends_on: [],
           files: [],
-          instructions: "Implement loom pr.",
+          instructions: "Implement pato pr.",
           acceptance_criteria: [],
         },
       ],
@@ -2153,7 +2153,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
 
   /** Adds a local bare repository as `origin`, so preflight's remote check passes offline. */
   async function addBareOrigin(repoRoot: string): Promise<void> {
-    const remoteDir = createTempDir("loom-pr-remote-");
+    const remoteDir = createTempDir("pato-pr-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
   }
@@ -2179,14 +2179,14 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
       "--draft",
       "--dry-run",
       "--title",
-      "Ship loom pr",
+      "Ship pato pr",
       "--remote",
       "upstream",
     ]);
     expect(parsed.positionals).toEqual(["pr", "r1"]);
     expect(parsed.flags.get("--draft")).toBe(true);
     expect(parsed.flags.get("--dry-run")).toBe(true);
-    expect(parsed.flags.get("--title")).toBe("Ship loom pr");
+    expect(parsed.flags.get("--title")).toBe("Ship pato pr");
     expect(parsed.flags.get("--remote")).toBe("upstream");
   });
 
@@ -2210,7 +2210,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     );
   });
 
-  test("getUsageText documents loom pr and all of its flags", () => {
+  test("getUsageText documents pato pr and all of its flags", () => {
     const usage = getUsageText();
     expect(usage).toContain("pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]");
     expect(usage).toContain("--draft");
@@ -2258,7 +2258,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(emptyUrl).not.toMatch(/^PRs?:/m);
   });
 
-  test("loom status displays recorded PR URLs and --json includes PR fields", async () => {
+  test("pato status displays recorded PR URLs and --json includes PR fields", async () => {
     writeStatusRun("20261228-170001-single-pr", {
       pr_url: apiPr,
       pr_urls: { default: apiPr },
@@ -2307,11 +2307,11 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(singlePayload.pr_urls).toEqual({ default: apiPr });
   });
 
-  test("loom pr requires a run id and rejects empty --title or --remote values", async () => {
+  test("pato pr requires a run id and rejects empty --title or --remote values", async () => {
     const noIdIo = createIoCapture();
     expect(await runCli(["pr"], { stdout: noIdIo.stdout, stderr: noIdIo.stderr })).toBe(1);
     expect(noIdIo.getErr()).toContain(
-      "Usage: loom pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
+      "Usage: pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
     );
 
     const cases: Array<[string[], string]> = [
@@ -2326,9 +2326,9 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     }
   });
 
-  test("loom pr --dry-run prints the push plan and PR preview without pushing or calling gh", async () => {
+  test("pato pr --dry-run prints the push plan and PR preview without pushing or calling gh", async () => {
     const repoRoot = await createTempGitRepo();
-    const remoteDir = createTempDir("loom-pr-remote-");
+    const remoteDir = createTempDir("pato-pr-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
     await runGit(["branch", "feat/pr-run"], repoRoot);
@@ -2338,7 +2338,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     const calls = { git: [] as string[][], gh: [] as string[][] };
     const io = createIoCapture();
     const code = await runCli(
-      ["pr", runId, "--dry-run", "--draft", "--title", "Ship loom pr", "--remote", "origin"],
+      ["pr", runId, "--dry-run", "--draft", "--title", "Ship pato pr", "--remote", "origin"],
       { cwd: repoRoot, stdout: io.stdout, stderr: io.stderr, prCommandRunner: recordingRunner(calls) },
     );
 
@@ -2350,7 +2350,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(out).toContain("Base:   main");
     expect(out).toContain("Head:   feat/pr-run");
     expect(out).toContain("Draft:  yes");
-    expect(out).toContain("Title:  Ship loom pr");
+    expect(out).toContain("Title:  Ship pato pr");
     expect(out).toContain("**Run ID:**");
 
     expect(calls.gh).toEqual([]);
@@ -2359,9 +2359,9 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(readStateFile(statePath).pr_url).toBeUndefined();
   });
 
-  test("loom pr refuses a run that is not completed without pushing", async () => {
+  test("pato pr refuses a run that is not completed without pushing", async () => {
     const repoRoot = await createTempGitRepo();
-    const remoteDir = createTempDir("loom-pr-remote-");
+    const remoteDir = createTempDir("pato-pr-remote-");
     await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
     await runGit(["remote", "add", "origin", remoteDir], repoRoot);
     await runGit(["branch", "feat/pr-run"], repoRoot);
@@ -2383,7 +2383,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(calls.gh).toEqual([]);
   });
 
-  test("loom pr refuses a missing remote before pushing any branch", async () => {
+  test("pato pr refuses a missing remote before pushing any branch", async () => {
     const repoRoot = await createTempGitRepo();
     await runGit(["branch", "feat/pr-run"], repoRoot);
     const runId = "20261228-170012-pr-no-remote";
@@ -2403,7 +2403,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(calls.git.some((args) => args[0] === "push")).toBe(false);
   });
 
-  test("loom pr pushes, opens the PR, and records pr_url and pr_urls in state.json", async () => {
+  test("pato pr pushes, opens the PR, and records pr_url and pr_urls in state.json", async () => {
     const repoRoot = await createTempGitRepo();
     await addBareOrigin(repoRoot);
     await runGit(["branch", "feat/pr-run"], repoRoot);
@@ -2459,7 +2459,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(typeof state.pr_created_at).toBe("string");
   });
 
-  test("loom pr reports a push failure and exits 1 without recording a PR", async () => {
+  test("pato pr reports a push failure and exits 1 without recording a PR", async () => {
     const repoRoot = await createTempGitRepo();
     await addBareOrigin(repoRoot);
     await runGit(["branch", "feat/pr-run"], repoRoot);
@@ -2497,7 +2497,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(readStateFile(statePath).pr_url).toBeUndefined();
   });
 
-  test("loom pr reports a cross-link failure on a single-target retry and exits 1", async () => {
+  test("pato pr reports a cross-link failure on a single-target retry and exits 1", async () => {
     const repoRoot = await createTempGitRepo();
     await addBareOrigin(repoRoot);
     await runGit(["branch", "feat/pr-run"], repoRoot);
@@ -2551,10 +2551,10 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
     expect(readStateFile(statePath).pr_urls).toEqual({ web: webPr, default: prUrl });
   });
 
-  test("loom pr failure summary tells users to rerun the original command with its options", async () => {
+  test("pato pr failure summary tells users to rerun the original command with its options", async () => {
     const repoRoot = await createTempGitRepo();
     await addBareOrigin(repoRoot);
-    const upstreamDir = createTempDir("loom-pr-upstream-");
+    const upstreamDir = createTempDir("pato-pr-upstream-");
     await runGit(["init", "--bare", "-b", "main", upstreamDir], repoRoot);
     await runGit(["remote", "add", "upstream", upstreamDir], repoRoot);
     await runGit(["branch", "feat/pr-run"], repoRoot);
@@ -2589,7 +2589,7 @@ describe("CLI loom pr flags, usage, and status PR display", () => {
       ),
     ).toBe(1);
     expect(io.getOut()).toContain(
-      `loom pr ${computeRunHash(runId).slice(0, 7)} --draft --title 'Ship it now' --remote upstream`,
+      `pato pr ${computeRunHash(runId).slice(0, 7)} --draft --title 'Ship it now' --remote upstream`,
     );
   });
 });
@@ -2611,11 +2611,11 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
     expect(splitShellArgs("   ")).toEqual([]);
   });
 
-  test("executeLoomCommand returns stdout on success and formatted stderr on failure", () => {
-    const okRes = executeLoomCommand(["status"], {
+  test("executePatoCommand returns stdout on success and formatted stderr on failure", () => {
+    const okRes = executePatoCommand(["status"], {
       cwd: "/tmp",
       execSyncFn: (file, args) => {
-        expect(file).toBe("loom");
+        expect(file).toBe("pato");
         expect(args).toEqual(["status"]);
         return "Run: 2026-test\nStatus: completed\n";
       },
@@ -2626,7 +2626,7 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
       exitCode: 0,
     });
 
-    const errRes = executeLoomCommand(["approve", "missing"], {
+    const errRes = executePatoCommand(["approve", "missing"], {
       cwd: "/tmp",
       execSyncFn: () => {
         const err = new Error("Command failed") as Error & {
@@ -2640,11 +2640,11 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
     });
     expect(errRes.ok).toBe(false);
     expect(errRes.exitCode).toBe(1);
-    expect(errRes.output).toContain("loom approve failed (exit 1):");
+    expect(errRes.output).toContain("pato approve failed (exit 1):");
     expect(errRes.output).toContain('Run "missing" not found');
   });
 
-  test("registers /loom command with completions and forwards valid subcommands", async () => {
+  test("registers /pato command with completions and forwards valid subcommands", async () => {
     let registeredName = "";
     let registeredOpts:
       | Parameters<PiExtensionAPI["registerCommand"]>[1]
@@ -2664,9 +2664,9 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
       },
     };
 
-    loomExtension(mockPi);
+    patoExtension(mockPi);
 
-    expect(registeredName).toBe("loom");
+    expect(registeredName).toBe("pato");
     expect(registeredOpts).toBeDefined();
 
     // Autocomplete
@@ -2679,7 +2679,7 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
     expect(registeredOpts!.getArgumentCompletions?.("li")).toEqual([
       { value: "list", label: "list" },
     ]);
-    expect(LOOM_SUBCOMMANDS).toEqual([
+    expect(PATO_SUBCOMMANDS).toEqual([
       "plan",
       "replan",
       "approve",
@@ -2692,18 +2692,18 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
     // Empty args -> usage
     const ctx: PiCommandContext = { cwd: process.cwd() };
     await registeredOpts!.handler("", ctx);
-    expect(sentMessages[0]?.customType).toBe("loom");
-    expect(sentMessages[0]?.content).toContain("Usage: /loom <subcommand>");
+    expect(sentMessages[0]?.customType).toBe("pato");
+    expect(sentMessages[0]?.content).toContain("Usage: /pato <subcommand>");
 
     // Unknown subcommand -> error message
     await registeredOpts!.handler("_daemon r1", ctx);
-    expect(sentMessages[1]?.content).toContain('Unknown /loom subcommand "_daemon"');
+    expect(sentMessages[1]?.content).toContain('Unknown /pato subcommand "_daemon"');
   });
 });
 
 describe("persistMergeMetadata recovery hint", () => {
   test("re-run hint prints the caller-supplied short ID and the recovery marker is kept", () => {
-    const dir = createTempDir("loom-persist-merge-");
+    const dir = createTempDir("pato-persist-merge-");
     const runId = "20261228-120000-recovery-hint-run";
     const runDir = join(dir, runId);
     mkdirSync(runDir, { recursive: true });
@@ -2730,7 +2730,7 @@ describe("persistMergeMetadata recovery hint", () => {
         "Merge of this run",
         shortId,
       ),
-    ).toThrow(`Re-run "loom merge ${shortId}" to record the merge metadata`);
+    ).toThrow(`Re-run "pato merge ${shortId}" to record the merge metadata`);
     expect(existsSync(join(runDir, "merge-pending.json"))).toBe(true);
   });
 });
@@ -2752,7 +2752,7 @@ function writeRunStateFixture(runDir: string, runId: string): void {
 
 describe("computeShortIdForRun", () => {
   test("returns the collision-aware short ID computed over the stored runs plus the target run", () => {
-    const dir = createTempDir("loom-short-id-");
+    const dir = createTempDir("pato-short-id-");
     const storedRunId = "20261228-120000-stored-run";
     const targetRunId = "20261228-120001-target-run";
     mkdirSync(join(dir, storedRunId), { recursive: true });
@@ -2769,7 +2769,7 @@ describe("computeShortIdForRun", () => {
   });
 
   test("falls back to the run directory name when the runs root cannot be listed", () => {
-    const dir = createTempDir("loom-short-id-unlistable-");
+    const dir = createTempDir("pato-short-id-unlistable-");
     // A regular file at the runs root path exists but cannot be read as a directory.
     const runsRoot = join(dir, "runs-root-file");
     writeFileSync(runsRoot, "not a directory\n", "utf-8");
@@ -2781,7 +2781,7 @@ describe("computeShortIdForRun", () => {
   });
 
   test("falls back to the directory name, not the stored run_id, when the root cannot be listed", () => {
-    const dir = createTempDir("loom-short-id-renamed-");
+    const dir = createTempDir("pato-short-id-renamed-");
     // A regular file at the runs root path makes readdir fail (ENOTDIR).
     const runsRoot = join(dir, "runs-root-file");
     writeFileSync(runsRoot, "not a directory\n", "utf-8");
@@ -2794,7 +2794,7 @@ describe("computeShortIdForRun", () => {
   });
 
   test("hashes the stored run_id for a renamed run when the root can be listed", () => {
-    const dir = createTempDir("loom-short-id-renamed-listed-");
+    const dir = createTempDir("pato-short-id-renamed-listed-");
     const storedRunId = "20261228-120004-renamed-run";
     const dirName = "renamed-dir";
     mkdirSync(join(dir, dirName), { recursive: true });
@@ -2810,8 +2810,8 @@ describe("computeShortIdForRun", () => {
   });
 
   test("resolves a run symlinked into the runs root from a separate directory", () => {
-    const storage = createTempDir("loom-short-id-symlink-storage-");
-    const runsRoot = createTempDir("loom-short-id-symlink-root-");
+    const storage = createTempDir("pato-short-id-symlink-storage-");
+    const runsRoot = createTempDir("pato-short-id-symlink-root-");
     const runId = "20261228-120005-symlinked-run";
     const linkName = "symlinked-link";
     const realRunDir = join(storage, runId);
@@ -2828,7 +2828,7 @@ describe("computeShortIdForRun", () => {
   });
 
   test("ignores dangling symlinks and symlinks to regular files in the runs root", () => {
-    const runsRoot = createTempDir("loom-short-id-ignored-links-");
+    const runsRoot = createTempDir("pato-short-id-ignored-links-");
     const runId = "20261228-120006-real-run";
     writeRunStateFixture(join(runsRoot, runId), runId);
     const plainFile = join(runsRoot, "plain.txt");

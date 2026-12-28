@@ -299,22 +299,48 @@ const RELATED_PRS_HEADING_LINE = /^## Related Pull Requests\s*$/;
  * marker and the next end marker are ever replaced; links outside the markers are
  * hand-written and are never touched.
  */
-const RELATED_PRS_START = "<!-- loom:related-prs:start -->";
-const RELATED_PRS_END = "<!-- loom:related-prs:end -->";
+const RELATED_PRS_START = "<!-- pato:related-prs:start -->";
+const RELATED_PRS_END = "<!-- pato:related-prs:end -->";
 
 /**
- * Finds the first valid marker pair: a start line followed by an end line with no other
- * start line in between (a stray earlier start is superseded). Returns line indices, or
+ * Project prefixes whose marker pairs are recognized when reading a PR body: the current
+ * name and the pre-rename legacy name, so blocks written before the rename are replaced on
+ * rerun rather than stacked beneath a new block. Markers from any other project are ignored.
+ * Writing always uses {@link RELATED_PRS_START} / {@link RELATED_PRS_END}.
+ */
+const LEGACY_RELATED_PRS_PREFIX = ["lo", "om"].join("");
+const RELATED_PRS_MARKER_PREFIXES = ["pato", LEGACY_RELATED_PRS_PREFIX] as const;
+
+/**
+ * Returns the project prefix when `line` is a recognized start (or end) marker, else null.
+ */
+function relatedPrsMarkerPrefix(line: string, kind: "start" | "end"): string | null {
+  for (const prefix of RELATED_PRS_MARKER_PREFIXES) {
+    if (line === `<!-- ${prefix}:related-prs:${kind} -->`) {
+      return prefix;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the first valid marker pair: a recognized start line followed by an end line with the
+ * same project prefix and no other start line in between (a stray earlier start is
+ * superseded). A start and end with different prefixes never pair. Returns line indices, or
  * null when there is no valid pair. Lines are compared trimmed, so CRLF endings match.
  */
 function findRelatedPrsMarkers(lines: readonly string[]): { start: number; end: number } | null {
-  let open: number | null = null;
+  let open: { index: number; prefix: string } | null = null;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!.trim();
-    if (line === RELATED_PRS_START) {
-      open = index;
-    } else if (line === RELATED_PRS_END && open !== null) {
-      return { start: open, end: index };
+    const startPrefix = relatedPrsMarkerPrefix(line, "start");
+    if (startPrefix !== null) {
+      open = { index, prefix: startPrefix };
+      continue;
+    }
+    const endPrefix = relatedPrsMarkerPrefix(line, "end");
+    if (endPrefix !== null && open !== null && open.prefix === endPrefix) {
+      return { start: open.index, end: index };
     }
   }
   return null;

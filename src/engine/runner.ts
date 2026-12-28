@@ -28,7 +28,7 @@ import {
   TasksFileSchema,
   type E2eGateResult,
   type E2eGateStatus,
-  type LoomConfig,
+  type PatoConfig,
   type ReposMap,
   type RunStage,
   type RunStatus,
@@ -211,8 +211,8 @@ export interface RunOrchestratorOptions {
   repoRoot?: string;
   /** Run directory containing `tasks.json`, `spec.md`, `state.json`, and `logs/`. */
   runDir: string;
-  /** Resolved Loom configuration. */
-  config: LoomConfig;
+  /** Resolved Pato configuration. */
+  config: PatoConfig;
   /** Adapter registry used to resolve per-role harnesses (defaults to PiAdapter). */
   adapters?: AdapterRegistry;
   /** Optional PID to record in `state.json` while running (defaults to `process.pid`). */
@@ -226,7 +226,7 @@ export interface RunOrchestratorOptions {
   /** Optional CLI flag overrides re-applied to per-repo config resolution. */
   cliOverrides?: CliConfigOverrides;
   /** Optional pre-resolved per-repo configurations keyed by repo alias. */
-  repoConfigs?: Record<string, LoomConfig>;
+  repoConfigs?: Record<string, PatoConfig>;
 }
 
 export interface OrchestratorResult {
@@ -261,9 +261,9 @@ function sanitizeRepoAliasForWorktree(alias: string): string {
 }
 
 function applyCliOverridesToConfig(
-  config: LoomConfig,
+  config: PatoConfig,
   cliOverrides: CliConfigOverrides | undefined,
-): LoomConfig {
+): PatoConfig {
   if (!cliOverrides) {
     return config;
   }
@@ -486,7 +486,7 @@ function createE2eInfrastructureFailure(
 }
 
 /**
- * Executes the Loom DAG orchestrator loop until every task is either `merged` or `blocked`,
+ * Executes the Pato DAG orchestrator loop until every task is either `merged` or `blocked`,
  * runs `e2e_gates` if all tasks merged, updates final `state.json`, clears `pid`, and returns.
  */
 export async function runOrchestrator(
@@ -575,7 +575,7 @@ export async function runOrchestrator(
     touchedRepoAliases = Object.keys(resolvedRepos);
   }
 
-  const repoConfigs = new Map<string, LoomConfig>();
+  const repoConfigs = new Map<string, PatoConfig>();
   for (const alias of touchedRepoAliases) {
     const repo = resolvedRepos[alias];
     if (!repo) {

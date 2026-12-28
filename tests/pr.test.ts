@@ -24,15 +24,15 @@ import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 /**
  * Fake `gh` executable, installed as `gh` on a temporary PATH entry. It runs under bun (the
  * shebang points at the test's own bun binary) and appends every invocation to
- * LOOM_GH_STUB_LOG as {"cwd","argv"}. Behaviour is controlled by environment variables:
+ * PATO_GH_STUB_LOG as {"cwd","argv"}. Behaviour is controlled by environment variables:
  *
- *   LOOM_GH_AUTH=fail                         `gh auth status` exits 1
- *   LOOM_GH_EXISTING='{"<branch>":"<url>"}'   `gh pr view <branch>` reports that PR
- *   LOOM_GH_FAIL_CREATE_HEAD=<branch>         `gh pr create --head <branch>` exits 1
- *   LOOM_GH_CREATE_EXISTS=<branch>            `gh pr create --head <branch>` reports "already exists"
- *   LOOM_GH_FAIL_EDIT=<url>                   `gh pr edit <url>` exits 1 (the body is left unchanged)
+ *   PATO_GH_AUTH=fail                         `gh auth status` exits 1
+ *   PATO_GH_EXISTING='{"<branch>":"<url>"}'   `gh pr view <branch>` reports that PR
+ *   PATO_GH_FAIL_CREATE_HEAD=<branch>         `gh pr create --head <branch>` exits 1
+ *   PATO_GH_CREATE_EXISTS=<branch>            `gh pr create --head <branch>` reports "already exists"
+ *   PATO_GH_FAIL_EDIT=<url>                   `gh pr edit <url>` exits 1 (the body is left unchanged)
  *
- * PR bodies are stored under LOOM_GH_STUB_DIR/bodies so `gh pr view <url> --json body` and
+ * PR bodies are stored under PATO_GH_STUB_DIR/bodies so `gh pr view <url> --json body` and
  * reruns observe what earlier `create`/`edit` calls wrote. Single quotes are used on purpose
  * because this source sits inside a TypeScript template literal.
  */
@@ -42,7 +42,7 @@ const { join } = require("node:path");
 
 const env = process.env;
 const argv = process.argv.slice(2);
-const stubDir = env.LOOM_GH_STUB_DIR;
+const stubDir = env.PATO_GH_STUB_DIR;
 const bodiesDir = join(stubDir, "bodies");
 
 function valueAfter(flag) {
@@ -65,7 +65,7 @@ function handle() {
   const rest = argv.slice(2);
 
   if (group === "auth" && sub === "status") {
-    if (env.LOOM_GH_AUTH === "fail") {
+    if (env.PATO_GH_AUTH === "fail") {
       console.error("You are not logged into any GitHub hosts. To log in, run: gh auth login");
       return 1;
     }
@@ -80,7 +80,7 @@ function handle() {
       console.log(JSON.stringify({ body: body }));
       return 0;
     }
-    const existing = JSON.parse(env.LOOM_GH_EXISTING || "{}");
+    const existing = JSON.parse(env.PATO_GH_EXISTING || "{}");
     if (typeof existing[target] === "string") {
       console.log(JSON.stringify({ url: existing[target] }));
       return 0;
@@ -91,13 +91,13 @@ function handle() {
 
   if (group === "pr" && sub === "create") {
     const head = valueAfter("--head");
-    const repoArg = valueAfter("--repo") || "github.com/loom-test/unknown";
+    const repoArg = valueAfter("--repo") || "github.com/pato-test/unknown";
     const slug = repoArg.split("/").slice(1).join("/");
-    if (env.LOOM_GH_CREATE_EXISTS === head) {
+    if (env.PATO_GH_CREATE_EXISTS === head) {
       console.error('a pull request for branch "' + head + '" already exists: https://github.com/' + slug + "/pull/9");
       return 1;
     }
-    if (env.LOOM_GH_FAIL_CREATE_HEAD === head) {
+    if (env.PATO_GH_FAIL_CREATE_HEAD === head) {
       console.error("GraphQL: stubbed failure creating a pull request for " + head);
       return 1;
     }
@@ -111,7 +111,7 @@ function handle() {
   }
 
   if (group === "pr" && sub === "edit") {
-    if (env.LOOM_GH_FAIL_EDIT === rest[0]) {
+    if (env.PATO_GH_FAIL_EDIT === rest[0]) {
       console.error("GraphQL: stubbed failure editing " + rest[0]);
       return 1;
     }
@@ -124,16 +124,16 @@ function handle() {
   return 2;
 }
 
-appendFileSync(env.LOOM_GH_STUB_LOG, JSON.stringify({ cwd: process.cwd(), argv: argv }) + "\\n");
+appendFileSync(env.PATO_GH_STUB_LOG, JSON.stringify({ cwd: process.cwd(), argv: argv }) + "\\n");
 process.exitCode = handle();
 `;
 
 const GH_ENV_KEYS = [
-  "LOOM_GH_AUTH",
-  "LOOM_GH_EXISTING",
-  "LOOM_GH_FAIL_CREATE_HEAD",
-  "LOOM_GH_CREATE_EXISTS",
-  "LOOM_GH_FAIL_EDIT",
+  "PATO_GH_AUTH",
+  "PATO_GH_EXISTING",
+  "PATO_GH_FAIL_CREATE_HEAD",
+  "PATO_GH_CREATE_EXISTS",
+  "PATO_GH_FAIL_EDIT",
 ] as const;
 
 interface GhCall {
@@ -191,14 +191,14 @@ function setGhEnv(vars: Partial<Record<(typeof GH_ENV_KEYS)[number], string>>): 
 
 beforeEach(() => {
   originalPath = process.env.PATH;
-  stubDir = createTempDir("loom-pr-gh-stub-");
+  stubDir = createTempDir("pato-pr-gh-stub-");
   const ghPath = join(stubDir, "gh");
   writeFileSync(ghPath, GH_STUB_SOURCE, "utf-8");
   chmodSync(ghPath, 0o755);
   process.env.PATH = [stubDir, originalPath ?? ""].join(delimiter);
-  process.env.LOOM_GH_STUB_DIR = stubDir;
-  process.env.LOOM_GH_STUB_LOG = ghLogPath();
-  runsDir = createTempDir("loom-pr-runs-");
+  process.env.PATO_GH_STUB_DIR = stubDir;
+  process.env.PATO_GH_STUB_LOG = ghLogPath();
+  runsDir = createTempDir("pato-pr-runs-");
 });
 
 afterEach(() => {
@@ -207,7 +207,7 @@ afterEach(() => {
   } else {
     process.env.PATH = originalPath;
   }
-  for (const key of [...GH_ENV_KEYS, "LOOM_GH_STUB_DIR", "LOOM_GH_STUB_LOG"]) {
+  for (const key of [...GH_ENV_KEYS, "PATO_GH_STUB_DIR", "PATO_GH_STUB_LOG"]) {
     delete process.env[key];
   }
   for (const dir of tempDirs.splice(0)) {
@@ -244,12 +244,12 @@ interface RepoSpec {
 }
 
 async function createRepo(spec: RepoSpec): Promise<RepoFixture> {
-  const parent = createTempDir("loom-pr-repo-");
+  const parent = createTempDir("pato-pr-repo-");
   const path = join(parent, spec.dirName);
   mkdirSync(path);
   await git(path, ["init", "-q", "-b", "main"]);
-  await git(path, ["config", "user.email", "loom-test@example.com"]);
-  await git(path, ["config", "user.name", "Loom Test"]);
+  await git(path, ["config", "user.email", "pato-test@example.com"]);
+  await git(path, ["config", "user.name", "Pato Test"]);
   writeFileSync(join(path, "README.md"), `# ${spec.dirName}\n`, "utf-8");
   await git(path, ["add", "-A"]);
   await git(path, ["commit", "-q", "-m", "initial commit"]);
@@ -266,7 +266,7 @@ async function createRepo(spec: RepoSpec): Promise<RepoFixture> {
 
   const remotes: Record<string, string> = {};
   for (const name of spec.remotes ?? ["origin"]) {
-    const bare = join(createTempDir("loom-pr-bare-"), `${spec.dirName}-${name}.git`);
+    const bare = join(createTempDir("pato-pr-bare-"), `${spec.dirName}-${name}.git`);
     await git(parent, ["init", "-q", "--bare", bare]);
     await git(path, ["remote", "add", name, bare]);
     remotes[name] = bare;
@@ -337,7 +337,7 @@ function writeRun(opts: WriteRunOptions): RunPaths {
   if (opts.spec !== null) {
     writeFileSync(
       join(runDir, "spec.md"),
-      opts.spec ?? "# Add pull request support\n\nLet loom open PRs.\n",
+      opts.spec ?? "# Add pull request support\n\nLet pato open PRs.\n",
       "utf-8",
     );
   }
@@ -407,11 +407,11 @@ function loadState(run: RunPaths) {
 // CLI driver
 // ============================================================================
 
-/** Stands in for GitHub: every bare remote is reached as github.com/loom-test/<repo dir>. */
-const GITHUB_STAND_IN = "https://github.com/loom-test";
+/** Stands in for GitHub: every bare remote is reached as github.com/pato-test/<repo dir>. */
+const GITHUB_STAND_IN = "https://github.com/pato-test";
 
 /**
- * Command runner for `loom pr`. `gh` goes through the default runner, so the stub on PATH is
+ * Command runner for `pato pr`. `gh` goes through the default runner, so the stub on PATH is
  * really executed. Git also goes through the default runner, so `git push -u` runs for real
  * against the bare remote. The one exception: `git remote get-url --push` answers with a GitHub
  * URL for the same repo. The engine only opens PRs for GitHub remotes, and a bare directory is
@@ -438,7 +438,7 @@ interface CliOutcome {
   err: string;
 }
 
-async function runLoom(argv: string[]): Promise<CliOutcome> {
+async function runPato(argv: string[]): Promise<CliOutcome> {
   let out = "";
   let err = "";
   const code = await runCli(argv, {
@@ -484,7 +484,7 @@ function expectCrossLinkEdit(
 // Tests
 // ============================================================================
 
-describe("loom pr: single repo", () => {
+describe("pato pr: single repo", () => {
   test(
     "pushes the feature branch, opens the PR, and records it in state.json",
     async () => {
@@ -496,7 +496,7 @@ describe("loom pr: single repo", () => {
         spec: "# Add widget endpoint\n\nDetails about the endpoint.\n",
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).toBe(0);
 
       // The branch really reached the bare remote.
@@ -507,7 +507,7 @@ describe("loom pr: single repo", () => {
       const create = creates[0]!;
       expect(create.cwd).toBe(repo.path);
       expect(create.argv.slice(0, 2)).toEqual(["pr", "create"]);
-      expect(argValue(create.argv, "--repo")).toBe("github.com/loom-test/api");
+      expect(argValue(create.argv, "--repo")).toBe("github.com/pato-test/api");
       expect(argValue(create.argv, "--base")).toBe("main");
       expect(argValue(create.argv, "--head")).toBe("feat/widget");
       expect(argValue(create.argv, "--title")).toBe("Add widget endpoint");
@@ -536,7 +536,7 @@ describe("loom pr: single repo", () => {
   );
 
   test(
-    "loom status shows the recorded PR URL in table and JSON output",
+    "pato status shows the recorded PR URL in table and JSON output",
     async () => {
       const repo = await createRepo({ dirName: "api", branch: "feat/status" });
       const run = writeRun({
@@ -544,14 +544,14 @@ describe("loom pr: single repo", () => {
         repos: [{ alias: "default", fixture: repo }],
         tasks: [{ id: "t1", title: "Show status", repo: "default" }],
       });
-      expect((await runLoom(["pr", run.runId])).code).toBe(0);
+      expect((await runPato(["pr", run.runId])).code).toBe(0);
       const prUrl = prUrlFor("api", 1);
 
-      const table = await runLoom(["status", run.runId]);
+      const table = await runPato(["status", run.runId]);
       expect(table.code).toBe(0);
       expect(table.out).toContain(`PR:        ${prUrl}`);
 
-      const json = await runLoom(["status", run.runId, "--json"]);
+      const json = await runPato(["status", run.runId, "--json"]);
       expect(json.code).toBe(0);
       const payload = JSON.parse(json.out) as { pr_url?: string; pr_urls?: Record<string, string> };
       expect(payload.pr_url).toBe(prUrl);
@@ -574,7 +574,7 @@ describe("loom pr: single repo", () => {
         tasks: [{ id: "t1", title: "Flagged change", repo: "default" }],
       });
 
-      const result = await runLoom([
+      const result = await runPato([
         "pr",
         run.runId,
         "--draft",
@@ -603,7 +603,7 @@ describe("loom pr: single repo", () => {
     "--dry-run prints the plan without pushing, calling gh, or changing state.json",
     async () => {
       // Authentication is broken on purpose: a dry run must not consult gh at all.
-      setGhEnv({ LOOM_GH_AUTH: "fail" });
+      setGhEnv({ PATO_GH_AUTH: "fail" });
       const repo = await createRepo({ dirName: "api", branch: "feat/dry" });
       const run = writeRun({
         runId: "run-dry",
@@ -612,7 +612,7 @@ describe("loom pr: single repo", () => {
       });
       const stateBefore = readFileSync(run.statePath, "utf-8");
 
-      const result = await runLoom(["pr", run.runId, "--dry-run"]);
+      const result = await runPato(["pr", run.runId, "--dry-run"]);
       expect(result.code).toBe(0);
       expect(result.out).toContain("git push -u origin feat/dry");
       expect(result.out).toContain("Title:  Add pull request support");
@@ -635,12 +635,12 @@ describe("loom pr: single repo", () => {
         repos: [{ alias: "default", fixture: repo }],
         tasks: [{ id: "t1", title: "Rerun change", repo: "default" }],
       });
-      expect((await runLoom(["pr", run.runId])).code).toBe(0);
+      expect((await runPato(["pr", run.runId])).code).toBe(0);
       const firstUrl = loadState(run).pr_url;
       const firstCreatedAt = loadState(run).pr_created_at;
       expect(ghSubcommand("create")).toHaveLength(1);
 
-      const second = await runLoom(["pr", run.runId]);
+      const second = await runPato(["pr", run.runId]);
       expect(second.code).toBe(0);
       expect(second.out).toContain(firstUrl!);
       expect(second.out).toContain("reused existing PR");
@@ -656,8 +656,8 @@ describe("loom pr: single repo", () => {
   test(
     "reuses a PR that gh already reports for the branch without calling gh pr create",
     async () => {
-      const existingUrl = "https://github.com/loom-test/api/pull/7";
-      setGhEnv({ LOOM_GH_EXISTING: JSON.stringify({ "feat/existing": existingUrl }) });
+      const existingUrl = "https://github.com/pato-test/api/pull/7";
+      setGhEnv({ PATO_GH_EXISTING: JSON.stringify({ "feat/existing": existingUrl }) });
       const repo = await createRepo({ dirName: "api", branch: "feat/existing" });
       const run = writeRun({
         runId: "run-existing",
@@ -665,7 +665,7 @@ describe("loom pr: single repo", () => {
         tasks: [{ id: "t1", title: "Existing PR change", repo: "default" }],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).toBe(0);
       expect(result.out).toContain(existingUrl);
       expect(await remoteHasBranch(repo.remotes.origin!, "feat/existing")).toBe(true);
@@ -681,7 +681,7 @@ describe("loom pr: single repo", () => {
   test(
     "a create that reports 'already exists' reuses the URL it names",
     async () => {
-      setGhEnv({ LOOM_GH_CREATE_EXISTS: "feat/clash" });
+      setGhEnv({ PATO_GH_CREATE_EXISTS: "feat/clash" });
       const repo = await createRepo({ dirName: "api", branch: "feat/clash" });
       const run = writeRun({
         runId: "run-clash",
@@ -689,15 +689,15 @@ describe("loom pr: single repo", () => {
         tasks: [{ id: "t1", title: "Clashing change", repo: "default" }],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).toBe(0);
-      expect(loadState(run).pr_url).toBe("https://github.com/loom-test/api/pull/9");
+      expect(loadState(run).pr_url).toBe("https://github.com/pato-test/api/pull/9");
     },
     TEST_TIMEOUT_MS,
   );
 });
 
-describe("loom pr: multi repo", () => {
+describe("pato pr: multi repo", () => {
   test(
     "pushes both branches, opens both PRs, and cross-links them with gh pr edit",
     async () => {
@@ -728,7 +728,7 @@ describe("loom pr: multi repo", () => {
         },
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).toBe(0);
 
       expect(await remoteHasBranch(api.remotes.origin!, "feat/multi-api")).toBe(true);
@@ -749,8 +749,8 @@ describe("loom pr: multi repo", () => {
       const webCreate = creates.find((call) => call.cwd === web.path);
       expect(argValue(apiCreate!.argv, "--head")).toBe("feat/multi-api");
       expect(argValue(webCreate!.argv, "--head")).toBe("feat/multi-web");
-      expect(argValue(apiCreate!.argv, "--repo")).toBe("github.com/loom-test/api");
-      expect(argValue(webCreate!.argv, "--repo")).toBe("github.com/loom-test/web");
+      expect(argValue(apiCreate!.argv, "--repo")).toBe("github.com/pato-test/api");
+      expect(argValue(webCreate!.argv, "--repo")).toBe("github.com/pato-test/web");
 
       const apiBody = argValue(apiCreate!.argv, "--body") ?? "";
       expect(apiBody).toContain("**Repository:** `api`");
@@ -783,10 +783,10 @@ describe("loom pr: multi repo", () => {
       );
 
       // Both PRs show up in the status display.
-      const table = await runLoom(["status", run.runId]);
+      const table = await runPato(["status", run.runId]);
       expect(table.out).toContain(`  api: ${apiUrl}`);
       expect(table.out).toContain(`  web: ${webUrl}`);
-      const json = await runLoom(["status", run.runId, "--json"]);
+      const json = await runPato(["status", run.runId, "--json"]);
       expect((JSON.parse(json.out) as { pr_urls: Record<string, string> }).pr_urls).toEqual({
         api: apiUrl,
         web: webUrl,
@@ -798,7 +798,7 @@ describe("loom pr: multi repo", () => {
   test(
     "partial failure: repo 1's PR is persisted, repo 2's failure is reported, and exit is non-zero",
     async () => {
-      setGhEnv({ LOOM_GH_FAIL_CREATE_HEAD: "feat/partial-web" });
+      setGhEnv({ PATO_GH_FAIL_CREATE_HEAD: "feat/partial-web" });
       const api = await createRepo({ dirName: "api", branch: "feat/partial-api" });
       const web = await createRepo({ dirName: "web", branch: "feat/partial-web" });
       const run = writeRun({
@@ -813,7 +813,7 @@ describe("loom pr: multi repo", () => {
         ],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).toBe(1);
       expect(result.out).toContain("partially failed");
       expect(result.out).toContain("Succeeded:");
@@ -836,7 +836,7 @@ describe("loom pr: multi repo", () => {
   test(
     "rerunning after a partial failure reuses the recorded PR and finishes the missing one",
     async () => {
-      setGhEnv({ LOOM_GH_FAIL_CREATE_HEAD: "feat/resume-web" });
+      setGhEnv({ PATO_GH_FAIL_CREATE_HEAD: "feat/resume-web" });
       const api = await createRepo({ dirName: "api", branch: "feat/resume-api" });
       const web = await createRepo({ dirName: "web", branch: "feat/resume-web" });
       const run = writeRun({
@@ -850,11 +850,11 @@ describe("loom pr: multi repo", () => {
           { id: "t2", title: "Web part", repo: "web" },
         ],
       });
-      expect((await runLoom(["pr", run.runId])).code).toBe(1);
+      expect((await runPato(["pr", run.runId])).code).toBe(1);
 
       // The transient failure is fixed; a rerun must finish without duplicating api's PR.
-      delete process.env.LOOM_GH_FAIL_CREATE_HEAD;
-      const rerun = await runLoom(["pr", run.runId]);
+      delete process.env.PATO_GH_FAIL_CREATE_HEAD;
+      const rerun = await runPato(["pr", run.runId]);
       expect(rerun.code).toBe(0);
 
       expect(ghSubcommand("create").filter((call) => call.cwd === api.path)).toHaveLength(1);
@@ -876,7 +876,7 @@ describe("loom pr: multi repo", () => {
     "a failed cross-link edit keeps both PR URLs, reports the failure, and exits non-zero",
     async () => {
       // PR numbers follow creation order (api #1, web #2), so web's edit can be targeted up front.
-      setGhEnv({ LOOM_GH_FAIL_EDIT: prUrlFor("web", 2) });
+      setGhEnv({ PATO_GH_FAIL_EDIT: prUrlFor("web", 2) });
       const api = await createRepo({ dirName: "api", branch: "feat/edit-api" });
       const web = await createRepo({ dirName: "web", branch: "feat/edit-web" });
       const run = writeRun({
@@ -891,7 +891,7 @@ describe("loom pr: multi repo", () => {
         ],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).toBe(1);
       expect(result.out).toContain("partially failed");
       expect(result.out).toContain(`api: ${prUrlFor("api", 1)} (created, cross-linked)`);
@@ -916,7 +916,7 @@ describe("loom pr: multi repo", () => {
   test(
     "multi-repo --dry-run plans every repo and never pushes or calls gh",
     async () => {
-      setGhEnv({ LOOM_GH_AUTH: "fail" });
+      setGhEnv({ PATO_GH_AUTH: "fail" });
       const api = await createRepo({ dirName: "api", branch: "feat/dry-api" });
       const web = await createRepo({ dirName: "web", branch: "feat/dry-web" });
       const run = writeRun({
@@ -932,7 +932,7 @@ describe("loom pr: multi repo", () => {
       });
       const stateBefore = readFileSync(run.statePath, "utf-8");
 
-      const result = await runLoom(["pr", run.runId, "--dry-run"]);
+      const result = await runPato(["pr", run.runId, "--dry-run"]);
       expect(result.code).toBe(0);
       expect(result.out).toContain("git push -u origin feat/dry-api");
       expect(result.out).toContain("git push -u origin feat/dry-web");
@@ -946,7 +946,7 @@ describe("loom pr: multi repo", () => {
   );
 });
 
-describe("loom pr: pre-flight failures push nothing", () => {
+describe("pato pr: pre-flight failures push nothing", () => {
   for (const status of ["running", "planning", "aborted", "partial_failure"] as const) {
     test(
       `refuses to open PRs when the run status is "${status}"`,
@@ -959,7 +959,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
           status,
         });
 
-        const result = await runLoom(["pr", run.runId]);
+        const result = await runPato(["pr", run.runId]);
         expect(result.code).not.toBe(0);
         expect(result.err).toContain(`status is "${status}"`);
         expect(await remoteHasBranch(repo.remotes.origin!, "feat/status-gate")).toBe(false);
@@ -983,7 +983,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
         tasks: [{ id: "t1", title: "Missing branch", repo: "default" }],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).not.toBe(0);
       expect(result.err).toContain('feature branch "feat/never-created" does not exist locally');
       expect(await remoteHasBranch(repo.remotes.origin!, "feat/never-created")).toBe(false);
@@ -1013,7 +1013,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
         ],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).not.toBe(0);
       expect(result.err).toContain('repository "web"');
       expect(result.err).toContain('feature branch "feat/preflight-web" does not exist locally');
@@ -1034,7 +1034,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
         tasks: [{ id: "t1", title: "No remote", repo: "default" }],
       });
 
-      const result = await runLoom(["pr", run.runId, "--remote", "upstream"]);
+      const result = await runPato(["pr", run.runId, "--remote", "upstream"]);
       expect(result.code).not.toBe(0);
       expect(result.err).toContain('git remote "upstream" is not configured');
       expect(await remoteHasBranch(repo.remotes.origin!, "feat/no-remote")).toBe(false);
@@ -1064,7 +1064,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
         ],
       });
 
-      const result = await runLoom(["pr", run.runId, "--remote", "upstream"]);
+      const result = await runPato(["pr", run.runId, "--remote", "upstream"]);
       expect(result.code).not.toBe(0);
       expect(result.err).toContain('repository "web"');
       expect(result.err).toContain('git remote "upstream" is not configured');
@@ -1080,7 +1080,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
   test(
     "refuses when gh is not authenticated, before any repo is pushed",
     async () => {
-      setGhEnv({ LOOM_GH_AUTH: "fail" });
+      setGhEnv({ PATO_GH_AUTH: "fail" });
       const api = await createRepo({ dirName: "api", branch: "feat/unauth-api" });
       const web = await createRepo({ dirName: "web", branch: "feat/unauth-web" });
       const run = writeRun({
@@ -1095,7 +1095,7 @@ describe("loom pr: pre-flight failures push nothing", () => {
         ],
       });
 
-      const result = await runLoom(["pr", run.runId]);
+      const result = await runPato(["pr", run.runId]);
       expect(result.code).not.toBe(0);
       expect(result.err).toContain("not installed or not authenticated");
       expect(await remoteHasBranch(api.remotes.origin!, "feat/unauth-api")).toBe(false);

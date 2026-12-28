@@ -1,13 +1,13 @@
-# `loom` — Agent-Agnostic Multi-Agent Orchestrator Specification (v1)
+# `pato` — Agent-Agnostic Multi-Agent Orchestrator Specification (v1)
 
 ## 1. Overview & Architecture
-`loom` is a standalone TypeScript/Bun CLI engine (plus a thin Pi extension) that turns a ticket or feature specification into an autonomously executed, verified feature branch using parallel subagents.
+`pato` (Parallel Agent Task Orchestrator) is a standalone TypeScript/Bun CLI engine (plus a thin Pi extension) that turns a ticket or feature specification into an autonomously executed, verified feature branch using parallel subagents.
 
 ### Core Design Principles
 - **Agent-Agnostic via Adapters:** The orchestration engine communicates with coding agents through a single `AgentAdapter` interface. v1 ships with `PiAdapter`; future harnesses (Claude Code, Codex, Grok, etc.) drop in as new adapter files without touching the DAG, worktrees, gates, or scheduler. Harnesses can even be mixed per role.
 - **Static Config, Dynamic Graph:** Global and repo-local YAML configs define agent roles, harnesses, models, concurrency caps, and verification gates. A read-only `planner` agent dynamically generates the task DAG (`tasks.json`) per run.
 - **Plan-Gate HITL:** Planning writes `tasks.json`, `plan.md`, and sets `state.json` to `awaiting_approval`, then exits cleanly. Execution only starts when explicitly approved.
-- **Detached Background Execution:** `loom approve <run-id>` spawns a detached `_daemon` process and exits immediately, allowing the user to close terminals or disconnect from Pi/Paseo without interrupting the swarm.
+- **Detached Background Execution:** `pato approve <run-id>` spawns a detached `_daemon` process and exits immediately, allowing the user to close terminals or disconnect from Pi/Paseo without interrupting the swarm.
 - **Worktree Isolation & Serialized Merges:** Every builder runs in an isolated `git worktree` branched from `feat/<run-id>`. Completed tasks are rebased and merged into `feat/<run-id>` through a serialized merge lock.
 - **Best-Effort + Investigator Escalation:** If a builder fails its verification gates after normal retries, a read-only `investigator` agent diagnoses the failure and either steers the builder for one final attempt or marks the task `blocked` (propagating blocks only to dependent tasks while independent tasks continue).
 
@@ -18,7 +18,7 @@
 - **Dependencies:** `zod` (schema validation), `yaml` (YAML parsing), `picomatch` (glob matching for path-scoped gates)
 
 ```text
-loom/
+pato/
 ├── package.json
 ├── tsconfig.json
 ├── SPEC.md
@@ -44,7 +44,7 @@ loom/
 │   └── runner.test.ts
 └── extensions/
     └── pi/
-        └── index.ts              # Thin Pi extension wrapping the `loom` CLI (/loom)
+        └── index.ts              # Thin Pi extension wrapping the `pato` CLI (/pato)
 ```
 
 ---
@@ -53,10 +53,10 @@ loom/
 
 ### Runtime Directory Structure
 ```text
-~/.config/loom/
+~/.config/pato/
 └── config.yaml                   # Global roster, harnesses, models, concurrency & guardrails
 
-<repo>/.loom/                     # Recommended in global ~/.gitignore for shared repos
+<repo>/.pato/                     # Recommended in global ~/.gitignore for shared repos
 ├── gates.yaml                    # Repo-specific setup & path-scoped verification commands
 └── runs/
     └── <run-id>/                 # Format: YYYYMMDD-HHMMSS-<slug>
@@ -70,12 +70,12 @@ loom/
             └── <task-id>.<role>.<attempt>.jsonl
 ```
 
-### Global Config (`~/.config/loom/config.yaml`)
+### Global Config (`~/.config/pato/config.yaml`)
 ```yaml
 engine:
   max_concurrent_agents: 10
   max_concurrent_gates: 4
-  worktree_root: "/tmp/loom-worktrees"
+  worktree_root: "/tmp/pato-worktrees"
 
 defaults:
   harness: "pi"                   # Default adapter; overridable per role
@@ -107,7 +107,7 @@ roles:
     max_turns: 10
 ```
 
-### Repo-Local Config (`<repo>/.loom/gates.yaml`)
+### Repo-Local Config (`<repo>/.pato/gates.yaml`)
 ```yaml
 # Optional commands run once inside each newly created worktree
 worktree_setup:
@@ -126,7 +126,7 @@ gates:
 e2e_gates:
   - "npm run test:e2e"
 ```
-*Precedence:* Global (`~/.config/loom/config.yaml`) -> Repo-local (`.loom/gates.yaml`) -> CLI flags (`--max-agents`, `--max-gates`). If `.loom/gates.yaml` is missing, default to empty gates and log a warning.
+*Precedence:* Global (`~/.config/pato/config.yaml`) -> Repo-local (`.pato/gates.yaml`) -> CLI flags (`--max-agents`, `--max-gates`). If `.pato/gates.yaml` is missing, default to empty gates and log a warning.
 
 ### `tasks.json` Schema
 ```json
@@ -177,28 +177,28 @@ e2e_gates:
 ---
 
 ## 4. CLI Commands (`src/cli.ts`)
-Installable as `loom` via `package.json` `bin`.
+Installable as `pato` via `package.json` `bin`.
 
-1. `loom plan "<prompt>" [--spec <file>] [--base <branch>]`
-   - Creates `.loom/runs/<run-id>/`, freezes `spec.md`, invokes `planner` role via its configured adapter.
+1. `pato plan "<prompt>" [--spec <file>] [--base <branch>]`
+   - Creates `.pato/runs/<run-id>/`, freezes `spec.md`, invokes `planner` role via its configured adapter.
    - Runs DAG validation (cycle check + auto-serialization of overlapping `files`).
    - Writes `tasks.json`, renders `plan.md`, initializes `state.json` with `status: "awaiting_approval"`.
    - Prints `plan.md` and the `run-id`, then exits `0`.
-2. `loom replan <run-id> "<feedback>"`
+2. `pato replan <run-id> "<feedback>"`
    - Requires `status === "awaiting_approval"`.
    - Feeds existing `tasks.json` + user feedback back to `planner`, overwrites `tasks.json` and `plan.md`, prints updated plan, exits `0`.
-3. `loom approve <run-id> [--foreground]`
+3. `pato approve <run-id> [--foreground]`
    - Re-validates `tasks.json` from disk (in case user edited it manually).
    - Creates `feat/<run-id>` branch from `base_branch` if not present.
-   - Unless `--foreground` is passed, spawns `loom _daemon <run-id>` with `detached: true`, `stdio` redirected to `logs/daemon.log`, calls `child.unref()`, records `pid` in `state.json`, sets `status: "running"`, and exits `0`.
-4. `loom status [<run-id>] [--json]`
+   - Unless `--foreground` is passed, spawns `pato _daemon <run-id>` with `detached: true`, `stdio` redirected to `logs/daemon.log`, calls `child.unref()`, records `pid` in `state.json`, sets `status: "running"`, and exits `0`.
+4. `pato status [<run-id>] [--json]`
    - Defaults to the most recent run if `<run-id>` is omitted.
    - Checks if `pid` is alive (`process.kill(pid, 0)`) and prints a clean table of task statuses, attempts, and errors.
-5. `loom resume <run-id>`
+5. `pato resume <run-id>`
    - Resets any stale `running`/`verifying`/`investigating`/`reviewing` tasks (e.g., after a crash) back to `pending` while keeping `merged` tasks intact, then spawns `_daemon`.
-6. `loom abort <run-id>`
+6. `pato abort <run-id>`
    - Kills active daemon PID if alive, marks `state.json` as `aborted`, and cleans up active worktrees.
-7. `loom _daemon <run-id>` (Internal)
+7. `pato _daemon <run-id>` (Internal)
    - Executes `runOrchestrator()` in the foreground until all tasks are `merged` or `blocked`, runs `e2e_gates` if all tasks merged, updates final `state.json`, clears `pid`, and exits.
 
 ---
@@ -242,7 +242,7 @@ Bounded by `agentSem` (10) and `gateSem` (4):
 1. **Setup:** Create git worktree at `<worktree_root>/<run-id>-<task-id>` checked out from `feat/<run-id>`. Run `worktree_setup` commands if configured.
 2. **Build & Gate Loop:**
    - Run `builder` via its configured adapter with `spec.md`, task instructions, acceptance criteria, and repo `context_files`.
-   - Acquire `gateSem`. Determine changed files via `git diff --name-only` (including untracked files). Match against `.loom/gates.yaml` globs using `picomatch` and execute matching commands. Release `gateSem`.
+   - Acquire `gateSem`. Determine changed files via `git diff --name-only` (including untracked files). Match against `.pato/gates.yaml` globs using `picomatch` and execute matching commands. Release `gateSem`.
    - If any gate exits non-zero, feed truncated `stderr`/`stdout` back to `builder` up to `builder.max_retries`.
 3. **Investigator Escalation (on retry exhaustion):**
    - Set task status to `investigating`.
@@ -271,8 +271,8 @@ Bounded by `agentSem` (10) and `gateSem` (4):
 ---
 
 ## 7. Thin Pi Extension (`extensions/pi/index.ts`)
-Registers `/loom` in Pi so it works identically in terminal Pi and Paseo:
-- Forwards subcommands (`plan`, `replan`, `approve`, `status`, `resume`, `abort`) directly to `execFileSync("loom", args, { cwd: process.cwd(), encoding: "utf-8" })`.
+Registers `/pato` in Pi so it works identically in terminal Pi and Paseo:
+- Forwards subcommands (`plan`, `replan`, `approve`, `status`, `resume`, `abort`) directly to `execFileSync("pato", args, { cwd: process.cwd(), encoding: "utf-8" })`.
 - Returns stdout cleanly to the Pi chat, or formatted stderr on non-zero exit.
 
 ---
@@ -285,7 +285,7 @@ Build and verify each phase sequentially. Do not proceed to the next phase until
 - Initialize Bun + TypeScript project (`package.json`, `tsconfig.json`, dependencies).
 - Implement `src/schemas.ts`, `src/config.ts`, and `src/engine/dag.ts`.
 - **Acceptance Criteria:**
-  - `config.ts` merges global `~/.config/loom/config.yaml` with repo `.loom/gates.yaml`, resolves per-role `harness` fallbacks from `defaults.harness`, and applies sensible defaults when either file is missing.
+  - `config.ts` merges global `~/.config/pato/config.yaml` with repo `.pato/gates.yaml`, resolves per-role `harness` fallbacks from `defaults.harness`, and applies sensible defaults when either file is missing.
   - `dag.ts` detects cycles, rejects missing dependencies, and auto-serializes tasks with overlapping `files`.
   - Unit tests in `tests/config.test.ts` and `tests/dag.test.ts` pass via `bun test`.
 
@@ -309,5 +309,5 @@ Build and verify each phase sequentially. Do not proceed to the next phase until
   - All CLI commands (`plan`, `replan`, `approve`, `status`, `resume`, `abort`, `_daemon`) work end-to-end.
   - `approve` detaches `_daemon`, writes PID to `state.json`, and exits immediately.
   - `status` accurately reports live vs. exited daemon state.
-  - `extensions/pi/index.ts` exports the thin `/loom` command wrapper.
+  - `extensions/pi/index.ts` exports the thin `/pato` command wrapper.
   - Full `bun test` suite passes with zero TypeScript errors (`bunx tsc --noEmit`).

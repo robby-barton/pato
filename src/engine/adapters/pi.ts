@@ -267,7 +267,7 @@ export class PiAdapter implements AgentAdapter {
           timedOut = true;
           logStream.write(
             `${JSON.stringify({
-              type: "loom_idle_timeout",
+              type: "pato_idle_timeout",
               idleTimeoutSec: opts.idleTimeoutSec,
               timestamp: new Date().toISOString(),
             })}\n`,
@@ -300,7 +300,7 @@ export class PiAdapter implements AgentAdapter {
             maxTurnsReached = true;
             logStream.write(
               `${JSON.stringify({
-                type: "loom_max_turns_exceeded",
+                type: "pato_max_turns_exceeded",
                 maxTurns: opts.maxTurns,
                 turns: assistantTurns,
                 timestamp: new Date().toISOString(),
@@ -318,7 +318,7 @@ export class PiAdapter implements AgentAdapter {
         aborted = true;
         logStream.write(
           `${JSON.stringify({
-            type: "loom_aborted",
+            type: "pato_aborted",
             timestamp: new Date().toISOString(),
           })}\n`,
         );

@@ -44,14 +44,14 @@ function makeTempDir(prefix: string): string {
 }
 
 async function initTempRepo(): Promise<{ repoRoot: string; worktreeRoot: string }> {
-  const base = makeTempDir("loom-git-test-");
+  const base = makeTempDir("pato-git-test-");
   const repoRoot = join(base, "repo");
   const worktreeRoot = join(base, "worktrees");
   mkdirSync(repoRoot, { recursive: true });
 
   await runGit(["init", "-b", "main"], repoRoot);
-  await runGit(["config", "user.name", "Loom Test"], repoRoot);
-  await runGit(["config", "user.email", "loom@example.com"], repoRoot);
+  await runGit(["config", "user.name", "Pato Test"], repoRoot);
+  await runGit(["config", "user.email", "pato@example.com"], repoRoot);
 
   writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
   writeFileSync(join(repoRoot, ".gitignore"), "ignored.log\n", "utf-8");
@@ -173,7 +173,7 @@ describe("getRepoRoot", () => {
   });
 
   test("returns null for a non-git temporary directory", async () => {
-    const dir = makeTempDir("loom-git-nonrepo-");
+    const dir = makeTempDir("pato-git-nonrepo-");
     expect(await getRepoRoot(dir)).toBeNull();
   });
 });
@@ -257,7 +257,7 @@ describe("worktree lifecycle & setup", () => {
     expect((caught as GitError).code).toBe("SETUP_COMMAND_FAILED");
     expect((caught as GitError).exitCode).toBe(42);
     expect(existsSync(join(worktreeRoot, `${runId}-t1`))).toBe(false);
-    expect(await branchExists(repoRoot, `loom/${runId}/t1`)).toBe(false);
+    expect(await branchExists(repoRoot, `pato/${runId}/t1`)).toBe(false);
   });
 });
 
@@ -528,7 +528,7 @@ describe("isWorkingTreeClean", () => {
   });
 
   test("throws GitError when git status fails", async () => {
-    const dir = makeTempDir("loom-git-not-a-repo-");
+    const dir = makeTempDir("pato-git-not-a-repo-");
     await expect(isWorkingTreeClean(dir)).rejects.toBeInstanceOf(GitError);
   });
 
@@ -685,8 +685,8 @@ describe("cleanupRunRefs", () => {
 
     // Unrelated branch, ref, and linked worktree must survive cleanup.
     await runGit(["branch", "unrelated-branch"], repoRoot);
-    await runGit(["branch", "loom/other-run/t1"], repoRoot);
-    await runGit(["update-ref", "refs/loom/other-run/t1", "HEAD"], repoRoot);
+    await runGit(["branch", "pato/other-run/t1"], repoRoot);
+    await runGit(["update-ref", "refs/pato/other-run/t1", "HEAD"], repoRoot);
     const unrelatedWorktree = join(worktreeRoot, "unrelated-wt");
     await runGit(["worktree", "add", unrelatedWorktree, "unrelated-branch"], repoRoot);
 
@@ -704,8 +704,8 @@ describe("cleanupRunRefs", () => {
       taskId: "t2",
       featureBranch,
     });
-    await runGit(["update-ref", `refs/loom/${runId}/t1`, "HEAD"], repoRoot);
-    await runGit(["update-ref", `refs/loom/${runId}/t2`, "HEAD"], repoRoot);
+    await runGit(["update-ref", `refs/pato/${runId}/t1`, "HEAD"], repoRoot);
+    await runGit(["update-ref", `refs/pato/${runId}/t2`, "HEAD"], repoRoot);
 
     const result = await cleanupRunRefs(repoRoot, runId);
     expect(result).toEqual({ removedWorktrees: 2, deletedRefs: 4 });
@@ -714,25 +714,25 @@ describe("cleanupRunRefs", () => {
     expect(existsSync(wt2.path)).toBe(false);
     expect(existsSync(unrelatedWorktree)).toBe(true);
 
-    expect(await branchExists(repoRoot, `loom/${runId}/t1`)).toBe(false);
-    expect(await branchExists(repoRoot, `loom/${runId}/t2`)).toBe(false);
+    expect(await branchExists(repoRoot, `pato/${runId}/t1`)).toBe(false);
+    expect(await branchExists(repoRoot, `pato/${runId}/t2`)).toBe(false);
     expect(await branchExists(repoRoot, featureBranch)).toBe(true);
     expect(await branchExists(repoRoot, "unrelated-branch")).toBe(true);
-    expect(await branchExists(repoRoot, "loom/other-run/t1")).toBe(true);
+    expect(await branchExists(repoRoot, "pato/other-run/t1")).toBe(true);
 
     const runRefs = await runGit(
       [
         "for-each-ref",
         "--format=%(refname)",
-        `refs/loom/${runId}`,
-        `refs/heads/loom/${runId}`,
+        `refs/pato/${runId}`,
+        `refs/heads/pato/${runId}`,
       ],
       repoRoot,
     );
     expect(runRefs.stdout.trim()).toBe("");
 
     const otherRef = await runGit(
-      ["show-ref", "--verify", "refs/loom/other-run/t1"],
+      ["show-ref", "--verify", "refs/pato/other-run/t1"],
       repoRoot,
     );
     expect(otherRef.exitCode).toBe(0);
@@ -814,7 +814,7 @@ describe("cleanupRunRefs", () => {
       taskId: "t2",
       featureBranch,
     });
-    await runGit(["update-ref", `refs/loom/${runId}/t1`, "HEAD"], repoRoot);
+    await runGit(["update-ref", `refs/pato/${runId}/t1`, "HEAD"], repoRoot);
 
     const result = await cleanupRunRefs(wt1.path, runId);
     expect(result).toEqual({ removedWorktrees: 2, deletedRefs: 3 });
@@ -824,7 +824,7 @@ describe("cleanupRunRefs", () => {
     expect(await branchExists(repoRoot, wt1.branch)).toBe(false);
     expect(await branchExists(repoRoot, wt2.branch)).toBe(false);
     const otherRef = await runGit(
-      ["show-ref", "--verify", `refs/loom/${runId}/t1`],
+      ["show-ref", "--verify", `refs/pato/${runId}/t1`],
       repoRoot,
     );
     expect(otherRef.exitCode).not.toBe(0);
@@ -835,7 +835,7 @@ describe("cleanupRunRefs", () => {
     const runId = "20261227-120000-symbolic";
     await runGit(["branch", "unrelated-target"], repoRoot);
     await runGit(
-      ["symbolic-ref", `refs/loom/${runId}/sym`, "refs/heads/unrelated-target"],
+      ["symbolic-ref", `refs/pato/${runId}/sym`, "refs/heads/unrelated-target"],
       repoRoot,
     );
 
@@ -843,7 +843,7 @@ describe("cleanupRunRefs", () => {
     expect(result).toEqual({ removedWorktrees: 0, deletedRefs: 1 });
     expect(await branchExists(repoRoot, "unrelated-target")).toBe(true);
     const symRes = await runGit(
-      ["symbolic-ref", "-q", `refs/loom/${runId}/sym`],
+      ["symbolic-ref", "-q", `refs/pato/${runId}/sym`],
       repoRoot,
     );
     expect(symRes.exitCode).not.toBe(0);
@@ -1339,7 +1339,7 @@ describe("mergeFeatureBranch", () => {
     await createFeatureWithCommit(repoRoot, featureBranch, "merged.txt", "merged\n");
     const baseBefore = await getHeadSha(repoRoot);
 
-    const worktreeParent = makeTempDir("loom-git-other-worktree-");
+    const worktreeParent = makeTempDir("pato-git-other-worktree-");
     const otherWorktree = join(worktreeParent, "feature-wt");
     await runGit(["worktree", "add", otherWorktree, featureBranch], repoRoot);
 

@@ -126,7 +126,7 @@ export interface CliDependencies {
   stderr?: (text: string) => void;
   spawnDaemon?: (opts: SpawnDaemonOptions) => number;
   spawnPlanner?: (opts: SpawnPlannerOptions) => number;
-  /** Overrides the git/gh command runner used by `loom pr` (tests inject a fake gh). */
+  /** Overrides the git/gh command runner used by `pato pr` (tests inject a fake gh). */
   prCommandRunner?: PrCommandRunner;
 }
 
@@ -369,7 +369,7 @@ export async function resolvePlanRepoPaths(
     const repoRoot = await getRepoRoot(options.cwd);
     if (repoRoot === null) {
       throw new Error(
-        `Cannot run \`loom plan\`: ${options.cwd} is not inside a git repository`,
+        `Cannot run \`pato plan\`: ${options.cwd} is not inside a git repository`,
       );
     }
     return { default: repoRoot };
@@ -379,7 +379,7 @@ export async function resolvePlanRepoPaths(
     throw new Error(
       options.workspaceName !== undefined
         ? `Workspace "${options.workspaceName}" does not define any repositories and no --repo flags were provided`
-        : "No repositories resolved for loom plan",
+        : "No repositories resolved for pato plan",
     );
   }
 
@@ -413,7 +413,8 @@ export function getRunsRoot(options: { globalConfigPath?: string; runsDir?: stri
   return (
     options.runsDir ??
     resolveRunsDir({
-      globalConfigPath: options.globalConfigPath ?? process.env.LOOM_GLOBAL_CONFIG,
+      globalConfigPath:
+        options.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
     })
   );
 }
@@ -772,7 +773,7 @@ export function formatRunsTable(
   options?: FormatRunsTableOptions,
 ): string {
   if (runs.length === 0) {
-    return "No loom runs found.\n";
+    return "No pato runs found.\n";
   }
 
   const computedShortIds = formatShortIds(runs.map((r) => r.run_id));
@@ -954,7 +955,7 @@ export function formatActiveRunsDashboard(
   for (const row of rows) {
     lines.push(formatRow(row));
   }
-  return `${lines.join("\n")}\n\nRun "loom status <id>" for details.\n`;
+  return `${lines.join("\n")}\n\nRun "pato status <id>" for details.\n`;
 }
 
 export function isPidAlive(pid: number | null): boolean {
@@ -1172,8 +1173,8 @@ export function formatStatusTable(
   if (state.status === "awaiting_approval") {
     lines.push("");
     lines.push("Next steps:");
-    lines.push(`  loom show ${shortId}      View the generated plan`);
-    lines.push(`  loom approve ${shortId}   Approve the plan and start execution`);
+    lines.push(`  pato show ${shortId}      View the generated plan`);
+    lines.push(`  pato approve ${shortId}   Approve the plan and start execution`);
   }
 
   return `${lines.join("\n")}\n`;
@@ -1209,7 +1210,7 @@ export function buildDefaultMergeMessage(
 
 export function getUsageText(): string {
   return [
-    "Usage: loom <command> [options]",
+    "Usage: pato <command> [options]",
     "",
     "<run-id> accepts either a full run ID or a short hash prefix (minimum 4 hex characters,",
     "case-insensitive, e.g. 'a1b2c3d').",
@@ -1261,17 +1262,17 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
     // must already be resolved against the invoking process's cwd.
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     if (opts.runsDir) {
-      childEnv.LOOM_RUNS_DIR = resolve(opts.runsDir);
+      childEnv.PATO_RUNS_DIR = resolve(opts.runsDir);
     }
     if (opts.globalConfigPath) {
-      childEnv.LOOM_GLOBAL_CONFIG = resolve(opts.globalConfigPath);
+      childEnv.PATO_GLOBAL_CONFIG = resolve(opts.globalConfigPath);
     }
     if (opts.gatesConfigPath) {
-      childEnv.LOOM_GATES_CONFIG = resolve(opts.gatesConfigPath);
+      childEnv.PATO_GATES_CONFIG = resolve(opts.gatesConfigPath);
     } else {
-      // Multi-repo runs must let each repo load its own `.loom/gates.yaml`; do not
+      // Multi-repo runs must let each repo load its own `.pato/gates.yaml`; do not
       // leak a parent-provided single-repo gates override into the daemon.
-      delete childEnv.LOOM_GATES_CONFIG;
+      delete childEnv.PATO_GATES_CONFIG;
     }
     const child = spawn(process.execPath, daemonArgs, {
       cwd: opts.repoRoot,
@@ -1313,15 +1314,15 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
     // environment must already be resolved against the invoking process's cwd.
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     if (opts.runsDir) {
-      childEnv.LOOM_RUNS_DIR = resolve(opts.runsDir);
+      childEnv.PATO_RUNS_DIR = resolve(opts.runsDir);
     }
     if (opts.globalConfigPath) {
-      childEnv.LOOM_GLOBAL_CONFIG = resolve(opts.globalConfigPath);
+      childEnv.PATO_GLOBAL_CONFIG = resolve(opts.globalConfigPath);
     }
     if (opts.gatesConfigPath) {
-      childEnv.LOOM_GATES_CONFIG = resolve(opts.gatesConfigPath);
+      childEnv.PATO_GATES_CONFIG = resolve(opts.gatesConfigPath);
     } else {
-      delete childEnv.LOOM_GATES_CONFIG;
+      delete childEnv.PATO_GATES_CONFIG;
     }
     const child = spawn(process.execPath, plannerArgs, {
       cwd: opts.repoRoot,
@@ -1405,7 +1406,7 @@ export function resolveRunByInput(
   if (rawRunId === undefined && options.fallbackToLatest) {
     const latest = findMostRecentRunId(runsRoot);
     if (!latest) {
-      throw new Error(`No loom runs found in ${runsRoot}`);
+      throw new Error(`No pato runs found in ${runsRoot}`);
     }
     runId = latest;
   } else {
@@ -1554,10 +1555,10 @@ function resolveConfigPath(
 /**
  * Loads the base configuration used to start or resume execution of a run.
  *
- * Single-repo runs preserve their existing behavior (repo-local `.loom/gates.yaml`
+ * Single-repo runs preserve their existing behavior (repo-local `.pato/gates.yaml`
  * plus an optional explicit gates config override). Multi-repo runs must start from
  * global + built-in defaults only: the orchestrator resolves each repository's own
- * `.loom/gates.yaml` on top of this base, and loading the primary repo's gates file
+ * `.pato/gates.yaml` on top of this base, and loading the primary repo's gates file
  * here would leak its engine/default/role settings into every other repository.
  */
 function loadRunConfig(options: {
@@ -1585,7 +1586,7 @@ function loadRunConfig(options: {
   return loadConfig({
     repoRoot: options.repoRoot,
     globalConfigPath: options.globalConfigPath,
-    gatesConfigPath: join(options.runDir, ".loom-global-only-gates.yaml"),
+    gatesConfigPath: join(options.runDir, ".pato-global-only-gates.yaml"),
     cliOverrides: options.cliOverrides,
     warn: () => {},
   });
@@ -1626,7 +1627,7 @@ async function handlePlan(
 
   const specParts = [promptArg, specFileContent].filter((part) => part.length > 0);
   if (specParts.length === 0) {
-    throw new Error('Usage: loom plan "<prompt>" [--spec <file>] [--base <branch>]');
+    throw new Error('Usage: pato plan "<prompt>" [--spec <file>] [--base <branch>]');
   }
   const spec = specParts.join("\n\n");
 
@@ -1699,7 +1700,7 @@ async function handlePlan(
     validatedRepos.push({ alias, gitRoot, baseBranch });
   }
   if (validatedRepos.length === 0) {
-    throw new Error("No repositories resolved for loom plan");
+    throw new Error("No repositories resolved for pato plan");
   }
 
   const baseRunId = generateRunId(promptArg || specFileContent);
@@ -1764,7 +1765,7 @@ async function handlePlan(
       const shortId = computeShortIdForRun(runsRoot, runId);
       deps.stdout(`\nRun ID: ${shortId} (${runId})\n`);
       deps.stdout(
-        `Status: awaiting_approval (run \`loom approve ${shortId}\` to start)\n`,
+        `Status: awaiting_approval (run \`pato approve ${shortId}\` to start)\n`,
       );
       return 0;
     } catch (err) {
@@ -1833,7 +1834,7 @@ async function handlePlan(
   deps.stdout(`Status: planning (pid ${pid})\n`);
   deps.stdout(`Logs:   ${planLogPath}\n`);
   deps.stdout(
-    `Check progress with \`loom list\` or \`loom status ${shortId}\`, then view the plan with \`loom show ${shortId}\`.\n`,
+    `Check progress with \`pato list\` or \`pato status ${shortId}\`, then view the plan with \`pato show ${shortId}\`.\n`,
   );
   return 0;
 }
@@ -1847,7 +1848,7 @@ async function handleReplan(
   const rawRunId = args[0];
   const feedback = args.slice(1).join(" ").trim();
   if (!rawRunId || !feedback) {
-    throw new Error('Usage: loom replan <run-id> "<feedback>"');
+    throw new Error('Usage: pato replan <run-id> "<feedback>"');
   }
 
   const { runId, paths, state } = loadRunByInput(rawRunId, deps);
@@ -1956,7 +1957,7 @@ async function handleApprove(
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: loom approve <run-id> [--foreground]");
+    throw new Error("Usage: pato approve <run-id> [--foreground]");
   }
 
   const loaded = loadRunByInput(rawRunId, deps);
@@ -1969,7 +1970,7 @@ async function handleApprove(
   if (state.status !== "awaiting_approval") {
     const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
     throw new Error(
-      `Cannot approve run "${runId}": status is "${state.status}" (expected "awaiting_approval"; use \`loom resume ${shortId}\` to continue an interrupted run)`,
+      `Cannot approve run "${runId}": status is "${state.status}" (expected "awaiting_approval"; use \`pato resume ${shortId}\` to continue an interrupted run)`,
     );
   }
 
@@ -2115,7 +2116,7 @@ async function handleList(
 /**
  * Renders one run's detailed status: the `formatStatusTable` view, or the single-run JSON payload
  * (`{ ...state, repo_root?, repos?, pid_alive, short_id }`) when `json` is set. Shared by the
- * explicit `loom status <run-id>` path and the bare `loom status` single-run views so both print
+ * explicit `pato status <run-id>` path and the bare `pato status` single-run views so both print
  * identical output. `dirName` is the run directory name under `runsRoot`.
  */
 function renderSingleRunStatus(
@@ -2154,11 +2155,11 @@ function renderSingleRunStatus(
 }
 
 /**
- * `loom status [<run-id>] [--all] [--json]`.
+ * `pato status [<run-id>] [--all] [--json]`.
  *
  * With `<run-id>`, shows that run (resolved across all stored runs). Without it, runs are scoped to
  * the current git repo (all repos with `--all` or outside a repo) and shows:
- * - one active run: its detailed view (same as `loom status <run-id>`);
+ * - one active run: its detailed view (same as `pato status <run-id>`);
  * - several active runs: a compact dashboard (or a JSON array with `--json`);
  * - no active runs: the most recent run in scope, with a note in human mode;
  * - no runs in scope: `No runs found.` (or `[]` with `--json`).
@@ -2267,7 +2268,7 @@ export function handleShow(
 ): number {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: loom show <run-id>");
+    throw new Error("Usage: pato show <run-id>");
   }
 
   const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
@@ -2287,7 +2288,7 @@ export function handleShow(
     if (typeof state.plan_log === "string" && state.plan_log.length > 0) {
       lines.push(`Plan Log:  ${state.plan_log}`);
     }
-    lines.push(`Check progress with: loom status ${shortId}`);
+    lines.push(`Check progress with: pato status ${shortId}`);
     deps.stdout(`${lines.join("\n")}\n`);
     return 0;
   }
@@ -2342,7 +2343,7 @@ async function handleResume(
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: loom resume <run-id> [--foreground]");
+    throw new Error("Usage: pato resume <run-id> [--foreground]");
   }
 
   const loaded = loadRunByInput(rawRunId, deps);
@@ -2491,7 +2492,7 @@ async function handleRetry(
   const taskId = args[1];
   if (!rawRunId || !taskId) {
     throw new Error(
-      "Usage: loom retry <run-id> <task-id> [--skip-review] [--foreground]",
+      "Usage: pato retry <run-id> <task-id> [--skip-review] [--foreground]",
     );
   }
 
@@ -2822,12 +2823,12 @@ export function persistMergeMetadata(
       `but the run state could not be updated: ${detail}. The merge was not rolled back.`;
     if (recoveryMarkerSaved) {
       throw new Error(
-        `${landed} Re-run "loom merge ${shortId}" to record the merge metadata without merging again, ` +
+        `${landed} Re-run "pato merge ${shortId}" to record the merge metadata without merging again, ` +
           `or set merged_at and merge_commit in ${paths.statePath}.`,
       );
     }
     throw new Error(
-      `${landed} No recovery marker could be saved, so do not re-run "loom merge" automatically. ` +
+      `${landed} No recovery marker could be saved, so do not re-run "pato merge" automatically. ` +
         `Manually set merged_at to "${metadata.merged_at}" and merge_commit to "${metadata.merge_commit}" ` +
         `in ${paths.statePath}.`,
     );
@@ -2837,7 +2838,7 @@ export function persistMergeMetadata(
 }
 
 /**
- * Describes one repo's PR outcome for the `loom pr` summary, e.g. `created, cross-linked`.
+ * Describes one repo's PR outcome for the `pato pr` summary, e.g. `created, cross-linked`.
  * Cross-link status is reported whenever the engine attempted it, even if this invocation
  * targeted only one repo (a retry can cross-link against PRs recorded by an earlier run).
  */
@@ -2859,14 +2860,14 @@ function shellQuoteArg(value: string): string {
 }
 
 /**
- * Rebuilds the original `loom pr` invocation (same run and options, minus `--dry-run`) so
+ * Rebuilds the original `pato pr` invocation (same run and options, minus `--dry-run`) so
  * a failure summary can tell the user exactly what to rerun.
  */
 function buildPrRerunCommand(
   runId: string,
   options: { draft: boolean; titleOverride: string | undefined; remote: string },
 ): string {
-  const parts = ["loom", "pr", runId];
+  const parts = ["pato", "pr", runId];
   if (options.draft) {
     parts.push("--draft");
   }
@@ -2914,7 +2915,7 @@ function formatPrDryRun(
 }
 
 /**
- * Builds the `loom pr` summary. Returns the text and whether any repo failed, so the caller
+ * Builds the `pato pr` summary. Returns the text and whether any repo failed, so the caller
  * can choose the exit code.
  */
 function formatPrResult(
@@ -2976,7 +2977,7 @@ async function handlePr(
   const rawRunId = args[0];
   if (!rawRunId) {
     throw new Error(
-      "Usage: loom pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
+      "Usage: pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
     );
   }
 
@@ -3009,7 +3010,7 @@ async function handlePr(
   );
   const { repos } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
 
-  // Same target selection as `loom merge`: repos touched by the run's tasks, plus any
+  // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
   // untouched repo that still has a feature branch.
   const touchedAliases = new Set(
     tasksFile.tasks.map((task) => task.repo ?? "default"),
@@ -3067,7 +3068,7 @@ async function handleMerge(
   const rawRunId = args[0];
   if (!rawRunId) {
     throw new Error(
-      "Usage: loom merge <run-id> [--squash] [--message <msg>] [--keep-branch]",
+      "Usage: pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]",
     );
   }
 
@@ -3365,7 +3366,7 @@ async function handleAbort(
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: loom abort <run-id>");
+    throw new Error("Usage: pato abort <run-id>");
   }
 
   const { runId, paths, state } = loadRunByInput(rawRunId, deps);
@@ -3428,7 +3429,7 @@ async function handleAbort(
   // Planning runs record the aborted state before signaling so the terminating
   // planner worker cannot overwrite it with a `planning_failed` transition while
   // shutting down. Other runs keep their current status until cleanup finishes so
-  // a caller cannot observe `aborted` and start a new daemon via `loom resume`
+  // a caller cannot observe `aborted` and start a new daemon via `pato resume`
   // while the old daemon is still alive or its worktrees are being removed.
   const isPlanningRun = state.status === "planning";
   if (isPlanningRun) {
@@ -3647,7 +3648,7 @@ async function handlePlanWorker(
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: loom _plan <run-id>");
+    throw new Error("Usage: pato _plan <run-id>");
   }
 
   const log = (msg: string) => {
@@ -3762,7 +3763,7 @@ async function handleDaemon(
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: loom _daemon <run-id>");
+    throw new Error("Usage: pato _daemon <run-id>");
   }
 
   const { runId, paths } = resolveRunByInput(rawRunId, deps);
@@ -3855,11 +3856,11 @@ export async function runCli(
   const deps = {
     cwd,
     globalConfigPath: resolveConfigPath(
-      overrides.globalConfigPath ?? process.env.LOOM_GLOBAL_CONFIG,
+      overrides.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
       cwd,
     ),
     gatesConfigPath: resolveConfigPath(
-      overrides.gatesConfigPath ?? process.env.LOOM_GATES_CONFIG,
+      overrides.gatesConfigPath ?? process.env.PATO_GATES_CONFIG,
       cwd,
     ),
     runsDir: overrides.runsDir,

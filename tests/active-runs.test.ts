@@ -80,7 +80,7 @@ describe("formatRunProgress", () => {
 
 describe("readRunGoal", () => {
   function runDirWithSpec(content: string | undefined): string {
-    const dir = createTempDir("loom-goal-");
+    const dir = createTempDir("pato-goal-");
     if (content !== undefined) {
       writeFileSync(join(dir, "spec.md"), content);
     }
@@ -88,7 +88,7 @@ describe("readRunGoal", () => {
   }
 
   test("returns '-' when spec.md is missing", () => {
-    expect(readRunGoal(createTempDir("loom-goal-missing-"))).toBe("-");
+    expect(readRunGoal(createTempDir("pato-goal-missing-"))).toBe("-");
   });
 
   test("returns '-' when spec.md is empty or whitespace-only", () => {
@@ -152,7 +152,7 @@ describe("formatActiveRunsDashboard", () => {
     expect(output).toContain("1/3 merged");
     expect(output).toContain("2025-01-02");
     expect(output).toContain("Build beta");
-    expect(output.endsWith('\nRun "loom status <id>" for details.\n')).toBe(true);
+    expect(output.endsWith('\nRun "pato status <id>" for details.\n')).toBe(true);
   });
 
   test("uses the 7-char short IDs from shortIds, then entry.short_id", () => {
@@ -174,7 +174,7 @@ describe("formatActiveRunsDashboard", () => {
       expect(lines[0]!).toContain(column);
     }
     expect(lines[1]).toMatch(/^-+(\s{2}-+)*$/);
-    expect(output.endsWith('\nRun "loom status <id>" for details.\n')).toBe(true);
+    expect(output.endsWith('\nRun "pato status <id>" for details.\n')).toBe(true);
     expect(output).not.toContain("No active runs found.");
   });
 });

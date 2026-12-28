@@ -233,7 +233,7 @@ describe("createInitialState planning stage mapping", () => {
   const tasksFile: TasksFile = {
     run_id: "run-plan",
     base_branch: "main",
-    feature_branch: "loom/run-plan",
+    feature_branch: "pato/run-plan",
     tasks: [
       {
         id: "t1",

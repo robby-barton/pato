@@ -30,9 +30,9 @@ import type {
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
-const originalLoomGlobalConfig = process.env.LOOM_GLOBAL_CONFIG;
-const originalLoomGatesConfig = process.env.LOOM_GATES_CONFIG;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
+const originalPatoGlobalConfig = process.env.PATO_GLOBAL_CONFIG;
+const originalPatoGatesConfig = process.env.PATO_GATES_CONFIG;
 let runsDir = "";
 
 function createTempDir(prefix: string): string {
@@ -45,8 +45,8 @@ async function initGitRepoAt(dir: string, branch = "main"): Promise<string> {
   mkdirSync(dir, { recursive: true });
   const init = await runGit(["init", "-b", branch], dir);
   expect(init.exitCode).toBe(0);
-  await runGit(["config", "user.email", "loom-test@example.com"], dir);
-  await runGit(["config", "user.name", "Loom Test"], dir);
+  await runGit(["config", "user.email", "pato-test@example.com"], dir);
+  await runGit(["config", "user.name", "Pato Test"], dir);
   writeFileSync(join(dir, "README.md"), `# ${branch} repo\n`, "utf-8");
   await runGit(["add", "-A"], dir);
   const commit = await runGit(["commit", "-m", "initial commit"], dir);
@@ -55,7 +55,7 @@ async function initGitRepoAt(dir: string, branch = "main"): Promise<string> {
 }
 
 async function createTempGitRepo(branch = "main"): Promise<string> {
-  return initGitRepoAt(createTempDir("loom-multi-repo-"), branch);
+  return initGitRepoAt(createTempDir("pato-multi-repo-"), branch);
 }
 
 function createIoCapture() {
@@ -154,28 +154,28 @@ function splitTableRow(line: string): string[] {
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-multi-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
-  // Isolate from any host-level loom configuration.
-  process.env.LOOM_GLOBAL_CONFIG = join(runsDir, "global-config.yaml");
-  process.env.LOOM_GATES_CONFIG = join(runsDir, "gates.yaml");
+  runsDir = createTempDir("pato-multi-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
+  // Isolate from any host-level pato configuration.
+  process.env.PATO_GLOBAL_CONFIG = join(runsDir, "global-config.yaml");
+  process.env.PATO_GATES_CONFIG = join(runsDir, "gates.yaml");
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
-  if (originalLoomGlobalConfig === undefined) {
-    delete process.env.LOOM_GLOBAL_CONFIG;
+  if (originalPatoGlobalConfig === undefined) {
+    delete process.env.PATO_GLOBAL_CONFIG;
   } else {
-    process.env.LOOM_GLOBAL_CONFIG = originalLoomGlobalConfig;
+    process.env.PATO_GLOBAL_CONFIG = originalPatoGlobalConfig;
   }
-  if (originalLoomGatesConfig === undefined) {
-    delete process.env.LOOM_GATES_CONFIG;
+  if (originalPatoGatesConfig === undefined) {
+    delete process.env.PATO_GATES_CONFIG;
   } else {
-    process.env.LOOM_GATES_CONFIG = originalLoomGatesConfig;
+    process.env.PATO_GATES_CONFIG = originalPatoGatesConfig;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -183,15 +183,15 @@ afterEach(() => {
   }
 });
 
-describe("workspace resolution in loom plan", () => {
+describe("workspace resolution in pato plan", () => {
   test("plans a workspace from a different cwd using ~ and config-relative paths backed by temp git repos", async () => {
-    const configDir = createTempDir("loom-multi-config-");
+    const configDir = createTempDir("pato-multi-config-");
     const apiRepo = await initGitRepoAt(join(configDir, "repos", "api"), "main");
     const webRepo = await initGitRepoAt(join(configDir, "repos", "web"), "develop");
-    const homeRepoDir = mkdtempSync(join(homedir(), "loom-multi-repo-home-"));
+    const homeRepoDir = mkdtempSync(join(homedir(), "pato-multi-repo-home-"));
     tempDirs.push(homeRepoDir);
     const homeRepo = await initGitRepoAt(homeRepoDir, "release");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
     const configPath = join(configDir, "config.yaml");
     writeWorkspaceConfig(configPath, {
       mixed: {
@@ -258,12 +258,12 @@ describe("workspace resolution in loom plan", () => {
 
   test("fails clearly on an unknown workspace name without reserving a run directory", async () => {
     const repo = await createTempGitRepo("main");
-    const configDir = createTempDir("loom-multi-config-");
+    const configDir = createTempDir("pato-multi-config-");
     const configPath = join(configDir, "config.yaml");
     writeWorkspaceConfig(configPath, {
       alpha: { api: repo },
     });
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerCalls = 0;
     const adapters = createMockPlannerAdapter(() => {
@@ -296,7 +296,7 @@ describe("repo flag parsing and merging", () => {
     const newApiRepo = await createTempGitRepo("develop");
     const webRepo = await createTempGitRepo("main");
     const adminRepo = await createTempGitRepo("main");
-    const configDir = createTempDir("loom-multi-config-");
+    const configDir = createTempDir("pato-multi-config-");
     const configPath = join(configDir, "config.yaml");
     writeWorkspaceConfig(configPath, {
       acme: {
@@ -304,7 +304,7 @@ describe("repo flag parsing and merging", () => {
         web: webRepo,
       },
     });
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerPrompt = "";
     const adapters = createMockPlannerAdapter((opts) => {
@@ -374,7 +374,7 @@ describe("repo flag parsing and merging", () => {
   test("supports standalone repeatable --repo flags with both --repo a=b and --repo=a=b", async () => {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerPrompt = "";
     const adapters = createMockPlannerAdapter((opts) => {
@@ -473,8 +473,8 @@ describe("repo flag parsing and merging", () => {
 
   test("rejects non-git repo directories and leaves no orphan run directory", async () => {
     const validRepo = await createTempGitRepo("main");
-    const nonGitDir = createTempDir("loom-multi-nongit-");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const nonGitDir = createTempDir("pato-multi-nongit-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerCalls = 0;
     const adapters = createMockPlannerAdapter(() => {
@@ -510,7 +510,7 @@ describe("multi-repo plan end-to-end", () => {
   test("resolves per-repo base branches and feat/<run-id> and injects repos into the planner prompt", async () => {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerPrompt = "";
     const adapters = createMockPlannerAdapter((opts) => {
@@ -587,7 +587,7 @@ describe("multi-repo plan end-to-end", () => {
     const webRepo = await createTempGitRepo("develop");
     expect((await runGit(["branch", "release"], apiRepo)).exitCode).toBe(0);
     expect((await runGit(["branch", "release"], webRepo)).exitCode).toBe(0);
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerPrompt = "";
     const adapters = createMockPlannerAdapter((opts) => {
@@ -650,7 +650,7 @@ describe("multi-repo plan end-to-end", () => {
   test("rejects a nonexistent --base branch during pre-flight without reserving a run", async () => {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerCalls = 0;
     const adapters = createMockPlannerAdapter(() => {
@@ -725,7 +725,7 @@ describe("multi-repo plan end-to-end", () => {
   test("fails validation when planner output references an unknown repo alias", async () => {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
 
     let plannerCalls = 0;
     const adapters = createMockPlannerAdapter(() => {
@@ -776,8 +776,8 @@ describe("multi-repo plan end-to-end", () => {
 
   test("aborting a live background _plan worker terminates the detached planner process group", async () => {
     const repo = await createTempGitRepo("main");
-    const elsewhere = createTempDir("loom-multi-abort-plan-cwd-");
-    const fakeBin = createTempDir("loom-fake-pi-bin-");
+    const elsewhere = createTempDir("pato-multi-abort-plan-cwd-");
+    const fakeBin = createTempDir("pato-fake-pi-bin-");
     const fakePiPath = join(fakeBin, "pi");
     const piPidPath = join(fakeBin, "pi.pid");
     const grandchildPidPath = join(fakeBin, "grandchild.pid");
@@ -936,7 +936,7 @@ describe("single-repo backwards compatibility", () => {
       `- \`default\`: path=\`${repoRoot}\`, base_branch=\`main\`, feature_branch=\`${featureBranch}\``,
     );
 
-    const outside = createTempDir("loom-multi-outside-");
+    const outside = createTempDir("pato-multi-outside-");
 
     const listIo = createIoCapture();
     const listCode = await runCli(["list"], {
@@ -1014,7 +1014,7 @@ describe("single-repo backwards compatibility", () => {
   test("legacy runs with only repo_root work in list, list --here, and status", async () => {
     const repoCurrent = await createTempGitRepo("main");
     const repoOther = await createTempGitRepo("main");
-    const outside = createTempDir("loom-multi-outside-");
+    const outside = createTempDir("pato-multi-outside-");
     const runId = "legacy-run-1";
     const startedAt = "2026-12-28T01:02:03.000Z";
     const runDir = join(runsDir, runId);
@@ -1126,7 +1126,7 @@ describe("single-repo backwards compatibility", () => {
         stderr: hereOtherIo.stderr,
       }),
     ).toBe(0);
-    expect(hereOtherIo.getOut()).toBe("No loom runs found.\n");
+    expect(hereOtherIo.getOut()).toBe("No pato runs found.\n");
 
     const statusIo = createIoCapture();
     expect(
@@ -1159,7 +1159,7 @@ describe("single-repo backwards compatibility", () => {
   });
 });
 
-describe("multi-repo loom list and loom status", () => {
+describe("multi-repo pato list and pato status", () => {
   async function planMultiRepoRun(): Promise<{
     runId: string;
     startedAt: string;
@@ -1169,7 +1169,7 @@ describe("multi-repo loom list and loom status", () => {
   }> {
     const apiRepo = await createTempGitRepo("main");
     const webRepo = await createTempGitRepo("develop");
-    const elsewhere = createTempDir("loom-multi-elsewhere-");
+    const elsewhere = createTempDir("pato-multi-elsewhere-");
     const adapters = createMockPlannerAdapter(() =>
       plannerResult([
         { id: "t1", title: "API task", repo: "api" },
@@ -1219,11 +1219,11 @@ describe("multi-repo loom list and loom status", () => {
     };
   }
 
-  test("loom list shows repo aliases, --json includes repos, and --here matches any repo in repos", async () => {
+  test("pato list shows repo aliases, --json includes repos, and --here matches any repo in repos", async () => {
     const { runId, startedAt, apiRepo, webRepo, expectedRepos } =
       await planMultiRepoRun();
     const unrelatedRepo = await createTempGitRepo("main");
-    const outside = createTempDir("loom-multi-outside-");
+    const outside = createTempDir("pato-multi-outside-");
 
     const listIo = createIoCapture();
     expect(
@@ -1289,13 +1289,13 @@ describe("multi-repo loom list and loom status", () => {
         stderr: unrelatedIo.stderr,
       }),
     ).toBe(0);
-    expect(unrelatedIo.getOut()).toBe("No loom runs found.\n");
+    expect(unrelatedIo.getOut()).toBe("No pato runs found.\n");
     expect(unrelatedIo.getOut()).not.toContain(runId);
   });
 
-  test("loom status renders all repos, an aligned REPO column, and repos in --json", async () => {
+  test("pato status renders all repos, an aligned REPO column, and repos in --json", async () => {
     const { runId, apiRepo, webRepo, expectedRepos } = await planMultiRepoRun();
-    const outside = createTempDir("loom-multi-outside-");
+    const outside = createTempDir("pato-multi-outside-");
 
     const statusIo = createIoCapture();
     const statusCode = await runCli(["status", runId], {

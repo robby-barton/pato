@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 
-export const LOOM_SUBCOMMANDS = [
+export const PATO_SUBCOMMANDS = [
   "plan",
   "replan",
   "approve",
@@ -10,9 +10,9 @@ export const LOOM_SUBCOMMANDS = [
   "abort",
 ] as const;
 
-export type LoomSubcommand = (typeof LOOM_SUBCOMMANDS)[number];
+export type PatoSubcommand = (typeof PATO_SUBCOMMANDS)[number];
 
-const ALLOWED_SUBCOMMANDS = new Set<string>(LOOM_SUBCOMMANDS);
+const ALLOWED_SUBCOMMANDS = new Set<string>(PATO_SUBCOMMANDS);
 
 export interface PiAutocompleteItem {
   value: string;
@@ -128,13 +128,13 @@ export function splitShellArgs(input: string): string[] {
   return args;
 }
 
-export interface LoomExecResult {
+export interface PatoExecResult {
   ok: boolean;
   output: string;
   exitCode: number;
 }
 
-export interface ExecuteLoomOptions {
+export interface ExecutePatoOptions {
   cwd?: string;
   executable?: string;
   execSyncFn?: (
@@ -145,13 +145,13 @@ export interface ExecuteLoomOptions {
 }
 
 /**
- * Invokes the `loom` CLI synchronously and returns stdout or formatted stderr.
+ * Invokes the `pato` CLI synchronously and returns stdout or formatted stderr.
  */
-export function executeLoomCommand(
+export function executePatoCommand(
   args: string[],
-  options: ExecuteLoomOptions = {},
-): LoomExecResult {
-  const executable = options.executable ?? "loom";
+  options: ExecutePatoOptions = {},
+): PatoExecResult {
+  const executable = options.executable ?? "pato";
   const cwd = options.cwd ?? process.cwd();
   const runExec =
     options.execSyncFn ??
@@ -166,7 +166,7 @@ export function executeLoomCommand(
     const trimmed = stdout.trimEnd();
     return {
       ok: true,
-      output: trimmed.length > 0 ? trimmed : "(loom completed with no output)",
+      output: trimmed.length > 0 ? trimmed : "(pato completed with no output)",
       exitCode: 0,
     };
   } catch (err: unknown) {
@@ -194,7 +194,7 @@ export function executeLoomCommand(
     const subcommand = args[0] ? ` ${args[0]}` : "";
     return {
       ok: false,
-      output: `loom${subcommand} failed (exit ${exitCode}):\n${detail}`,
+      output: `pato${subcommand} failed (exit ${exitCode}):\n${detail}`,
       exitCode,
     };
   }
@@ -202,16 +202,16 @@ export function executeLoomCommand(
 
 function getSlashCommandUsage(): string {
   return [
-    "Usage: /loom <subcommand> [args...]",
-    `Subcommands: ${LOOM_SUBCOMMANDS.join(", ")}`,
+    "Usage: /pato <subcommand> [args...]",
+    `Subcommands: ${PATO_SUBCOMMANDS.join(", ")}`,
     'Examples:',
-    '  /loom plan "Add OAuth login" --base main',
-    '  /loom replan <run-id> "Split t1 into two tasks"',
-    "  /loom approve <run-id>",
-    "  /loom status [<run-id>]",
-    "  /loom list",
-    "  /loom resume <run-id>",
-    "  /loom abort <run-id>",
+    '  /pato plan "Add OAuth login" --base main',
+    '  /pato replan <run-id> "Split t1 into two tasks"',
+    "  /pato approve <run-id>",
+    "  /pato status [<run-id>]",
+    "  /pato list",
+    "  /pato resume <run-id>",
+    "  /pato abort <run-id>",
   ].join("\n");
 }
 
@@ -225,7 +225,7 @@ function emitOutput(
   if (typeof pi.sendMessage === "function") {
     pi.sendMessage(
       {
-        customType: "loom",
+        customType: "pato",
         content,
         display: true,
         details,
@@ -238,18 +238,18 @@ function emitOutput(
 }
 
 /**
- * Thin Pi extension registering `/loom` to forward subcommands to the `loom` CLI.
+ * Thin Pi extension registering `/pato` to forward subcommands to the `pato` CLI.
  */
-export default function loomExtension(pi: PiExtensionAPI): void {
-  pi.registerCommand("loom", {
+export default function patoExtension(pi: PiExtensionAPI): void {
+  pi.registerCommand("pato", {
     description:
-      "Run Loom multi-agent orchestrator commands (plan, replan, approve, status, list, resume, abort)",
+      "Run Pato (Parallel Agent Task Orchestrator) commands (plan, replan, approve, status, list, resume, abort)",
     getArgumentCompletions: (prefix: string): PiAutocompleteItem[] | null => {
       const trimmed = prefix.trimStart();
       if (trimmed.includes(" ")) {
         return null;
       }
-      const matches = LOOM_SUBCOMMANDS.filter((cmd) => cmd.startsWith(trimmed)).map(
+      const matches = PATO_SUBCOMMANDS.filter((cmd) => cmd.startsWith(trimmed)).map(
         (cmd) => ({ value: cmd, label: cmd }),
       );
       return matches.length > 0 ? matches : null;
@@ -267,14 +267,14 @@ export default function loomExtension(pi: PiExtensionAPI): void {
         emitOutput(
           pi,
           ctx,
-          `Unknown /loom subcommand "${subcommand}".\n\n${getSlashCommandUsage()}`,
+          `Unknown /pato subcommand "${subcommand}".\n\n${getSlashCommandUsage()}`,
           false,
           { args: parsedArgs, exitCode: 1 },
         );
         return;
       }
 
-      const result = executeLoomCommand(parsedArgs, {
+      const result = executePatoCommand(parsedArgs, {
         cwd: ctx.cwd ?? process.cwd(),
       });
 

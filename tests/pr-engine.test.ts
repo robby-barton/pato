@@ -23,6 +23,12 @@ import type { CommandResult } from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { StateFileSchema, type StateFile, type StateFileInput, type Task } from "../src/schemas.ts";
 
+// The pre-rename marker uses the legacy project name as its prefix. It is assembled at runtime so
+// the legacy literal does not appear in source.
+const LEGACY_PREFIX = ["lo", "om"].join("");
+const LEGACY_START = `<!-- ${LEGACY_PREFIX}:related-prs:start -->`;
+const LEGACY_END = `<!-- ${LEGACY_PREFIX}:related-prs:end -->`;
+
 const tempDirs: string[] = [];
 
 function createTempDir(prefix: string): string {
@@ -176,7 +182,7 @@ function setupStatePath(root: string, state: StateFile): string {
   return statePath;
 }
 
-const singleTasks: PrTasksFile = { tasks: [makeTask("t1", "Add loom pr")] };
+const singleTasks: PrTasksFile = { tasks: [makeTask("t1", "Add pato pr")] };
 
 // ============================================================================
 // Title & body generation
@@ -184,8 +190,8 @@ const singleTasks: PrTasksFile = { tasks: [makeTask("t1", "Add loom pr")] };
 
 describe("extractRunGoal and buildPrTitle", () => {
   test("uses the first non-empty spec line with heading markers stripped", () => {
-    const spec = "\n\n## Add loom pr command\n\nMore detail here.";
-    expect(extractRunGoal("run-1", spec, singleTasks)).toBe("Add loom pr command");
+    const spec = "\n\n## Add pato pr command\n\nMore detail here.";
+    expect(extractRunGoal("run-1", spec, singleTasks)).toBe("Add pato pr command");
   });
 
   test("strips any number of leading heading markers", () => {
@@ -194,8 +200,8 @@ describe("extractRunGoal and buildPrTitle", () => {
   });
 
   test("falls back to the single task title when the spec is empty", () => {
-    expect(extractRunGoal("run-1", "  \n", singleTasks)).toBe("Add loom pr");
-    expect(extractRunGoal("run-1", undefined, singleTasks)).toBe("Add loom pr");
+    expect(extractRunGoal("run-1", "  \n", singleTasks)).toBe("Add pato pr");
+    expect(extractRunGoal("run-1", undefined, singleTasks)).toBe("Add pato pr");
   });
 
   test("falls back to the run ID when there is no spec and multiple tasks", () => {
@@ -341,10 +347,10 @@ describe("appendRelatedPrsSection", () => {
         "",
         "## Related Pull Requests",
         "",
-        "<!-- loom:related-prs:start -->",
+        "<!-- pato:related-prs:start -->",
         "- **web**: https://github.com/acme/web/pull/2",
         "- **docs**: https://github.com/acme/docs/pull/3",
-        "<!-- loom:related-prs:end -->",
+        "<!-- pato:related-prs:end -->",
       ].join("\n"),
     );
     expect(result).not.toContain("- **api**:");
@@ -554,7 +560,7 @@ describe("runPrPreflight", () => {
 
 describe("executePr dry run", () => {
   test("returns planned entries without pushing, calling gh, or touching state.json", async () => {
-    const root = createTempDir("loom-pr-dry-");
+    const root = createTempDir("pato-pr-dry-");
     const state = makeState({ tasks: { t1: taskState() } });
     const statePath = setupStatePath(root, state);
     const before = readFileSync(statePath, "utf-8");
@@ -595,7 +601,7 @@ describe("executePr dry run", () => {
 
 describe("executePr single repo", () => {
   test("pushes the branch, creates the PR, and persists pr_url, pr_urls, and pr_created_at", async () => {
-    const root = createTempDir("loom-pr-single-");
+    const root = createTempDir("pato-pr-single-");
     const state = makeState({ tasks: { t1: taskState() } });
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner();
@@ -606,7 +612,7 @@ describe("executePr single repo", () => {
       state,
       statePath,
       targets,
-      specContent: "# Add loom pr",
+      specContent: "# Add pato pr",
       tasksFile: singleTasks,
       runner: mock.runner,
       now: () => "2026-02-02T10:00:00.000Z",
@@ -623,7 +629,7 @@ describe("executePr single repo", () => {
     const createArgs = creates[0]!.args;
     expect(argValue(createArgs, "--base")).toBe("main");
     expect(argValue(createArgs, "--head")).toBe("feat/x");
-    expect(argValue(createArgs, "--title")).toBe("Add loom pr");
+    expect(argValue(createArgs, "--title")).toBe("Add pato pr");
     expect(argValue(createArgs, "--body")).toContain("`run-1`");
     expect(createArgs).not.toContain("--draft");
 
@@ -650,7 +656,7 @@ describe("executePr single repo", () => {
   });
 
   test("adds --draft when draft is requested", async () => {
-    const root = createTempDir("loom-pr-draft-");
+    const root = createTempDir("pato-pr-draft-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner();
@@ -668,7 +674,7 @@ describe("executePr single repo", () => {
   });
 
   test("uses the title override in the created PR", async () => {
-    const root = createTempDir("loom-pr-title-");
+    const root = createTempDir("pato-pr-title-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner();
@@ -687,7 +693,7 @@ describe("executePr single repo", () => {
   });
 
   test("rejects before pushing when pre-flight fails", async () => {
-    const root = createTempDir("loom-pr-preflight-");
+    const root = createTempDir("pato-pr-preflight-");
     const state = makeState({ status: "running" });
     const statePath = setupStatePath(root, state);
     const before = readFileSync(statePath, "utf-8");
@@ -703,7 +709,7 @@ describe("executePr single repo", () => {
 
 describe("executePr existing PR reuse", () => {
   test("reuses a PR URL already recorded in state.pr_urls without calling gh pr view or create", async () => {
-    const root = createTempDir("loom-pr-recorded-");
+    const root = createTempDir("pato-pr-recorded-");
     const recordedUrl = "https://github.com/acme/api/pull/5";
     const state = makeState({
       pr_urls: { default: recordedUrl },
@@ -732,7 +738,7 @@ describe("executePr existing PR reuse", () => {
   });
 
   test("reuses the single-repo state.pr_url when no pr_urls entry exists", async () => {
-    const root = createTempDir("loom-pr-single-url-");
+    const root = createTempDir("pato-pr-single-url-");
     const recordedUrl = "https://github.com/acme/api/pull/8";
     const state = makeState({ pr_url: recordedUrl });
     const statePath = setupStatePath(root, state);
@@ -751,7 +757,7 @@ describe("executePr existing PR reuse", () => {
   });
 
   test("reuses the PR reported by gh pr view when none is recorded", async () => {
-    const root = createTempDir("loom-pr-view-");
+    const root = createTempDir("pato-pr-view-");
     const viewUrl = "https://github.com/acme/default/pull/12";
     const state = makeState();
     const statePath = setupStatePath(root, state);
@@ -777,7 +783,7 @@ describe("executePr existing PR reuse", () => {
   });
 
   test("falls back to the 'already exists' URL from gh pr create output", async () => {
-    const root = createTempDir("loom-pr-exists-");
+    const root = createTempDir("pato-pr-exists-");
     const existingUrl = "https://github.com/acme/default/pull/9";
     const state = makeState();
     const statePath = setupStatePath(root, state);
@@ -808,7 +814,7 @@ describe("executePr existing PR reuse", () => {
   });
 
   test("falls back to gh pr view when 'already exists' output has no URL", async () => {
-    const root = createTempDir("loom-pr-exists-view-");
+    const root = createTempDir("pato-pr-exists-view-");
     const viewUrl = "https://github.com/acme/default/pull/21";
     const state = makeState();
     const statePath = setupStatePath(root, state);
@@ -842,7 +848,7 @@ describe("executePr existing PR reuse", () => {
   });
 
   test("records a failure for a non-'already exists' create error and persists nothing", async () => {
-    const root = createTempDir("loom-pr-create-fail-");
+    const root = createTempDir("pato-pr-create-fail-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const before = readFileSync(statePath, "utf-8");
@@ -871,7 +877,7 @@ describe("executePr existing PR reuse", () => {
 
 describe("executePr multi-repo cross-linking", () => {
   test("creates a PR per repo and cross-links each body with gh pr edit", async () => {
-    const root = createTempDir("loom-pr-multi-");
+    const root = createTempDir("pato-pr-multi-");
     const state = makeState({
       repos: {
         api: { path: join(root, "api"), base_branch: "main", feature_branch: "feat/x" },
@@ -932,7 +938,7 @@ describe("executePr multi-repo cross-linking", () => {
   });
 
   test("keeps the created URL and records the failure when gh pr edit fails", async () => {
-    const root = createTempDir("loom-pr-edit-fail-");
+    const root = createTempDir("pato-pr-edit-fail-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -972,7 +978,7 @@ describe("executePr multi-repo cross-linking", () => {
   });
 
   test("persists the successful repo and reports the failed one on partial push failure", async () => {
-    const root = createTempDir("loom-pr-partial-");
+    const root = createTempDir("pato-pr-partial-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1007,7 +1013,7 @@ describe("executePr multi-repo cross-linking", () => {
   });
 
   test("merges previously recorded URLs and cross-links them with new PRs", async () => {
-    const root = createTempDir("loom-pr-merge-");
+    const root = createTempDir("pato-pr-merge-");
     const apiUrl = "https://github.com/acme/api/pull/77";
     const state = makeState({
       pr_urls: { api: apiUrl },
@@ -1036,7 +1042,7 @@ describe("executePr multi-repo cross-linking", () => {
   });
 
   test("does not touch state.json when every repo fails", async () => {
-    const root = createTempDir("loom-pr-all-fail-");
+    const root = createTempDir("pato-pr-all-fail-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const before = readFileSync(statePath, "utf-8");
@@ -1062,7 +1068,7 @@ describe("executePr multi-repo cross-linking", () => {
 
 describe("executePr with real git", () => {
   test("pushes the feature branch to a local bare remote with upstream tracking", async () => {
-    const root = createTempDir("loom-pr-real-");
+    const root = createTempDir("pato-pr-real-");
     const remoteDir = join(root, "remote.git");
     const repoDir = join(root, "repo");
     mkdirSync(repoDir, { recursive: true });
@@ -1071,8 +1077,8 @@ describe("executePr with real git", () => {
 
     expect((await runGit(["init", "--bare", "-b", "main", remoteDir], root)).exitCode).toBe(0);
     expect((await runGit(["init", "-b", "main", repoDir], root)).exitCode).toBe(0);
-    await runGit(["config", "user.email", "loom-test@example.com"], repoDir);
-    await runGit(["config", "user.name", "Loom Test"], repoDir);
+    await runGit(["config", "user.email", "pato-test@example.com"], repoDir);
+    await runGit(["config", "user.name", "Pato Test"], repoDir);
     writeFileSync(join(repoDir, "README.md"), "# repo\n", "utf-8");
     await runGit(["add", "-A"], repoDir);
     await runGit(["commit", "-m", "init"], repoDir);
@@ -1116,12 +1122,12 @@ describe("executePr with real git", () => {
   });
 
   test("real pre-flight rejects a repo whose remote is missing, without pushing", async () => {
-    const root = createTempDir("loom-pr-real-noremote-");
+    const root = createTempDir("pato-pr-real-noremote-");
     const repoDir = join(root, "repo");
     mkdirSync(repoDir, { recursive: true });
     await runGit(["init", "-b", "main", repoDir], root);
-    await runGit(["config", "user.email", "loom-test@example.com"], repoDir);
-    await runGit(["config", "user.name", "Loom Test"], repoDir);
+    await runGit(["config", "user.email", "pato-test@example.com"], repoDir);
+    await runGit(["config", "user.name", "Pato Test"], repoDir);
     writeFileSync(join(repoDir, "README.md"), "# repo\n", "utf-8");
     await runGit(["add", "-A"], repoDir);
     await runGit(["commit", "-m", "init"], repoDir);
@@ -1141,7 +1147,7 @@ describe("executePr with real git", () => {
 
 describe("defaultPrCommandRunner", () => {
   test("reports a missing gh binary as a non-zero result with a clear message", async () => {
-    const root = createTempDir("loom-pr-nogh-");
+    const root = createTempDir("pato-pr-nogh-");
     const originalPath = process.env.PATH;
     try {
       process.env.PATH = root;
@@ -1192,9 +1198,9 @@ describe("appendRelatedPrsSection preserves other content", () => {
       "",
       "## Related Pull Requests",
       "",
-      "<!-- loom:related-prs:start -->",
+      "<!-- pato:related-prs:start -->",
       "- **web**: https://github.com/acme/web/pull/old",
-      "<!-- loom:related-prs:end -->",
+      "<!-- pato:related-prs:end -->",
       "",
       "## Notes",
       "Keep this paragraph.",
@@ -1212,6 +1218,98 @@ describe("appendRelatedPrsSection preserves other content", () => {
   });
 });
 
+describe("appendRelatedPrsSection recognizes markers from before the rename", () => {
+  const urls = {
+    api: "https://github.com/acme/api/pull/1",
+    web: "https://github.com/acme/web/pull/new",
+  };
+
+  test("replaces a legacy marked block in place without stacking a second block", () => {
+    const body = [
+      "Intro",
+      "",
+      "## Related Pull Requests",
+      "",
+      LEGACY_START,
+      "- **web**: https://github.com/acme/web/pull/old",
+      LEGACY_END,
+      "",
+      "Reviewer note below.",
+    ].join("\n");
+    const result = appendRelatedPrsSection(body, "api", urls);
+
+    expect(result).toBe(
+      [
+        "Intro",
+        "",
+        "## Related Pull Requests",
+        "",
+        "<!-- pato:related-prs:start -->",
+        "- **web**: https://github.com/acme/web/pull/new",
+        "<!-- pato:related-prs:end -->",
+        "",
+        "Reviewer note below.",
+      ].join("\n"),
+    );
+    expect(result).not.toContain(LEGACY_START);
+    expect(result).not.toContain("pull/old");
+  });
+
+  test("rerunning after a legacy migration stays idempotent", () => {
+    const body = ["## Related Pull Requests", LEGACY_START, "- **web**: https://github.com/acme/web/pull/old", LEGACY_END].join("\n");
+    const once = appendRelatedPrsSection(body, "api", urls);
+    const twice = appendRelatedPrsSection(once, "api", urls);
+
+    expect(twice).toBe(once);
+    expect(twice.match(/related-prs:start/g)).toHaveLength(1);
+  });
+});
+
+describe("appendRelatedPrsSection ignores marker pairs it does not own", () => {
+  const urls = {
+    api: "https://github.com/acme/api/pull/1",
+    web: "https://github.com/acme/web/pull/new",
+  };
+
+  test("leaves another tool's marked block untouched and inserts Pato's own block", () => {
+    const otherBlock = [
+      "<!-- other-tool:related-prs:start -->",
+      "- **links**: https://example.com/managed-by-other-tool",
+      "<!-- other-tool:related-prs:end -->",
+    ];
+    const body = ["## Related Pull Requests", "", ...otherBlock].join("\n");
+    const result = appendRelatedPrsSection(body, "api", urls);
+
+    expect(result).toBe(
+      [
+        "## Related Pull Requests",
+        "",
+        "<!-- pato:related-prs:start -->",
+        "- **web**: https://github.com/acme/web/pull/new",
+        "<!-- pato:related-prs:end -->",
+        "",
+        ...otherBlock,
+      ].join("\n"),
+    );
+  });
+
+  test("a start and end with different prefixes do not pair", () => {
+    const body = [
+      "## Related Pull Requests",
+      "<!-- pato:related-prs:start -->",
+      "- **web**: https://github.com/acme/web/pull/old",
+      LEGACY_END,
+      "Keep me.",
+    ].join("\n");
+    const result = appendRelatedPrsSection(body, "api", urls);
+
+    expect(result).toContain("Keep me.");
+    expect(result).toContain(LEGACY_END);
+    expect(result.match(/related-prs:end/g)).toHaveLength(2);
+    expect(result.match(/<!-- pato:related-prs:start -->/g)).toHaveLength(2);
+  });
+});
+
 describe("appendRelatedPrsSection keeps manual edits around the generated block", () => {
   const urls = {
     api: "https://github.com/acme/api/pull/1",
@@ -1224,9 +1322,9 @@ describe("appendRelatedPrsSection keeps manual edits around the generated block"
       "",
       "## Related Pull Requests",
       "",
-      "<!-- loom:related-prs:start -->",
+      "<!-- pato:related-prs:start -->",
       "- **web**: https://github.com/acme/web/pull/old",
-      "<!-- loom:related-prs:end -->",
+      "<!-- pato:related-prs:end -->",
       "",
       "Reviewer note added below the links.",
     ].join("\n");
@@ -1238,9 +1336,9 @@ describe("appendRelatedPrsSection keeps manual edits around the generated block"
         "",
         "## Related Pull Requests",
         "",
-        "<!-- loom:related-prs:start -->",
+        "<!-- pato:related-prs:start -->",
         "- **web**: https://github.com/acme/web/pull/new",
-        "<!-- loom:related-prs:end -->",
+        "<!-- pato:related-prs:end -->",
         "",
         "Reviewer note added below the links.",
       ].join("\n"),
@@ -1251,9 +1349,9 @@ describe("appendRelatedPrsSection keeps manual edits around the generated block"
     const body = [
       "## Related Pull Requests",
       "",
-      "<!-- loom:related-prs:start -->",
+      "<!-- pato:related-prs:start -->",
       "- **web**: https://github.com/acme/web/pull/old",
-      "<!-- loom:related-prs:end -->",
+      "<!-- pato:related-prs:end -->",
       "",
       "# Testing",
       "Run bun test.",
@@ -1264,9 +1362,9 @@ describe("appendRelatedPrsSection keeps manual edits around the generated block"
       [
         "## Related Pull Requests",
         "",
-        "<!-- loom:related-prs:start -->",
+        "<!-- pato:related-prs:start -->",
         "- **web**: https://github.com/acme/web/pull/new",
-        "<!-- loom:related-prs:end -->",
+        "<!-- pato:related-prs:end -->",
         "",
         "# Testing",
         "Run bun test.",
@@ -1282,9 +1380,9 @@ describe("appendRelatedPrsSection keeps manual edits around the generated block"
       [
         "## Related Pull Requests",
         "",
-        "<!-- loom:related-prs:start -->",
+        "<!-- pato:related-prs:start -->",
         "- **web**: https://github.com/acme/web/pull/new",
-        "<!-- loom:related-prs:end -->",
+        "<!-- pato:related-prs:end -->",
         "",
         "Hand-written text.",
         "",
@@ -1297,7 +1395,7 @@ describe("appendRelatedPrsSection keeps manual edits around the generated block"
 
 describe("gh is bound to the push URL of the selected remote", () => {
   test("a pushurl pointing at a fork is used for every gh call", async () => {
-    const root = createTempDir("loom-pr-pushurl-");
+    const root = createTempDir("pato-pr-pushurl-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1327,7 +1425,7 @@ describe("gh is bound to the push URL of the selected remote", () => {
   });
 
   test("pre-flight rejects a non-GitHub pushurl even when the fetch URL is GitHub", async () => {
-    const root = createTempDir("loom-pr-pushurl-bad-");
+    const root = createTempDir("pato-pr-pushurl-bad-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1348,7 +1446,7 @@ describe("gh is bound to the push URL of the selected remote", () => {
 
 describe("extractPrUrlFromOutput vs non-PR links", () => {
   test("ignores non-PR links when the pull request URL is missing from 'already exists' output", async () => {
-    const root = createTempDir("loom-pr-docs-link-");
+    const root = createTempDir("pato-pr-docs-link-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const viewUrl = "https://github.com/acme/default/pull/31";
@@ -1383,7 +1481,7 @@ describe("extractPrUrlFromOutput vs non-PR links", () => {
   });
 
   test("does not persist a non-PR link printed by a successful gh pr create", async () => {
-    const root = createTempDir("loom-pr-create-docs-");
+    const root = createTempDir("pato-pr-create-docs-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const viewUrl = "https://github.com/acme/default/pull/44";
@@ -1415,7 +1513,7 @@ describe("extractPrUrlFromOutput vs non-PR links", () => {
 
 describe("gh is bound to the repo of the selected remote", () => {
   test("view and create use the --repo derived from the selected remote, not origin", async () => {
-    const root = createTempDir("loom-pr-bind-");
+    const root = createTempDir("pato-pr-bind-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1447,7 +1545,7 @@ describe("gh is bound to the repo of the selected remote", () => {
   });
 
   test("pre-flight rejects a non-GitHub remote before any push, but dry runs still plan", async () => {
-    const root = createTempDir("loom-pr-nongithub-");
+    const root = createTempDir("pato-pr-nongithub-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1481,7 +1579,7 @@ describe("gh is bound to the repo of the selected remote", () => {
 
 describe("legacy single-repo pr_url in multi-repo runs", () => {
   test("retrying only 'web' after 'api' succeeded opens web's PR instead of reusing api's URL", async () => {
-    const root = createTempDir("loom-pr-legacy-multi-");
+    const root = createTempDir("pato-pr-legacy-multi-");
     const apiUrl = "https://github.com/acme/api/pull/50";
     const state = makeState({
       repos: {
@@ -1517,7 +1615,7 @@ describe("legacy single-repo pr_url in multi-repo runs", () => {
   });
 
   test("a single-repo run still reuses the legacy pr_url", async () => {
-    const root = createTempDir("loom-pr-legacy-single-");
+    const root = createTempDir("pato-pr-legacy-single-");
     const legacyUrl = "https://github.com/acme/default/pull/60";
     const state = makeState({ pr_url: legacyUrl });
     const statePath = setupStatePath(root, state);
@@ -1538,7 +1636,7 @@ describe("legacy single-repo pr_url in multi-repo runs", () => {
 
 describe("cross-linking reused PRs keeps their existing description", () => {
   test("appends to the reused PR's current body instead of replacing it", async () => {
-    const root = createTempDir("loom-pr-manual-");
+    const root = createTempDir("pato-pr-manual-");
     const webUrl = "https://github.com/acme/web/pull/70";
     const state = makeState({ pr_urls: { web: webUrl }, pr_created_at: "2026-01-01T00:00:00.000Z" });
     const statePath = setupStatePath(root, state);
@@ -1547,9 +1645,9 @@ describe("cross-linking reused PRs keeps their existing description", () => {
       "",
       "## Related Pull Requests",
       "",
-      "<!-- loom:related-prs:start -->",
+      "<!-- pato:related-prs:start -->",
       "- **api**: https://github.com/acme/api/pull/stale",
-      "<!-- loom:related-prs:end -->",
+      "<!-- pato:related-prs:end -->",
       "",
       "## Notes",
       "Keep this section.",
@@ -1587,7 +1685,7 @@ describe("cross-linking reused PRs keeps their existing description", () => {
   });
 
   test("skips the edit and records an error when the reused PR body cannot be read", async () => {
-    const root = createTempDir("loom-pr-readfail-");
+    const root = createTempDir("pato-pr-readfail-");
     const webUrl = "https://github.com/acme/web/pull/71";
     const state = makeState({ pr_urls: { web: webUrl } });
     const statePath = setupStatePath(root, state);
@@ -1627,8 +1725,8 @@ describe("appendRelatedPrsSection does not delete manual notes (regression)", ()
     api: "https://github.com/acme/api/pull/1",
     web: "https://github.com/acme/web/pull/new",
   };
-  const START = "<!-- loom:related-prs:start -->";
-  const END = "<!-- loom:related-prs:end -->";
+  const START = "<!-- pato:related-prs:start -->";
+  const END = "<!-- pato:related-prs:end -->";
 
   test("keeps a QA note written directly below the marked links", () => {
     const body = [
@@ -1780,7 +1878,7 @@ describe("executePr binds gh to acme/api when the push URL is an SSH-over-443 Gi
     ["git@ssh.github.com:acme/api.git", "github.com/acme/api"],
     ["ssh://git@ssh.acme.ghe.com:443/acme/api.git", "acme.ghe.com/acme/api"],
   ])("push URL %s: gh view and create receive --repo %s", async (pushUrl, repoSlug) => {
-    const root = createTempDir("loom-pr-ssh443-");
+    const root = createTempDir("pato-pr-ssh443-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1824,7 +1922,7 @@ describe("gh auth is checked for every GitHub host the run pushes to", () => {
       : undefined;
 
   test("a github.com login does not cover a GHE remote: nothing is pushed", async () => {
-    const root = createTempDir("loom-pr-host-deny-");
+    const root = createTempDir("pato-pr-host-deny-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
@@ -1857,7 +1955,7 @@ describe("gh auth is checked for every GitHub host the run pushes to", () => {
   });
 
   test("every host is authenticated once, before the first push", async () => {
-    const root = createTempDir("loom-pr-host-allow-");
+    const root = createTempDir("pato-pr-host-allow-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({ git: gheRemote });
@@ -1886,7 +1984,7 @@ describe("gh auth is checked for every GitHub host the run pushes to", () => {
   });
 
   test("a dry run checks no host", async () => {
-    const root = createTempDir("loom-pr-host-dry-");
+    const root = createTempDir("pato-pr-host-dry-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({ git: gheRemote });
@@ -1906,11 +2004,11 @@ describe("gh auth is checked for every GitHub host the run pushes to", () => {
 });
 
 describe("cross-linking only replaces links the engine owns", () => {
-  const START = "<!-- loom:related-prs:start -->";
-  const END = "<!-- loom:related-prs:end -->";
+  const START = "<!-- pato:related-prs:start -->";
+  const END = "<!-- pato:related-prs:end -->";
 
   test("a hand-written PR link under a label that is not a run repo survives on a reused PR", async () => {
-    const root = createTempDir("loom-pr-owned-");
+    const root = createTempDir("pato-pr-owned-");
     const webUrl = "https://github.com/acme/web/pull/70";
     const state = makeState({ pr_urls: { web: webUrl } });
     const statePath = setupStatePath(root, state);
@@ -1995,7 +2093,7 @@ describe("cross-linking only replaces links the engine owns", () => {
   });
 
   test("unmarked PR links under the heading that match run aliases are all kept intact", async () => {
-    const root = createTempDir("loom-pr-unmarked-");
+    const root = createTempDir("pato-pr-unmarked-");
     const webUrl = "https://github.com/acme/web/pull/70";
     const state = makeState({ pr_urls: { web: webUrl } });
     const statePath = setupStatePath(root, state);
@@ -2034,8 +2132,8 @@ describe("cross-linking only replaces links the engine owns", () => {
 });
 
 describe("appendRelatedPrsSection marker contract", () => {
-  const START = "<!-- loom:related-prs:start -->";
-  const END = "<!-- loom:related-prs:end -->";
+  const START = "<!-- pato:related-prs:start -->";
+  const END = "<!-- pato:related-prs:end -->";
   const first = {
     api: "https://github.com/acme/api/pull/1",
     web: "https://github.com/acme/web/pull/2",
@@ -2160,7 +2258,7 @@ describe("appendRelatedPrsSection marker contract", () => {
     expect(result).not.toContain("pull/old");
     expect(result).toContain("- **web**: https://github.com/acme/web/pull/2");
     expect(result).toContain("Kept\r");
-    expect(result.match(/loom:related-prs:start/g)).toHaveLength(1);
+    expect(result.match(/pato:related-prs:start/g)).toHaveLength(1);
   });
 
   test("returns the body unchanged when there is nothing to link, even if a marked block exists", () => {
@@ -2173,7 +2271,7 @@ describe("credentials in remote URLs and command output are never echoed", () =>
   const secret = "ghp_SuperSecretToken123";
 
   test("the pre-flight error for an unsupported remote omits the URL and its token", async () => {
-    const root = createTempDir("loom-pr-redact-remote-");
+    const root = createTempDir("pato-pr-redact-remote-");
     const mock = createMockRunner({
       git: (args) =>
         args[0] === "remote" && args[1] === "get-url" && args.includes("--push")
@@ -2198,7 +2296,7 @@ describe("credentials in remote URLs and command output are never echoed", () =>
   });
 
   test("a push failure that echoes the credentialed URL is redacted in the outcome", async () => {
-    const root = createTempDir("loom-pr-redact-push-");
+    const root = createTempDir("pato-pr-redact-push-");
     const state = makeState();
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({

@@ -83,7 +83,7 @@ describe("matchGates", () => {
 
 describe("runGates & runCommands", () => {
   test("executes only matching commands and does not run unmatched gates", async () => {
-    const cwd = makeTempDir("loom-gates-test-");
+    const cwd = makeTempDir("pato-gates-test-");
     const gates: Record<string, string[]> = {
       "backend/**": [
         "echo 'backend-ok' && touch backend.ran",
@@ -111,7 +111,7 @@ describe("runGates & runCommands", () => {
   });
 
   test("captures stdout, stderr, and non-zero exit codes on failing gates", async () => {
-    const cwd = makeTempDir("loom-gates-fail-");
+    const cwd = makeTempDir("pato-gates-fail-");
     const gates: Record<string, string[]> = {
       "src/**": [
         "echo 'out-1' && echo 'err-1' >&2 && exit 2",
@@ -136,7 +136,7 @@ describe("runGates & runCommands", () => {
   });
 
   test("supports failFast to stop after the first failing gate", async () => {
-    const cwd = makeTempDir("loom-gates-fast-");
+    const cwd = makeTempDir("pato-gates-fast-");
     const gates: Record<string, string[]> = {
       "src/**": [
         "echo 'first-fail' >&2 && exit 1",
@@ -157,7 +157,7 @@ describe("runGates & runCommands", () => {
   });
 
   test("returns passed: true with empty results when no globs match", async () => {
-    const cwd = makeTempDir("loom-gates-empty-");
+    const cwd = makeTempDir("pato-gates-empty-");
     const result = await runGates({
       cwd,
       changedFiles: ["docs/README.md"],
@@ -170,7 +170,7 @@ describe("runGates & runCommands", () => {
   });
 
   test("runCommands executes sequential e2e_gates commands in cwd", async () => {
-    const cwd = makeTempDir("loom-gates-e2e-");
+    const cwd = makeTempDir("pato-gates-e2e-");
     const result = await runCommands(
       ["echo 'step1' > log.txt", "echo 'step2' >> log.txt"],
       { cwd },
@@ -182,7 +182,7 @@ describe("runGates & runCommands", () => {
   });
 
   test("enforces timeoutMs on hanging commands", async () => {
-    const cwd = makeTempDir("loom-gates-timeout-");
+    const cwd = makeTempDir("pato-gates-timeout-");
     const result = await runCommands(["sleep 10"], { cwd, timeoutMs: 100 });
 
     expect(result.passed).toBe(false);
@@ -194,7 +194,7 @@ describe("runGates & runCommands", () => {
 
 describe("formatGateFailures", () => {
   test("formats failing commands and truncates when exceeding maxChars", async () => {
-    const cwd = makeTempDir("loom-gates-format-");
+    const cwd = makeTempDir("pato-gates-format-");
     const result = await runCommands(
       ["echo 'passing'", "echo 'failure-stdout' && echo 'failure-stderr' >&2 && exit 3"],
       { cwd },

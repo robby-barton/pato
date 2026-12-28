@@ -10,7 +10,7 @@ import {
   type DefaultsConfig,
   type EngineConfig,
   type GlobalConfigInput,
-  type LoomConfig,
+  type PatoConfig,
   type RepoGatesConfig,
   type ThinkingLevel,
   type WorkspaceRepos,
@@ -25,22 +25,22 @@ export interface CliConfigOverrides {
 }
 
 export interface LoadConfigOptions {
-  /** Override path to global config YAML (defaults to ~/.config/loom/config.yaml) */
+  /** Override path to global config YAML (defaults to ~/.config/pato/config.yaml) */
   globalConfigPath?: string;
-  /** Repository root directory used to locate .loom/gates.yaml (defaults to process.cwd()) */
+  /** Repository root directory used to locate .pato/gates.yaml (defaults to process.cwd()) */
   repoRoot?: string;
-  /** Override path to repo-local gates YAML (defaults to <repoRoot>/.loom/gates.yaml) */
+  /** Override path to repo-local gates YAML (defaults to <repoRoot>/.pato/gates.yaml) */
   gatesConfigPath?: string;
   /** CLI flag overrides (--max-agents, --max-gates) */
   cliOverrides?: CliConfigOverrides;
-  /** Logger for non-fatal warnings such as missing .loom/gates.yaml */
+  /** Logger for non-fatal warnings such as missing .pato/gates.yaml */
   warn?: (message: string) => void;
 }
 
 export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   max_concurrent_agents: 10,
   max_concurrent_gates: 4,
-  worktree_root: "/tmp/loom-worktrees",
+  worktree_root: "/tmp/pato-worktrees",
 };
 
 export const DEFAULT_DEFAULTS_CONFIG: DefaultsConfig = {
@@ -75,11 +75,11 @@ const DEFAULT_ROLE_INPUTS = {
 } as const;
 
 export function getDefaultGlobalConfigPath(): string {
-  return join(homedir(), ".config", "loom", "config.yaml");
+  return join(homedir(), ".config", "pato", "config.yaml");
 }
 
 export function getDefaultGatesConfigPath(repoRoot: string): string {
-  return join(repoRoot, ".loom", "gates.yaml");
+  return join(repoRoot, ".pato", "gates.yaml");
 }
 
 /**
@@ -98,14 +98,14 @@ export function expandTilde(inputPath: string): string {
 
 /**
  * Returns the default global runs directory:
- * ${XDG_STATE_HOME:-~/.local/state}/loom/runs (with `~` expanded).
+ * ${XDG_STATE_HOME:-~/.local/state}/pato/runs (with `~` expanded).
  */
 export function getDefaultRunsDir(env: NodeJS.ProcessEnv = process.env): string {
   const xdgStateHome = env.XDG_STATE_HOME?.trim();
   const baseDir = xdgStateHome
     ? expandTilde(xdgStateHome)
     : join(homedir(), ".local", "state");
-  return resolve(baseDir, "loom", "runs");
+  return resolve(baseDir, "pato", "runs");
 }
 
 export interface ResolveRunsDirOptions {
@@ -145,7 +145,7 @@ function getConfiguredRunsDirFromFile(globalConfigPath: string): string | undefi
 
 /**
  * Resolves the global runs directory with precedence:
- * 1. LOOM_RUNS_DIR env var
+ * 1. PATO_RUNS_DIR env var
  * 2. configuredRunsDir option
  * 3. engine.runs_dir in the global config YAML (relative to the config's directory)
  * 4. default XDG state path
@@ -153,7 +153,7 @@ function getConfiguredRunsDirFromFile(globalConfigPath: string): string | undefi
 export function resolveRunsDir(options: ResolveRunsDirOptions = {}): string {
   const env = options.env ?? process.env;
 
-  const envRunsDir = env.LOOM_RUNS_DIR?.trim();
+  const envRunsDir = env.PATO_RUNS_DIR?.trim();
   if (envRunsDir) {
     return resolve(expandTilde(envRunsDir));
   }
@@ -358,14 +358,14 @@ function getInheritedFieldsForRole(
         inherited.add(field);
       }
     } else if (role[field] === defaultsRecord[field]) {
-      // Hand-constructed LoomConfig objects have no provenance metadata.
+      // Hand-constructed PatoConfig objects have no provenance metadata.
       inherited.add(field);
     }
   }
   return inherited;
 }
 
-function setInheritedRoleFields<T extends LoomConfig>(
+function setInheritedRoleFields<T extends PatoConfig>(
   config: T,
   inherited: InheritedRoleFields,
 ): T {
@@ -396,11 +396,11 @@ function loadRepoGatesFile(
 }
 
 /**
- * Loads and merges Loom configuration with precedence:
- * Built-in defaults -> Global (~/.config/loom/config.yaml) -> Repo-local (.loom/gates.yaml) -> CLI overrides.
+ * Loads and merges Pato configuration with precedence:
+ * Built-in defaults -> Global (~/.config/pato/config.yaml) -> Repo-local (.pato/gates.yaml) -> CLI overrides.
  * Resolves per-role `harness`, `max_turns`, and `idle_timeout_sec` fallbacks from `defaults`.
  */
-export function loadConfig(options: LoadConfigOptions = {}): LoomConfig {
+export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
   const repoRoot = options.repoRoot ?? process.cwd();
   const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
   const gatesConfigPath = options.gatesConfigPath ?? getDefaultGatesConfigPath(repoRoot);
@@ -506,11 +506,11 @@ export function loadConfig(options: LoadConfigOptions = {}): LoomConfig {
 }
 
 export interface ResolveRepoConfigOptions {
-  /** Override path to repo-local gates YAML (defaults to <repoRoot>/.loom/gates.yaml) */
+  /** Override path to repo-local gates YAML (defaults to <repoRoot>/.pato/gates.yaml) */
   gatesConfigPath?: string;
   /** CLI flag overrides (--max-agents, --max-gates) re-applied on top of repo-local config */
   cliOverrides?: CliConfigOverrides;
-  /** Logger for non-fatal warnings such as missing .loom/gates.yaml */
+  /** Logger for non-fatal warnings such as missing .pato/gates.yaml */
   warn?: (message: string) => void;
   /**
    * When true, a missing gates file returns baseConfig unchanged (preserves in-memory
@@ -555,9 +555,9 @@ function applyRoleFallbacks(
  * know which fields were inherited from `defaults`.
  */
 function applyThinkingOverrideToConfig(
-  config: LoomConfig,
+  config: PatoConfig,
   thinking: ThinkingLevel,
-): LoomConfig {
+): PatoConfig {
   const roles: Record<RoleName, Record<string, unknown>> = {
     planner: {},
     builder: {},
@@ -574,13 +574,13 @@ function applyThinkingOverrideToConfig(
     roles[roleName] = nextRole;
     roleFieldInheritance.set(nextRole, new Set(inherited));
   }
-  return { ...config, roles: roles as LoomConfig["roles"] };
+  return { ...config, roles: roles as PatoConfig["roles"] };
 }
 
 /**
  * Resolves configuration for a single target repository on top of an already
  * resolved base config:
- * baseConfig -> repo-local (.loom/gates.yaml) -> CLI overrides.
+ * baseConfig -> repo-local (.pato/gates.yaml) -> CLI overrides.
  * Per-role `thinking` follows the same order: baseConfig -> repo-local -> cliOverrides.thinking.
  *
  * - Preserves baseConfig settings (e.g. engine.worktree_root, workspaces) unless
@@ -590,10 +590,10 @@ function applyThinkingOverrideToConfig(
  *   gates do not leak across repos in multi-repo runs.
  */
 export function resolveRepoConfig(
-  baseConfig: LoomConfig,
+  baseConfig: PatoConfig,
   repoRoot: string,
   options: ResolveRepoConfigOptions = {},
-): LoomConfig {
+): PatoConfig {
   const gatesPath = options.gatesConfigPath ?? getDefaultGatesConfigPath(repoRoot);
 
   if (!existsSync(gatesPath)) {

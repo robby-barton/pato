@@ -36,13 +36,13 @@ import {
 import {
   InvestigatorOutputSchema,
   ReviewerOutputSchema,
-  type LoomConfig,
+  type PatoConfig,
   type TasksFile,
   type ThinkingLevel,
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
 let runsDir = "";
 
 function makeTempDir(prefix: string): string {
@@ -52,8 +52,8 @@ function makeTempDir(prefix: string): string {
 }
 
 beforeEach(() => {
-  runsDir = makeTempDir("loom-runner-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
+  runsDir = makeTempDir("pato-runner-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
 });
 
 async function initTempRepo(): Promise<{
@@ -62,7 +62,7 @@ async function initTempRepo(): Promise<{
   worktreeRoot: string;
   runDir: string;
 }> {
-  const base = makeTempDir("loom-runner-test-");
+  const base = makeTempDir("pato-runner-test-");
   const repoRoot = join(base, "repo");
   const worktreeRoot = join(base, "worktrees");
   const runDir = join(runsDir, "20261227-120000-test");
@@ -70,12 +70,12 @@ async function initTempRepo(): Promise<{
   mkdirSync(runDir, { recursive: true });
 
   await runGit(["init", "-b", "main"], repoRoot);
-  await runGit(["config", "user.name", "Loom Test"], repoRoot);
-  await runGit(["config", "user.email", "loom@example.com"], repoRoot);
+  await runGit(["config", "user.name", "Pato Test"], repoRoot);
+  await runGit(["config", "user.email", "pato@example.com"], repoRoot);
 
-  writeFileSync(join(repoRoot, "README.md"), "# Loom Runner Test\n", "utf-8");
+  writeFileSync(join(repoRoot, "README.md"), "# Pato Runner Test\n", "utf-8");
   writeFileSync(join(repoRoot, "AGENTS.md"), "Always write clean code.\n", "utf-8");
-  writeFileSync(join(repoRoot, ".gitignore"), ".loom/\n", "utf-8");
+  writeFileSync(join(repoRoot, ".gitignore"), ".pato/\n", "utf-8");
   await runGit(["add", "-A"], repoRoot);
   await runGit(["commit", "-m", "initial commit"], repoRoot);
 
@@ -93,7 +93,7 @@ function makeTestConfig(
     gates?: Record<string, string[]>;
     e2eGates?: string[];
   },
-): LoomConfig {
+): PatoConfig {
   return {
     engine: {
       max_concurrent_agents: overrides?.maxAgents ?? 4,
@@ -171,10 +171,10 @@ function detectRoleFromLogPath(logPath: string): {
 }
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -219,10 +219,10 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
   });
 
   test("repairs unrecognized escapes while preserving valid escapes in the same string", () => {
-    const output = 'Review: {"approved": false, "issues": ["see \\"\\`loom\\`\\" at \\u002Ftmp\\."]}';
+    const output = 'Review: {"approved": false, "issues": ["see \\"\\`pato\\`\\" at \\u002Ftmp\\."]}';
     expect(parseStructuredOutput(output, ReviewerOutputSchema)).toEqual({
       approved: false,
-      issues: ['see "`loom`" at /tmp.'],
+      issues: ['see "`pato`" at /tmp.'],
     });
   });
 
@@ -235,16 +235,16 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
     });
 
     // During repair: an invalid escape elsewhere must not break the `\\` pair.
-    const duringRepair = '{"approved": false, "issues": ["path: C:\\\\`name`", "use \\`loom\\` to start"]}';
+    const duringRepair = '{"approved": false, "issues": ["path: C:\\\\`name`", "use \\`pato\\` to start"]}';
     expect(parseStructuredOutput(duringRepair, ReviewerOutputSchema)).toEqual({
       approved: false,
-      issues: ["path: C:\\`name`", "use `loom` to start"],
+      issues: ["path: C:\\`name`", "use `pato` to start"],
     });
   });
 
   test("still throws for genuinely malformed JSON", () => {
     const malformed = [
-      '{"approved": false "issues": ["use \\`loom\\`"]}', // Missing comma.
+      '{"approved": false "issues": ["use \\`pato\\`"]}', // Missing comma.
       '{"approved": \\false, "issues": []}', // Backslash outside a string.
       '{"approved": false, "issues": ["\\u12\\34"]}', // Malformed Unicode escape.
     ];
@@ -373,7 +373,7 @@ describe("PiAdapter", () => {
   });
 
   test("enforces maxTurns by terminating child process when assistant turn_end events reach limit", async () => {
-    const dir = makeTempDir("loom-pi-max-turns-");
+    const dir = makeTempDir("pato-pi-max-turns-");
     const logPath = join(dir, "logs", "max-turns.jsonl");
     const turnEvent = JSON.stringify({
       type: "turn_end",
@@ -407,13 +407,13 @@ describe("PiAdapter", () => {
     expect(result.timedOut).toBe(false);
     expect(result.exitCode).not.toBe(0);
     const logContents = readFileSync(logPath, "utf-8");
-    expect(logContents).toContain('"type":"loom_max_turns_exceeded"');
+    expect(logContents).toContain('"type":"pato_max_turns_exceeded"');
     expect(logContents).toContain('"maxTurns":2');
     expect(logContents).toContain('"turns":2');
   });
 
   test("escalates to SIGKILL when child ignores SIGTERM after reaching maxTurns", async () => {
-    const dir = makeTempDir("loom-pi-max-turns-sigkill-");
+    const dir = makeTempDir("pato-pi-max-turns-sigkill-");
     const logPath = join(dir, "logs", "max-turns-sigkill.jsonl");
     const turnEvent = JSON.stringify({
       type: "turn_end",
@@ -447,11 +447,11 @@ describe("PiAdapter", () => {
     expect(elapsedMs).toBeLessThan(3_000);
     expect(result.timedOut).toBe(false);
     expect(result.exitCode).not.toBe(0);
-    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_max_turns_exceeded"');
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"pato_max_turns_exceeded"');
   });
 
   test("does not terminate when assistant turn events stay below maxTurns", async () => {
-    const dir = makeTempDir("loom-pi-under-max-turns-");
+    const dir = makeTempDir("pato-pi-under-max-turns-");
     const logPath = join(dir, "logs", "under-max-turns.jsonl");
     const turnEvent = JSON.stringify({
       type: "turn_end",
@@ -481,11 +481,11 @@ describe("PiAdapter", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.timedOut).toBe(false);
-    expect(readFileSync(logPath, "utf-8")).not.toContain('"type":"loom_max_turns_exceeded"');
+    expect(readFileSync(logPath, "utf-8")).not.toContain('"type":"pato_max_turns_exceeded"');
   });
 
   test("extracts assistant text from Pi JSONL event stream and writes JSONL log file", async () => {
-    const dir = makeTempDir("loom-pi-adapter-");
+    const dir = makeTempDir("pato-pi-adapter-");
     const logPath = join(dir, "logs", "t1.reviewer.1.jsonl");
     const event = JSON.stringify({
       type: "message_end",
@@ -526,7 +526,7 @@ describe("PiAdapter", () => {
   });
 
   test("enforces idleTimeoutSec by terminating idle child process and logging timeout", async () => {
-    const dir = makeTempDir("loom-pi-timeout-");
+    const dir = makeTempDir("pato-pi-timeout-");
     const logPath = join(dir, "logs", "timeout.jsonl");
 
     const adapter = new PiAdapter({
@@ -547,11 +547,11 @@ describe("PiAdapter", () => {
     });
 
     expect(result.timedOut).toBe(true);
-    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_idle_timeout"');
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"pato_idle_timeout"');
   });
 
   test("aborting signal terminates child process group including background grandchildren", async () => {
-    const dir = makeTempDir("loom-pi-abort-");
+    const dir = makeTempDir("pato-pi-abort-");
     const logPath = join(dir, "logs", "abort.jsonl");
     const grandchildPidPath = join(dir, "grandchild.pid");
 
@@ -606,11 +606,11 @@ describe("PiAdapter", () => {
       await Bun.sleep(10);
     }
     expect(isPidAlive(grandchildPid)).toBe(false);
-    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_aborted"');
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"pato_aborted"');
   });
 
   test("escalates to SIGKILL when child ignores SIGTERM after abort", async () => {
-    const dir = makeTempDir("loom-pi-abort-sigkill-");
+    const dir = makeTempDir("pato-pi-abort-sigkill-");
     const logPath = join(dir, "logs", "abort-sigkill.jsonl");
     const readyPath = join(dir, "ready");
 
@@ -651,11 +651,11 @@ describe("PiAdapter", () => {
     expect(elapsedMs).toBeLessThan(3_000);
     expect(result.timedOut).toBe(false);
     expect(result.exitCode).not.toBe(0);
-    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_aborted"');
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"pato_aborted"');
   });
 
   test("kills a grandchild that ignores SIGTERM and redirects output after the direct child closes", async () => {
-    const dir = makeTempDir("loom-pi-abort-grandchild-sigkill-");
+    const dir = makeTempDir("pato-pi-abort-grandchild-sigkill-");
     const logPath = join(dir, "logs", "abort-grandchild-sigkill.jsonl");
     const grandchildPidPath = join(dir, "grandchild.pid");
 
@@ -700,11 +700,11 @@ describe("PiAdapter", () => {
     expect(result.timedOut).toBe(false);
     expect(result.exitCode).not.toBe(0);
     expect(isPidAlive(grandchildPid)).toBe(false);
-    expect(readFileSync(logPath, "utf-8")).toContain('"type":"loom_aborted"');
+    expect(readFileSync(logPath, "utf-8")).toContain('"type":"pato_aborted"');
   });
 
   test("does not spawn child when signal is already aborted", async () => {
-    const dir = makeTempDir("loom-pi-prealorted-");
+    const dir = makeTempDir("pato-pi-prealorted-");
     const logPath = join(dir, "logs", "preaborted.jsonl");
     const markerPath = join(dir, "spawned.marker");
     const controller = new AbortController();
@@ -780,7 +780,7 @@ describe("per-role thinking level pass-through", () => {
   });
 
   test("PiAdapter.run spawns the pi executable with --thinking <level> when set and omits it when unset", async () => {
-    const dir = makeTempDir("loom-pi-thinking-");
+    const dir = makeTempDir("pato-pi-thinking-");
     const argvFile = join(dir, "argv.txt");
     const fakePi = join(dir, "fake-pi.sh");
     writeFileSync(
@@ -1078,7 +1078,7 @@ describe("Semaphore & atomic state persistence", () => {
   });
 
   test("writeStateAtomic writes valid state.json without leaving .tmp files", () => {
-    const dir = makeTempDir("loom-state-");
+    const dir = makeTempDir("pato-state-");
     const statePath = join(dir, "state.json");
     const now = new Date().toISOString();
 
@@ -1101,7 +1101,7 @@ describe("Semaphore & atomic state persistence", () => {
   });
 
   test("readStateFile remains backwards compatible with legacy state.json lacking stage, error, and e2e_gates", () => {
-    const dir = makeTempDir("loom-legacy-state-");
+    const dir = makeTempDir("pato-legacy-state-");
     const statePath = join(dir, "state.json");
     const now = new Date().toISOString();
     writeFileSync(
@@ -2053,7 +2053,7 @@ describe("runOrchestrator integration", () => {
     expect(reviewerPrompts[1]).not.toContain("This is retry attempt");
   });
 
-  test("e2e_gates failure sets stage, e2e_gates, and state.error in state.json and surfaces in loom status", async () => {
+  test("e2e_gates failure sets stage, e2e_gates, and state.error in state.json and surfaces in pato status", async () => {
     const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
     const runId = "20261227-120000-test";
     const tasksFile: TasksFile = {
@@ -2135,7 +2135,7 @@ describe("runOrchestrator integration", () => {
     expect(persisted.error).toContain(failingCmd);
     expect(persisted.error).toContain("e2e assertion boom");
 
-    // Verify `loom status` prints stage, e2e_gates.status, and full Errors block
+    // Verify `pato status` prints stage, e2e_gates.status, and full Errors block
     let statusOut = "";
     const statusCode = await runCli(["status", runId], {
       cwd: repoRoot,
@@ -2152,7 +2152,7 @@ describe("runOrchestrator integration", () => {
     expect(statusOut).toContain(failingCmd);
     expect(statusOut).toContain("e2e assertion boom");
 
-    // Verify `loom status --json` includes all new fields
+    // Verify `pato status --json` includes all new fields
     let statusJsonOut = "";
     const statusJsonCode = await runCli(["status", runId, "--json"], {
       cwd: repoRoot,
@@ -2169,7 +2169,7 @@ describe("runOrchestrator integration", () => {
     expect(jsonPayload.error).toContain("e2e assertion boom");
   });
 
-  test("_daemon top-level try/catch persists state.error and status on uncaught exception and surfaces in loom status", async () => {
+  test("_daemon top-level try/catch persists state.error and status on uncaught exception and surfaces in pato status", async () => {
     const { repoRoot, runDir } = await initTempRepo();
     const runId = "20261227-120000-test";
     const now = new Date().toISOString();
@@ -2288,11 +2288,11 @@ describe("runOrchestrator integration", () => {
     expect(existsSync(worktreeRoot)).toBe(true);
   });
 
-  test("status and _daemon resolve runs from LOOM_RUNS_DIR when invoked outside repoRoot", async () => {
+  test("status and _daemon resolve runs from PATO_RUNS_DIR when invoked outside repoRoot", async () => {
     const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
     const runId = "20261227-120000-test";
-    const outsideCwd = makeTempDir("loom-runner-outside-");
-    const globalConfigPath = join(makeTempDir("loom-runner-cfg-"), "config.yaml");
+    const outsideCwd = makeTempDir("pato-runner-outside-");
+    const globalConfigPath = join(makeTempDir("pato-runner-cfg-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
@@ -2318,7 +2318,7 @@ describe("runOrchestrator integration", () => {
       tasks: {},
     });
 
-    // `loom status` reads state from LOOM_RUNS_DIR/<run-id> without relying on cwd
+    // `pato status` reads state from PATO_RUNS_DIR/<run-id> without relying on cwd
     let statusOut = "";
     const statusCode = await runCli(["status", runId], {
       cwd: outsideCwd,
@@ -2332,7 +2332,7 @@ describe("runOrchestrator integration", () => {
     expect(statusOut).toContain(`Repo:      ${repoRoot}`);
     expect(statusOut).toContain("Status:    awaiting_approval");
 
-    // `loom _daemon` runs against the recorded repo_root from outside the repo
+    // `pato _daemon` runs against the recorded repo_root from outside the repo
     let daemonErr = "";
     const daemonCode = await runCli(["_daemon", runId], {
       cwd: outsideCwd,
@@ -2349,14 +2349,14 @@ describe("runOrchestrator integration", () => {
     expect(persisted.status).toBe("completed");
     expect(persisted.stage).toBe("done");
     expect(persisted.repo_root).toBe(repoRoot);
-    expect(existsSync(join(repoRoot, ".loom", "runs"))).toBe(false);
+    expect(existsSync(join(repoRoot, ".pato", "runs"))).toBe(false);
   });
 
   test("legacy state.json lacking repo_root still works via tasks.json or git fallback", async () => {
     const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
     const runId = "20261227-120000-test";
-    const outsideCwd = makeTempDir("loom-runner-legacy-outside-");
-    const globalConfigPath = join(makeTempDir("loom-runner-legacy-cfg-"), "config.yaml");
+    const outsideCwd = makeTempDir("pato-runner-legacy-outside-");
+    const globalConfigPath = join(makeTempDir("pato-runner-legacy-cfg-"), "config.yaml");
     writeFileSync(
       globalConfigPath,
       ["engine:", `  worktree_root: "${worktreeRoot}"`].join("\n"),
@@ -2487,7 +2487,7 @@ describe("runOrchestrator integration", () => {
     await initTempRepo();
     const runId = "20261227-120000-corrupt-tasks";
     const runDir = join(runsDir, runId);
-    const outsideCwd = makeTempDir("loom-runner-corrupt-outside-");
+    const outsideCwd = makeTempDir("pato-runner-corrupt-outside-");
     mkdirSync(runDir, { recursive: true });
     const now = new Date().toISOString();
     writeFileSync(
@@ -2656,7 +2656,7 @@ describe("runOrchestrator integration", () => {
 
     // Worktree and temporary runner-owned merge ref are cleaned up
     expect(existsSync(wtPath)).toBe(false);
-    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/loom/${runId}/t1`], repoRoot);
+    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/pato/${runId}/t1`], repoRoot);
     expect(refCheck.exitCode).not.toBe(0);
   });
 
@@ -2782,11 +2782,11 @@ describe("runOrchestrator integration", () => {
 
     // Worktree and temporary merge ref are cleaned up
     expect(existsSync(wtPath)).toBe(false);
-    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/loom/${runId}/t1`], repoRoot);
+    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/pato/${runId}/t1`], repoRoot);
     expect(refCheck.exitCode).not.toBe(0);
   });
 
-  test("single-repo plans with an explicit repos map honor gatesConfigPath over repo .loom/gates.yaml", async () => {
+  test("single-repo plans with an explicit repos map honor gatesConfigPath over repo .pato/gates.yaml", async () => {
     const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
     const runId = "20261227-120000-test";
     const featureBranch = `feat/${runId}`;
@@ -2821,9 +2821,9 @@ describe("runOrchestrator integration", () => {
     );
 
     // Conflicting repo-local gates that would fail every task and E2E gate if loaded.
-    mkdirSync(join(repoRoot, ".loom"), { recursive: true });
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
     writeFileSync(
-      join(repoRoot, ".loom", "gates.yaml"),
+      join(repoRoot, ".pato", "gates.yaml"),
       [
         "worktree_setup:",
         '  - "echo default-setup > default-setup.txt"',
@@ -2836,7 +2836,7 @@ describe("runOrchestrator integration", () => {
       "utf-8",
     );
 
-    const configDir = makeTempDir("loom-runner-custom-gates-");
+    const configDir = makeTempDir("pato-runner-custom-gates-");
     const globalConfigPath = join(configDir, "config.yaml");
     writeFileSync(
       globalConfigPath,

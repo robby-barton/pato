@@ -29,7 +29,7 @@ import {
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
-const originalLoomRunsDir = process.env.LOOM_RUNS_DIR;
+const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
 let runsDir = "";
 
 function makeTempDir(prefix: string): string {
@@ -39,15 +39,15 @@ function makeTempDir(prefix: string): string {
 }
 
 beforeEach(() => {
-  runsDir = makeTempDir("loom-retry-runs-");
-  process.env.LOOM_RUNS_DIR = runsDir;
+  runsDir = makeTempDir("pato-retry-runs-");
+  process.env.PATO_RUNS_DIR = runsDir;
 });
 
 afterEach(() => {
-  if (originalLoomRunsDir === undefined) {
-    delete process.env.LOOM_RUNS_DIR;
+  if (originalPatoRunsDir === undefined) {
+    delete process.env.PATO_RUNS_DIR;
   } else {
-    process.env.LOOM_RUNS_DIR = originalLoomRunsDir;
+    process.env.PATO_RUNS_DIR = originalPatoRunsDir;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -71,12 +71,12 @@ function createIoCapture() {
 }
 
 async function createTempGitRepo(): Promise<string> {
-  const repoDir = makeTempDir("loom-retry-repo-");
+  const repoDir = makeTempDir("pato-retry-repo-");
   await runGit(["init", "-b", "main"], repoDir);
-  await runGit(["config", "user.email", "loom-retry-test@example.com"], repoDir);
-  await runGit(["config", "user.name", "Loom Retry Test"], repoDir);
+  await runGit(["config", "user.email", "pato-retry-test@example.com"], repoDir);
+  await runGit(["config", "user.name", "Pato Retry Test"], repoDir);
   writeFileSync(join(repoDir, "README.md"), "# Retry Test Repo\n", "utf-8");
-  writeFileSync(join(repoDir, ".gitignore"), ".loom/\n", "utf-8");
+  writeFileSync(join(repoDir, ".gitignore"), ".pato/\n", "utf-8");
   await runGit(["add", "-A"], repoDir);
   await runGit(["commit", "-m", "initial commit"], repoDir);
   // Git reports canonical paths (resolving symlinks such as /var -> /private/var on macOS).
@@ -151,9 +151,9 @@ interface RetryFixtureOptions {
 
 async function createRetryFixture(options: RetryFixtureOptions): Promise<RetryFixture> {
   const repoRoot = await createTempGitRepo();
-  const worktreeRoot = makeTempDir("loom-retry-wt-");
-  const outsideCwd = makeTempDir("loom-retry-outside-");
-  const configDir = makeTempDir("loom-retry-cfg-");
+  const worktreeRoot = makeTempDir("pato-retry-wt-");
+  const outsideCwd = makeTempDir("pato-retry-outside-");
+  const configDir = makeTempDir("pato-retry-cfg-");
   const runId = options.runId ?? "20261228-120000-retry";
   const featureBranch = `feat/${runId}`;
   const runDir = join(runsDir, runId);
@@ -189,7 +189,7 @@ async function createRetryFixture(options: RetryFixtureOptions): Promise<RetryFi
     "utf-8",
   );
 
-  const gatesDir = join(repoRoot, ".loom");
+  const gatesDir = join(repoRoot, ".pato");
   mkdirSync(gatesDir, { recursive: true });
   const gatesConfigPath = join(gatesDir, "gates.yaml");
   writeFileSync(
@@ -376,7 +376,7 @@ describe("retry schema backwards compatibility", () => {
   });
 });
 
-describe("loom retry validation and rejection", () => {
+describe("pato retry validation and rejection", () => {
   test("rejects missing run-id or task-id with usage error", async () => {
     const spawnCalls: SpawnDaemonOptions[] = [];
     const spawnDaemon = (opts: SpawnDaemonOptions) => {
@@ -391,7 +391,7 @@ describe("loom retry validation and rejection", () => {
       stderr: missingRunIo.stderr,
     });
     expect(missingRunCode).toBe(1);
-    expect(missingRunIo.getErr()).toContain("Usage: loom retry");
+    expect(missingRunIo.getErr()).toContain("Usage: pato retry");
 
     const missingTaskIo = createIoCapture();
     const missingTaskCode = await runCli(["retry", "some-run"], {
@@ -400,12 +400,12 @@ describe("loom retry validation and rejection", () => {
       stderr: missingTaskIo.stderr,
     });
     expect(missingTaskCode).toBe(1);
-    expect(missingTaskIo.getErr()).toContain("Usage: loom retry");
+    expect(missingTaskIo.getErr()).toContain("Usage: pato retry");
     expect(spawnCalls).toHaveLength(0);
   });
 
   test("rejects an unknown run id", async () => {
-    const outsideCwd = makeTempDir("loom-retry-unknown-run-");
+    const outsideCwd = makeTempDir("pato-retry-unknown-run-");
     const spawnCalls: SpawnDaemonOptions[] = [];
     const io = createIoCapture();
     const code = await runCli(["retry", "missing-run-id", "t1"], {
@@ -534,7 +534,7 @@ describe("loom retry validation and rejection", () => {
   });
 });
 
-describe("loom retry reset behavior", () => {
+describe("pato retry reset behavior", () => {
   test("detached retry resets the blocked task and eligible downstream tasks, leaves merged and other-blocked tasks alone, and records the spawned pid", async () => {
     const fixture = await createRetryFixture({
       runId: "20261228-130000-reset",
@@ -635,7 +635,7 @@ describe("loom retry reset behavior", () => {
   });
 });
 
-describe("loom retry worktree reuse and recreation", () => {
+describe("pato retry worktree reuse and recreation", () => {
   function makeBlockedWorktreeFixture(runId: string): Promise<RetryFixture> {
     return createRetryFixture({
       runId,
@@ -916,9 +916,9 @@ describe("loom retry worktree reuse and recreation", () => {
   });
 });
 
-describe("loom retry --skip-review behavior", () => {
+describe("pato retry --skip-review behavior", () => {
   test("--skip-review merges a passing task without calling the reviewer and clears skip_review after merge", async () => {
-    const markerPath = join(makeTempDir("loom-retry-marker-"), "gate-ran.txt");
+    const markerPath = join(makeTempDir("pato-retry-marker-"), "gate-ran.txt");
     const fixture = await createRetryFixture({
       runId: "20261228-160000-skip-review-pass",
       tasks: [makeTask("t1", { files: ["src/output.txt"] })],

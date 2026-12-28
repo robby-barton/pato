@@ -36,10 +36,10 @@ const trackedPids = new Set<number>();
 const fakePiFixtures: FakePiFixture[] = [];
 
 const originalEnv = {
-  LOOM_RUNS_DIR: process.env.LOOM_RUNS_DIR,
+  PATO_RUNS_DIR: process.env.PATO_RUNS_DIR,
   PATH: process.env.PATH,
-  LOOM_GLOBAL_CONFIG: process.env.LOOM_GLOBAL_CONFIG,
-  LOOM_GATES_CONFIG: process.env.LOOM_GATES_CONFIG,
+  PATO_GLOBAL_CONFIG: process.env.PATO_GLOBAL_CONFIG,
+  PATO_GATES_CONFIG: process.env.PATO_GATES_CONFIG,
 };
 
 let runsDir = "";
@@ -59,11 +59,11 @@ function restoreEnv(key: string, value: string | undefined): void {
 }
 
 async function createTempGitRepo(branch = "main"): Promise<string> {
-  const repoRoot = createTempDir("loom-bg-repo-");
+  const repoRoot = createTempDir("pato-bg-repo-");
   const init = await runGit(["init", "-b", branch], repoRoot);
   expect(init.exitCode).toBe(0);
-  await runGit(["config", "user.email", "loom-test@example.com"], repoRoot);
-  await runGit(["config", "user.name", "Loom Test"], repoRoot);
+  await runGit(["config", "user.email", "pato-test@example.com"], repoRoot);
+  await runGit(["config", "user.name", "Pato Test"], repoRoot);
   writeFileSync(join(repoRoot, "README.md"), "# Test Repo\n", "utf-8");
   await runGit(["add", "-A"], repoRoot);
   const commit = await runGit(["commit", "-m", "initial commit"], repoRoot);
@@ -275,7 +275,7 @@ interface FakePiFixture {
  * forever even if teardown misses its PID.
  */
 function createFakePi(options: FakePiOptions = {}): FakePiFixture {
-  const binDir = createTempDir("loom-bg-fake-pi-");
+  const binDir = createTempDir("pato-bg-fake-pi-");
   const pidFile = join(binDir, "pi.pids");
   const outputPath = join(binDir, "stdout.jsonl");
   const stopFile = join(binDir, "pi.stop");
@@ -416,7 +416,7 @@ interface DetachedPlanResult {
 }
 
 /**
- * Runs a detached `loom plan` command and always registers any worker PIDs found
+ * Runs a detached `pato plan` command and always registers any worker PIDs found
  * in newly created run directories before returning (or throwing).
  */
 async function runDetachedPlanCli(
@@ -539,13 +539,18 @@ function createRunFixture(options: RunFixtureOptions): RunFixture {
 }
 
 beforeEach(() => {
-  runsDir = createTempDir("loom-bg-runs-");
-  restoreEnv("LOOM_RUNS_DIR", runsDir);
+  runsDir = createTempDir("pato-bg-runs-");
+  restoreEnv("PATO_RUNS_DIR", runsDir);
   restoreEnv("PATH", originalEnv.PATH);
   // Isolate from any user-level config so tests only see built-in defaults.
-  const configDir = createTempDir("loom-bg-config-");
-  restoreEnv("LOOM_GLOBAL_CONFIG", join(configDir, "config.yaml"));
-  delete process.env.LOOM_GATES_CONFIG;
+  const configDir = createTempDir("pato-bg-config-");
+  restoreEnv("PATO_GLOBAL_CONFIG", join(configDir, "config.yaml"));
+  // Point repo gates at an isolated, valid, empty file so a developer's own
+  // .pato/gates.yaml or the legacy pre-rename gates env var can never leak into these tests.
+  const gatesDir = createTempDir("pato-bg-gates-");
+  const gatesConfigPath = join(gatesDir, "gates.yaml");
+  writeFileSync(gatesConfigPath, "{}\n", "utf-8");
+  restoreEnv("PATO_GATES_CONFIG", gatesConfigPath);
 });
 
 afterEach(async () => {
@@ -609,10 +614,10 @@ afterEach(async () => {
   trackedPids.clear();
   fakePiFixtures.splice(0);
 
-  restoreEnv("LOOM_RUNS_DIR", originalEnv.LOOM_RUNS_DIR);
+  restoreEnv("PATO_RUNS_DIR", originalEnv.PATO_RUNS_DIR);
   restoreEnv("PATH", originalEnv.PATH);
-  restoreEnv("LOOM_GLOBAL_CONFIG", originalEnv.LOOM_GLOBAL_CONFIG);
-  restoreEnv("LOOM_GATES_CONFIG", originalEnv.LOOM_GATES_CONFIG);
+  restoreEnv("PATO_GLOBAL_CONFIG", originalEnv.PATO_GLOBAL_CONFIG);
+  restoreEnv("PATO_GATES_CONFIG", originalEnv.PATO_GATES_CONFIG);
 
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -621,9 +626,9 @@ afterEach(async () => {
 });
 
 describe("detached background planning", () => {
-  test("default `loom plan` returns immediately, records planning state, and finishes asynchronously", async () => {
+  test("default `pato plan` returns immediately, records planning state, and finishes asynchronously", async () => {
     const repoRoot = await createTempGitRepo();
-    const gateFile = join(createTempDir("loom-bg-gate-"), "release");
+    const gateFile = join(createTempDir("pato-bg-gate-"), "release");
     const fakePi = createFakePi({ gateFile });
     activateFakePi(fakePi);
 
@@ -640,9 +645,9 @@ describe("detached background planning", () => {
     const shortId = computeRunHash(runId).slice(0, 7);
     expect(extractShortRunId(out)).toBe(shortId);
     expect(out).toContain(`Run ID: ${shortId} (${runId})`);
-    expect(out).toContain("loom list");
-    expect(out).toContain(`loom status ${shortId}`);
-    expect(out).toContain(`loom show ${shortId}`);
+    expect(out).toContain("pato list");
+    expect(out).toContain(`pato status ${shortId}`);
+    expect(out).toContain(`pato show ${shortId}`);
     expect(out).toContain(`Logs:   ${join(runsDir, runId, "logs", "plan.log")}`);
 
     const runDir = join(runsDir, runId);
@@ -702,7 +707,7 @@ describe("detached background planning", () => {
     expect(tasksFile.tasks[0]?.title).toBe("Create hello");
 
     const planMd = readFileSync(planPath, "utf-8");
-    expect(planMd).toContain(`# Loom Plan: ${runId}`);
+    expect(planMd).toContain(`# Pato Plan: ${runId}`);
     expect(planMd).toContain("### t1: Create hello");
 
     // The detached worker must finish and exit cleanly on its own once planning succeeds.
@@ -713,7 +718,7 @@ describe("detached background planning", () => {
   test("multiple detached plans can be launched back-to-back without blocking and both complete", async () => {
     const repoOne = await createTempGitRepo();
     const repoTwo = await createTempGitRepo();
-    const gateFile = join(createTempDir("loom-bg-gate-"), "release");
+    const gateFile = join(createTempDir("pato-bg-gate-"), "release");
     const fakePi = createFakePi({ gateFile });
     activateFakePi(fakePi);
 
@@ -788,7 +793,7 @@ describe("detached background planning", () => {
       );
       expect(tasksFile.tasks).toHaveLength(1);
       expect(readFileSync(join(runDir, "plan.md"), "utf-8")).toContain(
-        `# Loom Plan: ${runId}`,
+        `# Pato Plan: ${runId}`,
       );
     }
 
@@ -824,7 +829,7 @@ describe("detached background planning", () => {
     const runId = runIds[0]!;
     const out = io.getOut();
     expect(extractRunId(out)).toBe(runId);
-    expect(out).toContain(`loom status ${computeRunHash(runId).slice(0, 7)}`);
+    expect(out).toContain(`pato status ${computeRunHash(runId).slice(0, 7)}`);
 
     const runDir = join(runsDir, runId);
     const planLogPath = join(runDir, "logs", "plan.log");
@@ -861,7 +866,7 @@ describe("detached background planning", () => {
     const runId = runIds[0]!;
     const out = io.getOut();
     expect(extractRunId(out)).toBe(runId);
-    expect(out).toContain(`loom status ${computeRunHash(runId).slice(0, 7)}`);
+    expect(out).toContain(`pato status ${computeRunHash(runId).slice(0, 7)}`);
 
     const runDir = join(runsDir, runId);
     const planLogPath = join(runDir, "logs", "plan.log");
@@ -881,10 +886,10 @@ describe("detached background planning", () => {
   });
 });
 
-describe("loom plan --foreground", () => {
+describe("pato plan --foreground", () => {
   test("blocks until completion and prints plan.md plus awaiting_approval summary", async () => {
     const repoRoot = await createTempGitRepo();
-    const gateFile = join(createTempDir("loom-bg-fg-gate-"), "release");
+    const gateFile = join(createTempDir("pato-bg-fg-gate-"), "release");
     const fakePi = createFakePi({ gateFile });
     activateFakePi(fakePi);
 
@@ -918,12 +923,12 @@ describe("loom plan --foreground", () => {
       const shortId = computeRunHash(runId).slice(0, 7);
       expect(extractShortRunId(out)).toBe(shortId);
       expect(out).toContain(`Run ID: ${shortId} (${runId})`);
-      expect(out).toContain(`# Loom Plan: ${runId}`);
+      expect(out).toContain(`# Pato Plan: ${runId}`);
       expect(out).toContain("### t1: Create hello");
       expect(out).toContain("Status: awaiting_approval");
-      expect(out).toContain(`Status: awaiting_approval (run \`loom approve ${shortId}\` to start)`);
-      expect(out).toContain(`loom approve ${shortId}`);
-      expect(out).not.toContain(`loom approve ${runId}`);
+      expect(out).toContain(`Status: awaiting_approval (run \`pato approve ${shortId}\` to start)`);
+      expect(out).toContain(`pato approve ${shortId}`);
+      expect(out).not.toContain(`pato approve ${runId}`);
 
       const runDir = join(runsDir, runId);
       const state = readStateFile(join(runDir, "state.json"));
@@ -994,9 +999,9 @@ describe("loom plan --foreground", () => {
   });
 });
 
-describe("loom show", () => {
+describe("pato show", () => {
   test("prints a short-ID and local-time header followed by plan.md for a ready run", async () => {
-    const repoRoot = createTempDir("loom-bg-repo-");
+    const repoRoot = createTempDir("pato-bg-repo-");
     const planText =
       "# Plan for show ready\n\n- Task t1: do the thing\nNo trailing newline";
     const startedAt = "2026-12-29T10:00:00.000Z";
@@ -1029,7 +1034,7 @@ describe("loom show", () => {
   });
 
   test("prints an in-progress message and exits 0 for a planning run", async () => {
-    const repoRoot = createTempDir("loom-bg-repo-");
+    const repoRoot = createTempDir("pato-bg-repo-");
     const runId = "show-planning-run";
     const planLog = join(runsDir, runId, "logs", "plan.log");
     const startedAt = "2026-12-30T08:00:00.000Z";
@@ -1058,12 +1063,12 @@ describe("loom show", () => {
       `Started:   ${formatLocalTimestamp(startedAt)}`,
     );
     expect(io.getOut()).toContain(`Plan Log:  ${planLog}`);
-    expect(io.getOut()).toContain(`loom status ${computeRunHash(runId).slice(0, 7)}`);
+    expect(io.getOut()).toContain(`pato status ${computeRunHash(runId).slice(0, 7)}`);
     expect(io.getErr()).toBe("");
   });
 
   test("prints planning_error and plan_log and exits non-zero for a planning_failed run", async () => {
-    const repoRoot = createTempDir("loom-bg-repo-");
+    const repoRoot = createTempDir("pato-bg-repo-");
     const runId = "show-planning-failed-run";
     const planLog = join(runsDir, runId, "logs", "plan.log");
     const startedAt = "2026-12-30T09:00:00.000Z";
@@ -1096,7 +1101,7 @@ describe("loom show", () => {
   });
 
   test("exits non-zero with a clear error when plan.md is missing", async () => {
-    const repoRoot = createTempDir("loom-bg-repo-");
+    const repoRoot = createTempDir("pato-bg-repo-");
     const runId = "show-missing-plan-run";
     const fixture = createRunFixture({
       runId,
@@ -1118,7 +1123,7 @@ describe("loom show", () => {
   });
 
   test("exits non-zero with a clear error when the run does not exist", async () => {
-    const repoRoot = createTempDir("loom-bg-repo-");
+    const repoRoot = createTempDir("pato-bg-repo-");
     const io = createIoCapture();
     const code = await runCli(["show", "does-not-exist"], {
       cwd: repoRoot,
@@ -1131,13 +1136,13 @@ describe("loom show", () => {
   });
 });
 
-describe("loom list planning states", () => {
+describe("pato list planning states", () => {
   test("table, --here, and --json render planning and planning_failed runs for single and multi-repo runs", async () => {
     const repoA = await createTempGitRepo();
     const repoB = await createTempGitRepo();
     const repoC = await createTempGitRepo();
     const repoOther = await createTempGitRepo();
-    const outside = createTempDir("loom-bg-outside-");
+    const outside = createTempDir("pato-bg-outside-");
 
     const planningSingleId = "20260101-000001-plan-single";
     const planningMultiId = "20260101-000002-plan-multi";
@@ -1347,7 +1352,7 @@ describe("loom list planning states", () => {
   });
 });
 
-describe("loom status planning states", () => {
+describe("pato status planning states", () => {
   test("planning shows in-progress info with live vs stale PID liveness and plan_log", async () => {
     const repoRoot = await createTempGitRepo();
     const runId = "20260101-010000-status-planning";
@@ -1528,8 +1533,8 @@ describe("loom status planning states", () => {
     expect(out).toContain("t2");
     expect(out).toContain("Beta task");
     expect(out).toContain("Next steps:");
-    expect(out).toContain(`loom show ${computeRunHash(runId).slice(0, 7)}`);
-    expect(out).toContain(`loom approve ${computeRunHash(runId).slice(0, 7)}`);
+    expect(out).toContain(`pato show ${computeRunHash(runId).slice(0, 7)}`);
+    expect(out).toContain(`pato approve ${computeRunHash(runId).slice(0, 7)}`);
     expect(out).not.toContain("Planning is in progress.");
 
     const jsonIo = createIoCapture();
@@ -1553,7 +1558,7 @@ describe("loom status planning states", () => {
 
 describe("teardown safety", () => {
   test("never signals the test runner PID recorded in run state", () => {
-    const repoRoot = createTempDir("loom-bg-repo-");
+    const repoRoot = createTempDir("pato-bg-repo-");
     const runId = "cleanup-self-pid-run";
     const fixture = createRunFixture({
       runId,
