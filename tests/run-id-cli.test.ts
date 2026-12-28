@@ -14,7 +14,9 @@ import { basename, join } from "node:path";
 import {
   formatStatusTable,
   getUsageText,
+  loadRunByInput,
   persistMergeMetadata,
+  resolveRunByInput,
   resolveRunIdInDir,
   runCli,
   type SpawnDaemonOptions,
@@ -26,7 +28,7 @@ import {
 } from "../src/engine/adapters/index.ts";
 import { getHeadSha, runGit } from "../src/engine/git.ts";
 import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
-import { computeRunHash, formatShortIds } from "../src/engine/run-id.ts";
+import { computeRunHash, formatShortIds, RunIdError } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { formatLocalTimestamp } from "../src/engine/time.ts";
 import type {
@@ -981,5 +983,860 @@ describe("short hash IDs in loom plan output and next-step hints", () => {
 
     // The supplied short ID printed in the re-run hint resolves back to the canonical run.
     expect(resolveRunIdInDir(runsDir, shortId)).toBe(runId);
+  });
+});
+
+/** Returns the error thrown by `fn`, or fails the test when nothing is thrown. */
+function thrownBy(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (err: unknown) {
+    return err;
+  }
+  throw new Error("expected function to throw");
+}
+
+describe("centralized <run-id> resolution helpers", () => {
+  test("resolveRunIdInDir rejects the empty string with NOT_FOUND even when a stray state.json sits in the runs root", () => {
+    const runId = "20261228-120020-empty-input";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-empty-repo-"), status: "awaiting_approval" });
+    writeFileSync(
+      join(runsDir, "state.json"),
+      readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
+      "utf-8",
+    );
+
+    const err = thrownBy(() => resolveRunIdInDir(runsDir, ""));
+    expect(err).toBeInstanceOf(RunIdError);
+    expect((err as RunIdError).code).toBe("NOT_FOUND");
+  });
+
+  test("loom status with an empty run ID does not read a stray state.json in the runs root", async () => {
+    const runId = "20261228-120021-empty-cli";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-empty-cli-repo-"), status: "awaiting_approval" });
+    writeFileSync(
+      join(runsDir, "state.json"),
+      readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
+      "utf-8",
+    );
+
+    const result = await runCapture(["status", ""]);
+    expect(result.code).toBe(1);
+    expect(result.out).toBe("");
+    expect(result.err).toContain('Run "" not found');
+  });
+
+  test("resolveRunByInput resolves a 7-char short hash to the canonical run paths", () => {
+    const runId = "20261228-120022-resolve-short";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-resolve-repo-"), status: "awaiting_approval" });
+
+    const resolved = resolveRunByInput(shortIdOf(runId), { runsDir });
+    const runDir = join(runsDir, runId);
+    expect(resolved).toEqual({
+      runsRoot: runsDir,
+      runId,
+      paths: {
+        runDir,
+        tasksPath: join(runDir, "tasks.json"),
+        planPath: join(runDir, "plan.md"),
+        specPath: join(runDir, "spec.md"),
+        statePath: join(runDir, "state.json"),
+      },
+    });
+  });
+
+  test("loadRunByInput returns the state of the run a 7-char short hash resolves to", () => {
+    const runId = "20261228-120023-load-short";
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("loom-run-id-load-repo-"),
+      status: "planning_failed",
+    });
+
+    const loaded = loadRunByInput(shortIdOf(runId), { runsDir });
+    expect(loaded.runId).toBe(runId);
+    expect(loaded.state.run_id).toBe(runId);
+    expect(loaded.state.status).toBe("planning_failed");
+  });
+
+  test("resolveRunByInput falls back to the most recent run only when fallbackToLatest is set", () => {
+    const older = "20261228-120024-older-run";
+    const newer = "20261228-120025-newer-run";
+    writeRunFixture({
+      runId: older,
+      repoRoot: createTempDir("loom-run-id-latest-repo-"),
+      status: "completed",
+      startedAt: "2026-12-28T10:00:00.000Z",
+    });
+    writeRunFixture({
+      runId: newer,
+      repoRoot: createTempDir("loom-run-id-latest-repo-"),
+      status: "awaiting_approval",
+      startedAt: "2026-12-28T11:00:00.000Z",
+    });
+
+    expect(resolveRunByInput(undefined, { runsDir, fallbackToLatest: true }).runId).toBe(newer);
+
+    const err = thrownBy(() => resolveRunByInput(undefined, { runsDir }));
+    expect(err).toBeInstanceOf(RunIdError);
+    expect((err as RunIdError).code).toBe("NOT_FOUND");
+  });
+
+  test("resolveRunByInput reports the runs root when falling back to the latest run finds none", () => {
+    const emptyRoot = join(createTempDir("loom-run-id-no-runs-"), "runs");
+    expect(() => resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
+      `No loom runs found in ${emptyRoot}`,
+    );
+  });
+});
+
+describe("loom <run-id> commands resolve 7-char short hashes for every run status", () => {
+  const cases: Array<{ label: string; status: RunStatus; mergedAt?: string }> = [
+    { label: "awaiting-approval", status: "awaiting_approval" },
+    { label: "planning", status: "planning" },
+    { label: "planning-failed", status: "planning_failed" },
+    { label: "completed", status: "completed" },
+    { label: "merged", status: "completed", mergedAt: "2026-12-28T13:00:00.000Z" },
+  ];
+
+  for (const [index, testCase] of cases.entries()) {
+    test(`show and status accept a 7-char short hash for a ${testCase.label} run`, async () => {
+      const runId = `20261228-12003${index}-short-${testCase.label}`;
+      writeRunFixture({
+        runId,
+        repoRoot: createTempDir("loom-run-id-status-matrix-repo-"),
+        status: testCase.status,
+        ...(testCase.mergedAt !== undefined ? { mergedAt: testCase.mergedAt } : {}),
+      });
+      const shortId = shortIdOf(runId);
+
+      const shown = await runCapture(["show", shortId]);
+      if (testCase.status === "planning_failed") {
+        // `show` reports a failed plan on stderr and exits 1 by design.
+        expect(shown.code).toBe(1);
+        expect(shown.err).toContain(`Planning failed for run "${runId}" (${shortId})`);
+      } else {
+        expect(shown.code).toBe(0);
+        expect(shown.out).toContain(runId);
+      }
+
+      const status = await runCapture(["status", shortId, "--json"]);
+      expect(status.code).toBe(0);
+      const payload = JSON.parse(status.out);
+      expect(payload.run_id).toBe(runId);
+      expect(payload.status).toBe(testCase.status);
+      expect(payload.short_id).toBe(shortId);
+    });
+  }
+});
+
+describe("resolveRunByInput and loadRunByInput direct resolution", () => {
+  test("resolve the exact full run_id, a 7-char lowercase short hash, a 4-char uppercase short hash, and a 7-char uppercase short hash to the same run", () => {
+    const runId = "20261228-130100-direct-forms";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-direct-repo-"), status: "awaiting_approval" });
+    const statePath = join(runsDir, runId, "state.json");
+
+    const inputs = [
+      runId,
+      shortIdOf(runId),
+      shortIdOf(runId, 4).toUpperCase(),
+      shortIdOf(runId).toUpperCase(),
+    ];
+    for (const input of inputs) {
+      const resolved = resolveRunByInput(input, { runsDir });
+      expect(resolved.runId).toBe(runId);
+      expect(resolved.runsRoot).toBe(runsDir);
+      expect(resolved.paths.statePath).toBe(statePath);
+
+      const loaded = loadRunByInput(input, { runsDir });
+      expect(loaded.runId).toBe(runId);
+      expect(loaded.state.run_id).toBe(runId);
+      expect(loaded.state.status).toBe("awaiting_approval");
+    }
+  });
+
+  test("fallbackToLatest resolves an omitted run ID to the most recently started run", () => {
+    const older = "20261228-130101-fallback-older";
+    const newer = "20261228-130102-fallback-newer";
+    writeRunFixture({
+      runId: older,
+      repoRoot: createTempDir("loom-run-id-fallback-repo-"),
+      status: "completed",
+      startedAt: "2026-12-28T09:00:00.000Z",
+    });
+    writeRunFixture({
+      runId: newer,
+      repoRoot: createTempDir("loom-run-id-fallback-repo-"),
+      status: "awaiting_approval",
+      startedAt: "2026-12-28T10:00:00.000Z",
+    });
+
+    expect(resolveRunByInput(undefined, { runsDir, fallbackToLatest: true }).runId).toBe(newer);
+    expect(loadRunByInput(undefined, { runsDir, fallbackToLatest: true }).state.run_id).toBe(newer);
+
+    // An explicit run ID always wins over the fallback.
+    expect(resolveRunByInput(older, { runsDir, fallbackToLatest: true }).runId).toBe(older);
+  });
+
+  test("fallbackToLatest throws 'No loom runs found' when the runs directory holds no runs", () => {
+    const emptyRoot = createTempDir("loom-run-id-empty-root-");
+    expect(() => resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
+      `No loom runs found in ${emptyRoot}`,
+    );
+    expect(() => loadRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
+      `No loom runs found in ${emptyRoot}`,
+    );
+  });
+
+  test("the empty string is rejected with NOT_FOUND even when a stray state.json sits directly in the runs root", () => {
+    const runId = "20261228-130103-stray-root-state";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-stray-repo-"), status: "awaiting_approval" });
+    writeFileSync(
+      join(runsDir, "state.json"),
+      readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
+      "utf-8",
+    );
+
+    for (const call of [
+      () => resolveRunByInput("", { runsDir }),
+      () => loadRunByInput("", { runsDir }),
+      () => resolveRunByInput("", { runsDir, fallbackToLatest: true }),
+      () => loadRunByInput("", { runsDir, fallbackToLatest: true }),
+    ]) {
+      const err = thrownBy(call);
+      expect(err).toBeInstanceOf(RunIdError);
+      expect((err as RunIdError).code).toBe("NOT_FOUND");
+      expect((err as RunIdError).message).toBe('Run "" not found');
+    }
+  });
+
+  test("a hex prefix shorter than 4 characters throws RunIdError PREFIX_TOO_SHORT", () => {
+    const runId = "20261228-130104-direct-too-short";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-direct-short-repo-"), status: "awaiting_approval" });
+
+    for (const load of [resolveRunByInput, loadRunByInput]) {
+      const err = thrownBy(() => load(shortIdOf(runId, 3), { runsDir }));
+      expect(err).toBeInstanceOf(RunIdError);
+      expect((err as RunIdError).code).toBe("PREFIX_TOO_SHORT");
+      expect((err as RunIdError).message).toContain("too short");
+    }
+  });
+
+  test("an input matching no run throws RunIdError NOT_FOUND", () => {
+    const runId = "20261228-130105-direct-missing";
+    writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-direct-missing-repo-"), status: "awaiting_approval" });
+    const missingPrefix = computeRunHash(runId).startsWith("0000") ? "1111" : "0000";
+
+    for (const input of ["no-such-run", "zzzz", missingPrefix]) {
+      for (const load of [resolveRunByInput, loadRunByInput]) {
+        const err = thrownBy(() => load(input, { runsDir }));
+        expect(err).toBeInstanceOf(RunIdError);
+        expect((err as RunIdError).code).toBe("NOT_FOUND");
+        expect((err as RunIdError).message).toBe(`Run "${input}" not found`);
+      }
+    }
+  });
+
+  test("a colliding 4-char prefix throws RunIdError AMBIGUOUS listing every matching run", () => {
+    const [runA, runB] = findFourCharCollision();
+    const repoRoot = createTempDir("loom-run-id-direct-ambiguous-repo-");
+    writeRunFixture({ runId: runA, repoRoot, status: "awaiting_approval" });
+    writeRunFixture({ runId: runB, repoRoot, status: "awaiting_approval" });
+    const prefix = computeRunHash(runA).slice(0, 4);
+
+    for (const load of [resolveRunByInput, loadRunByInput]) {
+      const err = thrownBy(() => load(prefix, { runsDir }));
+      expect(err).toBeInstanceOf(RunIdError);
+      expect((err as RunIdError).code).toBe("AMBIGUOUS");
+      expect((err as RunIdError).matches?.slice().sort()).toEqual([runA, runB].sort());
+      expect((err as RunIdError).message).toContain(`Run ID prefix "${prefix}" is ambiguous`);
+    }
+  });
+});
+
+/** Run IDs shared by the sibling-run tests; each test starts with an empty runs directory. */
+const SIBLING_RUN_IDS = [
+  "20261228-130201-sibling-alpha",
+  "20261228-130202-sibling-beta",
+] as const;
+
+/** Writes two sibling runs (one awaiting approval, one running) next to a target run. */
+function writeSiblingRuns(repoRoot: string): void {
+  writeRunFixture({ runId: SIBLING_RUN_IDS[0], repoRoot, status: "awaiting_approval" });
+  writeRunFixture({ runId: SIBLING_RUN_IDS[1], repoRoot, status: "running", taskStatus: "running" });
+}
+
+/** Raw state.json and tasks.json text for every run in `runIds`, keyed by `<run>/<file>`. */
+function snapshotRunFiles(runIds: readonly string[]): Record<string, string> {
+  const snapshot: Record<string, string> = {};
+  for (const runId of runIds) {
+    for (const file of ["state.json", "tasks.json"]) {
+      snapshot[`${runId}/${file}`] = readFileSync(join(runsDir, runId, file), "utf-8");
+    }
+  }
+  return snapshot;
+}
+
+/**
+ * Asserts the target run's 7-char short hash is unique among the sibling runs, so resolving it
+ * can only ever match the target. Returns the short ID.
+ */
+function sevenCharShortIdAmongSiblings(runId: string): string {
+  const shortId = shortIdOf(runId);
+  expect(shortId).toHaveLength(7);
+  for (const sibling of SIBLING_RUN_IDS) {
+    expect(shortIdOf(sibling)).not.toBe(shortId);
+  }
+  return shortId;
+}
+
+/** Rewrites fields of a fixture run's state.json, keeping every other field. */
+function patchRunState(statePath: string, patch: Partial<StateFile>): void {
+  writeStateAtomic(statePath, { ...readStateFile(statePath), ...patch });
+}
+
+describe("7-char short hash input with sibling runs present", () => {
+  test("loom show <short-id> prints the header and plan.md for an awaiting_approval run and leaves siblings untouched", async () => {
+    const runId = "20261228-130210-multi-show-ready";
+    const repoRoot = createTempDir("loom-run-id-multi-show-repo-");
+    writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const shown = await runCapture(["show", shortId]);
+
+    expect(shown.code).toBe(0);
+    expect(shown.err).toBe("");
+    expect(shown.out).toContain(`Run:       ${runId} (${shortId})\n`);
+    expect(shown.out).toContain("Status:    awaiting_approval\n");
+    expect(shown.out.endsWith(`\n\n# Plan for ${runId}\n`)).toBe(true);
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom show <short-id> prints the in-progress message and status hint for a planning run", async () => {
+    const runId = "20261228-130211-multi-show-planning";
+    const repoRoot = createTempDir("loom-run-id-multi-planning-repo-");
+    const statePath = writeRunFixture({ runId, repoRoot, status: "planning" });
+    const planLog = join(runsDir, runId, "logs", "plan.log");
+    patchRunState(statePath, { plan_log: planLog });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const shown = await runCapture(["show", shortId]);
+
+    expect(shown.code).toBe(0);
+    expect(shown.err).toBe("");
+    expect(shown.out).toContain(`Planning is still in progress for run "${runId}" (${shortId}) (status: planning).\n`);
+    expect(shown.out).toContain(`Check progress with: loom status ${shortId}\n`);
+    expect(shown.out).toContain(`Plan Log:  ${planLog}\n`);
+    expect(shown.out).not.toContain(`loom status ${runId}`);
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom show <short-id> reports the planning error on stderr and exits 1 for a planning_failed run", async () => {
+    const runId = "20261228-130212-multi-show-failed";
+    const repoRoot = createTempDir("loom-run-id-multi-failed-repo-");
+    const statePath = writeRunFixture({ runId, repoRoot, status: "planning_failed" });
+    patchRunState(statePath, { planning_error: "planner exited with code 2" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const shown = await runCapture(["show", shortId]);
+
+    expect(shown.code).toBe(1);
+    expect(shown.out).toBe("");
+    expect(shown.err).toContain(`Planning failed for run "${runId}" (${shortId}) (status: planning_failed).\n`);
+    expect(shown.err).toContain("Planning Error: planner exited with code 2\n");
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom show <short-id> prints a Merged header and plan.md for a merged run, and a Status line for a completed run", async () => {
+    const mergedId = "20261228-130213-multi-show-merged";
+    const completedId = "20261228-130214-multi-show-completed";
+    const repoRoot = createTempDir("loom-run-id-multi-merged-repo-");
+    writeRunFixture({
+      runId: mergedId,
+      repoRoot,
+      status: "completed",
+      mergedAt: "2026-12-28T13:00:00.000Z",
+    });
+    writeRunFixture({ runId: completedId, repoRoot, status: "completed" });
+    writeSiblingRuns(repoRoot);
+    const mergedShort = sevenCharShortIdAmongSiblings(mergedId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const merged = await runCapture(["show", mergedShort]);
+    expect(merged.code).toBe(0);
+    expect(merged.err).toBe("");
+    expect(merged.out).toContain(`Run:       ${mergedId} (${mergedShort})\n`);
+    expect(merged.out).toContain("Status:    merged\n");
+    expect(merged.out).toContain(`Merged:    ${formatLocalTimestamp("2026-12-28T13:00:00.000Z")}\n`);
+    expect(merged.out.endsWith(`\n\n# Plan for ${mergedId}\n`)).toBe(true);
+
+    const completedShort = sevenCharShortIdAmongSiblings(completedId);
+    const completed = await runCapture(["show", completedShort]);
+    expect(completed.code).toBe(0);
+    expect(completed.out).toContain("Status:    completed\n");
+    expect(completed.out).not.toContain("Merged:");
+    expect(completed.out.endsWith(`\n\n# Plan for ${completedId}\n`)).toBe(true);
+
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom status <short-id> renders the table and JSON for the target run and leaves siblings untouched", async () => {
+    const runId = "20261228-130215-multi-status";
+    const repoRoot = createTempDir("loom-run-id-multi-status-repo-");
+    writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const table = await runCapture(["status", shortId]);
+    expect(table.code).toBe(0);
+    expect(table.err).toBe("");
+    expect(table.out).toContain(`Run:       ${runId} (${shortId})\n`);
+    expect(table.out).not.toContain(SIBLING_RUN_IDS[0]);
+    expect(table.out).not.toContain(SIBLING_RUN_IDS[1]);
+
+    const json = await runCapture(["status", shortId, "--json"]);
+    expect(json.code).toBe(0);
+    const payload = JSON.parse(json.out) as { run_id: string; short_id: string; status: string };
+    expect(payload.run_id).toBe(runId);
+    expect(payload.short_id).toBe(shortId);
+    expect(payload.status).toBe("awaiting_approval");
+
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom approve <short-id> starts only the target run and leaves siblings untouched", async () => {
+    const runId = "20261228-130216-multi-approve";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["approve", shortId], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424261;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toContain(`Approved run "${runId}"`);
+    expect(spawned.map((opts) => opts.runId)).toEqual([runId]);
+    expect(readStateFile(statePath).status).toBe("running");
+    expect(readStateFile(statePath).pid).toBe(424261);
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom retry <short-id> <task-id> re-queues only the target run's blocked task and leaves siblings untouched", async () => {
+    const runId = "20261228-130217-multi-retry";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "partial_failure",
+      taskStatus: "blocked",
+    });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["retry", shortId, "t1"], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424262;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(spawned.map((opts) => opts.runId)).toEqual([runId]);
+    expect(readStateFile(statePath).tasks.t1?.status).not.toBe("blocked");
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom merge <short-id> merges only the target run's feature branch and leaves siblings untouched", async () => {
+    const runId = "20261228-130218-multi-merge";
+    const featureBranch = `feat/${runId}`;
+    const repoRoot = await createGitRepo();
+    expect((await runGit(["checkout", "-b", featureBranch], repoRoot)).exitCode).toBe(0);
+    writeFileSync(join(repoRoot, "feature.txt"), "feature\n", "utf-8");
+    await runGit(["add", "-A"], repoRoot);
+    expect((await runGit(["commit", "-m", "feature work"], repoRoot)).exitCode).toBe(0);
+    expect((await runGit(["checkout", "main"], repoRoot)).exitCode).toBe(0);
+    const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const result = await runCapture(["merge", shortId], { cwd: repoRoot });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toContain(`Merged run "${runId}"`);
+    const state = readStateFile(statePath);
+    expect(state.merged_at).not.toBeNull();
+    expect(state.merge_commit).toBe(await getHeadSha(repoRoot));
+    expect((await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot)).exitCode).not.toBe(0);
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom abort <short-id> aborts only the target run and leaves a running sibling untouched", async () => {
+    const runId = "20261228-130219-multi-abort";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "running",
+      pid: null,
+      taskStatus: "running",
+    });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const result = await runCapture(["abort", shortId], { cwd: repoRoot });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toContain(`Aborted run "${runId}"`);
+    const state = readStateFile(statePath);
+    expect(state.status).toBe("aborted");
+    expect(state.pid).toBeNull();
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom pr <short-id> pushes, opens the PR, prints its URL, and persists pr_url on the target run only", async () => {
+    const runId = "20261228-130220-multi-pr-create";
+    const repoRoot = await createGitRepo();
+    const remoteDir = createTempDir("loom-run-id-multi-pr-remote-");
+    await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
+    await runGit(["remote", "add", "origin", remoteDir], repoRoot);
+    await runGit(["branch", `feat/${runId}`], repoRoot);
+    const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+    const prUrl = "https://github.com/loom-test/short-id-target/pull/7";
+
+    const pushes: string[][] = [];
+    const ghCalls: string[][] = [];
+    const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: "" });
+    const runner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        if (args[0] === "push") {
+          pushes.push(args);
+          return ok("");
+        }
+        if (args[0] === "remote" && args[1] === "get-url" && args[2] === "--push") {
+          return ok("https://github.com/loom-test/short-id-target.git\n");
+        }
+        return defaultPrCommandRunner.runGit(args, cwd);
+      },
+      async runGh(args) {
+        ghCalls.push(args);
+        if (args[0] === "auth") {
+          return ok("Logged in to github.com\n");
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          return ok(`${prUrl}\n`);
+        }
+        return { exitCode: 1, stdout: "", stderr: "no pull request found" };
+      },
+    };
+
+    const result = await runCapture(["pr", shortId, "--title", "Ship short ids"], {
+      cwd: repoRoot,
+      prCommandRunner: runner,
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toContain(`Pull requests for run "${runId}":`);
+    expect(result.out).toContain(`${prUrl} (created)`);
+    expect(pushes).toEqual([["push", "-u", "origin", `feat/${runId}`]]);
+    const create = ghCalls.find((args) => args[0] === "pr" && args[1] === "create");
+    expect(create?.[create.indexOf("--title") + 1]).toBe("Ship short ids");
+
+    const state = readStateFile(statePath);
+    expect(state.pr_url).toBe(prUrl);
+    expect(state.pr_urls).toEqual({ default: prUrl });
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom replan <short-id> revises only the target run's plan and leaves siblings untouched", async () => {
+    const runId = "20261228-130221-multi-replan";
+    const repoRoot = createTempDir("loom-run-id-multi-replan-repo-");
+    const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const result = await runCapture(["replan", shortId, "Keep one task"], {
+      cwd: repoRoot,
+      adapters: createPlannerAdapters(),
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Updated Run ID: ${runId}`);
+    expect(readStateFile(statePath).status).toBe("awaiting_approval");
+    const tasks = JSON.parse(readFileSync(join(runsDir, runId, "tasks.json"), "utf-8")) as TasksFile;
+    expect(tasks.tasks[0]?.title).toBe("Replanned task");
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom resume <short-id> restarts only the target run's daemon and leaves siblings untouched", async () => {
+    const runId = "20261228-130222-multi-resume";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "running",
+      pid: 999999,
+      taskStatus: "running",
+    });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["resume", shortId], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424263;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toContain(`Resumed run "${runId}"`);
+    expect(spawned.map((opts) => opts.runId)).toEqual([runId]);
+    expect(readStateFile(statePath).pid).toBe(424263);
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom _plan <short-id> runs the planner for only the target run and leaves siblings untouched", async () => {
+    const runId = "20261228-130223-multi-worker-plan";
+    const repoRoot = await createGitRepo();
+    const runDir = join(runsDir, runId);
+    const statePath = writeRunFixture({ runId, repoRoot, status: "planning" });
+    writeFileSync(join(runDir, "spec.md"), "# Spec\n\nShort ids everywhere.\n", "utf-8");
+    patchRunState(statePath, {
+      repos: {
+        default: { path: repoRoot, base_branch: "main", feature_branch: `feat/${runId}` },
+      },
+    });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    const result = await runCapture(["_plan", shortId], {
+      cwd: repoRoot,
+      adapters: createPlannerAdapters(),
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Planner worker finished for run "${runId}"`);
+    expect(readStateFile(statePath).status).toBe("awaiting_approval");
+    const tasks = JSON.parse(readFileSync(join(runDir, "tasks.json"), "utf-8")) as TasksFile;
+    expect(tasks.tasks[0]?.title).toBe("Replanned task");
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom _daemon <short-id> reports a failure for a corrupt tasks.json, marks only the target partial_failure, and leaves siblings untouched", async () => {
+    const runId = "20261228-130224-multi-worker-daemon";
+    const repoRoot = createTempDir("loom-run-id-multi-daemon-repo-");
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "running",
+      pid: null,
+      taskStatus: "running",
+    });
+    // A corrupt tasks.json makes the daemon fail before any task runs, so the target is marked
+    // partial_failure deterministically without spawning agents.
+    writeFileSync(join(runsDir, runId, "tasks.json"), "{ invalid json", "utf-8");
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    let stderr = "";
+    const code = await runCli(["_daemon", shortId], {
+      cwd: repoRoot,
+      stdout: () => {},
+      stderr: (text) => {
+        stderr += text;
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(stderr).toContain("Daemon failed:");
+    const state = readStateFile(statePath);
+    expect(state.run_id).toBe(runId);
+    expect(state.status).toBe("partial_failure");
+    expect(state.pid).toBeNull();
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+
+  test("loom _daemon <short-id> runs a valid target run to completion, exits 0, and leaves siblings untouched", async () => {
+    const runId = "20261228-130225-multi-worker-daemon-ok";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "running",
+      pid: null,
+      taskStatus: "running",
+    });
+    // An empty task list lets the daemon finish without invoking any agent, so the only
+    // state transition is the target's running -> completed.
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [],
+    };
+    writeFileSync(join(runsDir, runId, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
+    patchRunState(statePath, { tasks: {} });
+    writeSiblingRuns(repoRoot);
+    const shortId = sevenCharShortIdAmongSiblings(runId);
+    const before = snapshotRunFiles(SIBLING_RUN_IDS);
+
+    let out = "";
+    let err = "";
+    const code = await runCli(["_daemon", shortId], {
+      cwd: repoRoot,
+      adapters: createPlannerAdapters(),
+      stdout: (text) => {
+        out += text;
+      },
+      stderr: (text) => {
+        err += text;
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(err).not.toContain("Daemon failed:");
+    expect(out).toContain(`Daemon started for run "${runId}"`);
+    expect(out).toContain(`Daemon finished for run "${runId}" with status: completed`);
+    const state = readStateFile(statePath);
+    expect(state.run_id).toBe(runId);
+    expect(state.status).toBe("completed");
+    expect(state.stage).toBe("done");
+    expect(state.error).toBeNull();
+    expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
+  });
+});
+
+/** Every subcommand that accepts a `<run-id>`, with a builder for its argv given the run reference. */
+const RUN_REF_COMMANDS: ReadonlyArray<{ name: string; argv: (ref: string) => string[] }> = [
+  { name: "show", argv: (ref) => ["show", ref] },
+  { name: "status", argv: (ref) => ["status", ref] },
+  { name: "approve", argv: (ref) => ["approve", ref] },
+  { name: "retry", argv: (ref) => ["retry", ref, "t1"] },
+  { name: "merge", argv: (ref) => ["merge", ref] },
+  { name: "abort", argv: (ref) => ["abort", ref] },
+  { name: "pr", argv: (ref) => ["pr", ref] },
+  { name: "replan", argv: (ref) => ["replan", ref, "Keep one task"] },
+  { name: "resume", argv: (ref) => ["resume", ref] },
+];
+
+/**
+ * Runs a command with every side-effecting dependency recorded rather than performed, so a test
+ * can assert that a rejected reference triggered no daemon, planner, or `gh`/`git push` call.
+ */
+async function runRecordingSideEffects(
+  argv: string[],
+  cwd: string,
+): Promise<{ code: number; out: string; err: string; effects: string[] }> {
+  const effects: string[] = [];
+  const result = await runCapture(argv, {
+    cwd,
+    spawnDaemon: () => {
+      effects.push("spawnDaemon");
+      return 1;
+    },
+    spawnPlanner: () => {
+      effects.push("spawnPlanner");
+      return 1;
+    },
+    prCommandRunner: {
+      async runGit(args) {
+        effects.push(`git ${args.join(" ")}`);
+        return { exitCode: 1, stdout: "", stderr: "" };
+      },
+      async runGh(args) {
+        effects.push(`gh ${args.join(" ")}`);
+        return { exitCode: 1, stdout: "", stderr: "" };
+      },
+    },
+    adapters: createPlannerAdapters(),
+  });
+  return { ...result, effects };
+}
+
+describe("cross-subcommand <run-id> error consistency", () => {
+  test("a 3-char hex prefix fails with PREFIX_TOO_SHORT on every subcommand, without touching any run", async () => {
+    const runId = "20261228-130230-consistency-short";
+    const repoRoot = createTempDir("loom-run-id-consistency-short-repo-");
+    writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+    writeSiblingRuns(repoRoot);
+    const allRuns = [runId, ...SIBLING_RUN_IDS];
+    const before = snapshotRunFiles(allRuns);
+    const threeChar = shortIdOf(runId, 3);
+    const outside = createTempDir("loom-run-id-consistency-cwd-");
+
+    for (const command of RUN_REF_COMMANDS) {
+      const result = await runRecordingSideEffects(command.argv(threeChar), outside);
+      expect({ command: command.name, code: result.code }).toEqual({ command: command.name, code: 1 });
+      expect({ command: command.name, out: result.out }).toEqual({ command: command.name, out: "" });
+      expect(result.err).toContain("Short hash prefix");
+      expect(result.err).toContain("too short");
+      expect(result.err).toContain("at least 4 hex characters");
+      expect({ command: command.name, effects: result.effects }).toEqual({
+        command: command.name,
+        effects: [],
+      });
+    }
+
+    expect(snapshotRunFiles(allRuns)).toEqual(before);
+  });
+
+  test("an ambiguous 4-char prefix fails with AMBIGUOUS on every subcommand, lists both runs, and touches neither", async () => {
+    const [runA, runB] = findFourCharCollision();
+    const repoRoot = createTempDir("loom-run-id-consistency-ambiguous-repo-");
+    writeRunFixture({ runId: runA, repoRoot, status: "awaiting_approval" });
+    writeRunFixture({ runId: runB, repoRoot, status: "running", taskStatus: "running" });
+    const prefix = computeRunHash(runA).slice(0, 4);
+    const before = snapshotRunFiles([runA, runB]);
+    const outside = createTempDir("loom-run-id-consistency-ambiguous-cwd-");
+
+    for (const command of RUN_REF_COMMANDS) {
+      const result = await runRecordingSideEffects(command.argv(prefix), outside);
+      expect({ command: command.name, code: result.code }).toEqual({ command: command.name, code: 1 });
+      expect({ command: command.name, out: result.out }).toEqual({ command: command.name, out: "" });
+      expect(result.err).toContain(`Run ID prefix "${prefix}" is ambiguous`);
+      expect(result.err).toContain(runA);
+      expect(result.err).toContain(runB);
+      expect({ command: command.name, effects: result.effects }).toEqual({
+        command: command.name,
+        effects: [],
+      });
+    }
+
+    expect(snapshotRunFiles([runA, runB])).toEqual(before);
   });
 });

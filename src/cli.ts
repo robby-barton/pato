@@ -592,13 +592,16 @@ export function formatRunStatus(state: {
  * Resolves a user-supplied `<run-id>` (a full run ID or a Git-style short hash prefix of at
  * least 4 hex characters) to the canonical run ID, which is also the run directory name.
  *
- * An existing exact directory name is returned directly without scanning every run.
+ * An existing exact directory name is returned directly without scanning every run. The empty
+ * string never takes that fast path, so it cannot match a stray `state.json` directly inside
+ * `runsRoot`; it falls through to `resolveRunId` and fails with `NOT_FOUND`.
  *
  * @throws {RunIdError} when the input matches no run (`NOT_FOUND`), is a hex prefix shorter
  *   than 4 characters (`PREFIX_TOO_SHORT`), or matches several runs (`AMBIGUOUS`).
  */
 export function resolveRunIdInDir(runsRoot: string, input: string): string {
   if (
+    input.length > 0 &&
     !input.includes("/") &&
     !input.includes("\\") &&
     input !== "." &&
@@ -1179,13 +1182,33 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   }
 }
 
-function ensureRunExists(runsRoot: string, runId: string): {
+/** Absolute paths of the files that make up a run directory. */
+export interface RunPaths {
   runDir: string;
   tasksPath: string;
   planPath: string;
   specPath: string;
   statePath: string;
-} {
+}
+
+/** A `<run-id>` input resolved to its canonical run ID and verified to exist on disk. */
+export type ResolvedRun = {
+  runsRoot: string;
+  runId: string;
+  paths: RunPaths;
+};
+
+/** A resolved run whose `state.json` has been read. */
+export type LoadedRun = ResolvedRun & { state: StateFile };
+
+export interface LoadRunOptions {
+  globalConfigPath?: string;
+  runsDir?: string;
+  /** Resolve an omitted run ID to the most recently started run instead of failing. */
+  fallbackToLatest?: boolean;
+}
+
+function ensureRunExists(runsRoot: string, runId: string): RunPaths {
   const runDir = getRunDir(runsRoot, runId);
   const statePath = join(runDir, "state.json");
   if (!existsSync(runDir) || !existsSync(statePath)) {
@@ -1198,6 +1221,50 @@ function ensureRunExists(runsRoot: string, runId: string): {
     specPath: join(runDir, "spec.md"),
     statePath,
   };
+}
+
+/**
+ * The single entry point every `<run-id>`-accepting subcommand uses to turn raw user input into an
+ * existing run. The input may be a full run ID or a Git-style short hash prefix; it is resolved
+ * through `resolveRunIdInDir` (backed by `resolveRunId`) and the run's files are verified with
+ * `ensureRunExists`, which is called only here.
+ *
+ * When `rawRunId` is `undefined` and `fallbackToLatest` is set, the most recently started run is
+ * used instead.
+ *
+ * @throws {RunIdError} when the input matches no run, is too short, or is ambiguous.
+ * @throws {Error} when no run exists to fall back to or the run directory is incomplete.
+ */
+export function resolveRunByInput(
+  rawRunId: string | undefined,
+  options: LoadRunOptions = {},
+): ResolvedRun {
+  const runsRoot = getRunsRoot({
+    globalConfigPath: options.globalConfigPath,
+    runsDir: options.runsDir,
+  });
+  let runId: string;
+  if (rawRunId === undefined && options.fallbackToLatest) {
+    const latest = findMostRecentRunId(runsRoot);
+    if (!latest) {
+      throw new Error(`No loom runs found in ${runsRoot}`);
+    }
+    runId = latest;
+  } else {
+    runId = resolveRunIdInDir(runsRoot, rawRunId ?? "");
+  }
+  return { runsRoot, runId, paths: ensureRunExists(runsRoot, runId) };
+}
+
+/**
+ * Resolves `rawRunId` with {@link resolveRunByInput} and reads the run's `state.json`.
+ */
+export function loadRunByInput(
+  rawRunId: string | undefined,
+  options: LoadRunOptions = {},
+): LoadedRun {
+  const resolved = resolveRunByInput(rawRunId, options);
+  return { ...resolved, state: readStateFile(resolved.paths.statePath) };
 }
 
 /**
@@ -1625,13 +1692,7 @@ async function handleReplan(
     throw new Error('Usage: loom replan <run-id> "<feedback>"');
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  const state = readStateFile(paths.statePath);
+  const { runId, paths, state } = loadRunByInput(rawRunId, deps);
   if (state.status !== "awaiting_approval") {
     throw new Error(
       `Cannot replan run "${runId}": status is "${state.status}" (must be "awaiting_approval")`,
@@ -1740,13 +1801,9 @@ async function handleApprove(
     throw new Error("Usage: loom approve <run-id> [--foreground]");
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  let state = readStateFile(paths.statePath);
+  const loaded = loadRunByInput(rawRunId, deps);
+  const { runsRoot, runId, paths } = loaded;
+  let state = loaded.state;
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
@@ -1903,21 +1960,10 @@ function handleStatus(
   deps: Required<Pick<CliDependencies, "stdout">> &
     Pick<CliDependencies, "cwd" | "globalConfigPath" | "runsDir">,
 ): number {
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
+  const { runsRoot, runId, paths, state } = loadRunByInput(args[0], {
+    ...deps,
+    fallbackToLatest: true,
   });
-  const rawRunId = args[0];
-  const runId =
-    rawRunId !== undefined
-      ? resolveRunIdInDir(runsRoot, rawRunId)
-      : findMostRecentRunId(runsRoot);
-  if (!runId) {
-    throw new Error(`No loom runs found in ${runsRoot}`);
-  }
-
-  const paths = ensureRunExists(runsRoot, runId);
-  const state = readStateFile(paths.statePath);
   const pidAlive = isPidAlive(state.pid);
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
 
@@ -1960,13 +2006,7 @@ export function handleShow(
     throw new Error("Usage: loom show <run-id>");
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  const state = readStateFile(paths.statePath);
+  const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
 
   if (state.status === "planning") {
@@ -2041,13 +2081,9 @@ async function handleResume(
     throw new Error("Usage: loom resume <run-id> [--foreground]");
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  let state = readStateFile(paths.statePath);
+  const loaded = loadRunByInput(rawRunId, deps);
+  const { runsRoot, runId, paths } = loaded;
+  let state = loaded.state;
 
   if (state.status === "running" && isPidAlive(state.pid)) {
     throw new Error(`Run "${runId}" is already running (pid ${state.pid})`);
@@ -2195,13 +2231,9 @@ async function handleRetry(
     );
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  const previousState = readStateFile(paths.statePath);
+  const loaded = loadRunByInput(rawRunId, deps);
+  const { runsRoot, runId, paths } = loaded;
+  const previousState = loaded.state;
   let state = previousState;
 
   if (state.status === "running" && isPidAlive(state.pid)) {
@@ -2707,13 +2739,7 @@ async function handlePr(
   const draft = flags.get("--draft") === true;
   const dryRun = flags.get("--dry-run") === true;
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  const state = readStateFile(paths.statePath);
+  const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
   const tasksFile = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
@@ -2794,13 +2820,7 @@ async function handleMerge(
   const squash = flags.get("--squash") === true;
   const keepBranch = flags.get("--keep-branch") === true;
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  const state = readStateFile(paths.statePath);
+  const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
   // Hash the stored run_id so the short ID resolves via short-ID lookup; fall back to the
   // directory name (`runId`) when the runs root cannot be listed.
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
@@ -3084,13 +3104,7 @@ async function handleAbort(
     throw new Error("Usage: loom abort <run-id>");
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const runId = resolveRunIdInDir(runsRoot, rawRunId);
-  const paths = ensureRunExists(runsRoot, runId);
-  const state = readStateFile(paths.statePath);
+  const { runId, paths, state } = loadRunByInput(rawRunId, deps);
 
   // Resolve all repositories before signaling the daemon so a failed legacy resolution
   // cannot leave a stopped daemon behind a run still marked running.
@@ -3367,8 +3381,8 @@ async function handlePlanWorker(
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom _plan <run-id>");
   }
 
@@ -3376,11 +3390,7 @@ async function handlePlanWorker(
     deps.stdout(`[${new Date().toISOString()}] ${msg}\n`);
   };
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const paths = ensureRunExists(runsRoot, runId);
+  const { runId, paths } = resolveRunByInput(rawRunId, deps);
   const shutdown = installShutdownSignalHandlers();
   try {
     await waitForPlanPidHandoff(paths.runDir, shutdown.controller.signal);
@@ -3486,16 +3496,12 @@ async function handleDaemon(
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
-  const runId = args[0];
-  if (!runId) {
+  const rawRunId = args[0];
+  if (!rawRunId) {
     throw new Error("Usage: loom _daemon <run-id>");
   }
 
-  const runsRoot = getRunsRoot({
-    globalConfigPath: deps.globalConfigPath,
-    runsDir: deps.runsDir,
-  });
-  const paths = ensureRunExists(runsRoot, runId);
+  const { runId, paths } = resolveRunByInput(rawRunId, deps);
   const log = (msg: string) => {
     deps.stdout(`[${new Date().toISOString()}] ${msg}\n`);
   };
