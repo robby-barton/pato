@@ -421,6 +421,159 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(shown.out).toBe(`# Plan for ${runId}\n`);
   });
 
+  test("an uppercase 4-char prefix resolves to the canonical run for approve", async () => {
+    const runId = "20261228-120012-approve-upper";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["approve", shortIdOf(runId, 4).toUpperCase()], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424250;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Approved run "${runId}"`);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.runId).toBe(runId);
+    expect(spawned[0]!.runDir).toBe(join(runsDir, runId));
+    expect(readStateFile(statePath).status).toBe("running");
+    expect(readStateFile(statePath).pid).toBe(424250);
+  });
+
+  test("an uppercase 4-char prefix resolves to the canonical run for replan", async () => {
+    const runId = "20261228-120013-replan-upper";
+    const repoRoot = createTempDir("loom-run-id-replan-upper-repo-");
+    const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
+
+    const result = await runCapture(["replan", shortIdOf(runId, 4).toUpperCase(), "Keep one task"], {
+      cwd: repoRoot,
+      adapters: createPlannerAdapters(),
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Updated Run ID: ${runId}`);
+    expect(readStateFile(statePath).status).toBe("awaiting_approval");
+    const tasks = JSON.parse(readFileSync(join(runsDir, runId, "tasks.json"), "utf-8")) as TasksFile;
+    expect(tasks.tasks[0]?.title).toBe("Replanned task");
+  });
+
+  test("an uppercase 4-char prefix resolves to the canonical run for resume", async () => {
+    const runId = "20261228-120014-resume-upper";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "running",
+      pid: 999999,
+      taskStatus: "running",
+    });
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["resume", shortIdOf(runId, 4).toUpperCase()], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424251;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Resumed run "${runId}"`);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.runId).toBe(runId);
+    expect(readStateFile(statePath).pid).toBe(424251);
+  });
+
+  test("an uppercase 4-char prefix resolves to the canonical run for retry", async () => {
+    const runId = "20261228-120015-retry-upper";
+    const repoRoot = await createGitRepo();
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "partial_failure",
+      taskStatus: "blocked",
+    });
+
+    const spawned: SpawnDaemonOptions[] = [];
+    const result = await runCapture(["retry", shortIdOf(runId, 4).toUpperCase(), "t1"], {
+      cwd: repoRoot,
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return 424252;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]!.runId).toBe(runId);
+    expect(readStateFile(statePath).tasks.t1?.status).not.toBe("blocked");
+  });
+
+  test("an uppercase 4-char prefix resolves to the canonical run for merge", async () => {
+    const runId = "20261228-120016-merge-upper";
+    const featureBranch = `feat/${runId}`;
+    const repoRoot = await createGitRepo();
+    expect((await runGit(["checkout", "-b", featureBranch], repoRoot)).exitCode).toBe(0);
+    writeFileSync(join(repoRoot, "feature.txt"), "feature\n", "utf-8");
+    await runGit(["add", "-A"], repoRoot);
+    expect((await runGit(["commit", "-m", "feature work"], repoRoot)).exitCode).toBe(0);
+    expect((await runGit(["checkout", "main"], repoRoot)).exitCode).toBe(0);
+    const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
+
+    const result = await runCapture(["merge", shortIdOf(runId, 4).toUpperCase()], { cwd: repoRoot });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Merged run "${runId}"`);
+    const state = readStateFile(statePath);
+    expect(state.merged_at).not.toBeNull();
+    expect(state.merge_commit).toBe(await getHeadSha(repoRoot));
+    expect((await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot)).exitCode).not.toBe(0);
+  });
+
+  test("an uppercase 4-char prefix resolves to the canonical run for pr --dry-run", async () => {
+    const runId = "20261228-120017-pr-upper";
+    const repoRoot = await createGitRepo();
+    const remoteDir = createTempDir("loom-run-id-pr-upper-remote-");
+    await runGit(["init", "--bare", "-b", "main", remoteDir], repoRoot);
+    await runGit(["remote", "add", "origin", remoteDir], repoRoot);
+    await runGit(["branch", `feat/${runId}`], repoRoot);
+    const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
+
+    const result = await runCapture(["pr", shortIdOf(runId, 4).toUpperCase(), "--dry-run", "--title", "Ship upper ids"], {
+      cwd: repoRoot,
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(result.out).toContain(`git push -u origin feat/${runId}`);
+    expect(result.out).toContain(runId);
+    expect(readStateFile(statePath).pr_url).toBeUndefined();
+  });
+
+  test("an uppercase 4-char prefix resolves to the canonical run for abort", async () => {
+    const runId = "20261228-120018-abort-upper";
+    const repoRoot = createTempDir("loom-run-id-abort-upper-repo-");
+    const statePath = writeRunFixture({
+      runId,
+      repoRoot,
+      status: "running",
+      pid: null,
+      taskStatus: "running",
+    });
+
+    const result = await runCapture(["abort", shortIdOf(runId, 4).toUpperCase()], { cwd: repoRoot });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`Aborted run "${runId}"`);
+    const state = readStateFile(statePath);
+    expect(state.status).toBe("aborted");
+    expect(state.pid).toBeNull();
+  });
+
   test("a prefix shorter than 4 hex characters fails with a clear error", async () => {
     const runId = "20261228-120010-too-short";
     writeRunFixture({ runId, repoRoot: createTempDir("loom-run-id-short-repo-"), status: "awaiting_approval" });
