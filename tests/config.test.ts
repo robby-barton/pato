@@ -8,9 +8,17 @@ import {
   expandTilde,
   getDefaultRunsDir,
   loadConfig,
+  loadWorkspaces,
   resolveRunsDir,
+  resolveWorkspace,
+  resolveWorkspacePaths,
 } from "../src/config.ts";
-import { RunStateSchema, TasksFileSchema } from "../src/schemas.ts";
+import {
+  RepoTargetSchema,
+  RunStateSchema,
+  TaskSchema,
+  TasksFileSchema,
+} from "../src/schemas.ts";
 
 let savedLoomRunsDir: string | undefined;
 let savedXdgStateHome: string | undefined;
@@ -573,5 +581,268 @@ describe("run repo_root schema", () => {
     });
     expect(parsed.merged_at).toBe(mergedAt);
     expect(parsed.merge_commit).toBe(mergeCommit);
+  });
+});
+
+describe("named workspaces", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+  let repoRoot: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "loom-workspaces-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+    repoRoot = join(tempDir, "repo");
+    mkdirSync(repoRoot, { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test("loadConfig and loadWorkspaces resolve named workspaces", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+workspaces:
+  acme:
+    api: repos/api
+    web: ../web
+`,
+      "utf-8",
+    );
+
+    const expected = {
+      acme: {
+        api: resolve(tempDir, "repos/api"),
+        web: resolve(tempDir, "../web"),
+      },
+    };
+
+    const config = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+    expect(config.workspaces).toEqual(expected);
+    expect(loadWorkspaces(globalConfigPath)).toEqual(expected);
+    expect(resolveWorkspace("acme", { globalConfigPath })).toEqual(expected.acme);
+  });
+
+  test("returns empty workspaces when config file or workspaces are absent", () => {
+    expect(loadWorkspaces(globalConfigPath)).toEqual({});
+    expect(resolveWorkspacePaths(undefined, globalConfigPath)).toEqual({});
+
+    writeFileSync(globalConfigPath, "defaults:\n  harness: pi\n", "utf-8");
+    expect(loadWorkspaces(globalConfigPath)).toEqual({});
+  });
+
+  test("expands ~ and ~/... in workspace repo paths", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+workspaces:
+  personal:
+    home: "~"
+    project: "~/projects/app"
+    trimmed: "  ~/trimmed  "
+`,
+      "utf-8",
+    );
+
+    expect(loadWorkspaces(globalConfigPath)).toEqual({
+      personal: {
+        home: homedir(),
+        project: join(homedir(), "projects/app"),
+        trimmed: join(homedir(), "trimmed"),
+      },
+    });
+  });
+
+  test("resolves relative workspace paths against the config directory regardless of cwd", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+workspaces:
+  acme:
+    api: repos/api
+`,
+      "utf-8",
+    );
+    const expected = {
+      acme: { api: resolve(tempDir, "repos/api") },
+    };
+    const otherCwd = join(tempDir, "elsewhere");
+    mkdirSync(otherCwd, { recursive: true });
+    const originalCwd = process.cwd();
+
+    try {
+      expect(loadWorkspaces(globalConfigPath)).toEqual(expected);
+      process.chdir(otherCwd);
+      expect(loadWorkspaces(globalConfigPath)).toEqual(expected);
+      expect(resolveWorkspace("acme", { globalConfigPath })).toEqual(expected.acme);
+      const config = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+      expect(config.workspaces).toEqual(expected);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  test("resolveWorkspace throws a clear error for unknown workspace names", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+workspaces:
+  alpha:
+    api: /tmp/alpha
+  beta:
+    web: /tmp/beta
+`,
+      "utf-8",
+    );
+
+    expect(() => resolveWorkspace("missing", { globalConfigPath })).toThrow(
+      /Unknown workspace "missing"/,
+    );
+    expect(() => resolveWorkspace("missing", { globalConfigPath })).toThrow(/alpha/);
+    expect(() => resolveWorkspace("missing", { globalConfigPath })).toThrow(/beta/);
+  });
+
+  test("resolveWorkspace reports when no workspaces are configured", () => {
+    expect(() => resolveWorkspace("missing", { globalConfigPath })).toThrow(
+      /No workspaces are configured/,
+    );
+  });
+
+  test("throws a clear error on invalid workspace config", () => {
+    writeFileSync(
+      globalConfigPath,
+      `
+workspaces:
+  acme:
+    api: ""
+`,
+      "utf-8",
+    );
+
+    expect(() => loadWorkspaces(globalConfigPath)).toThrow(/Invalid global config/);
+    expect(() =>
+      loadConfig({ globalConfigPath, repoRoot, warn: () => {} }),
+    ).toThrow(/Invalid global config/);
+
+    writeFileSync(globalConfigPath, "workspaces:\n  - not-a-map\n", "utf-8");
+    expect(() => loadWorkspaces(globalConfigPath)).toThrow(/Invalid global config/);
+  });
+});
+
+describe("N-repo schema validation", () => {
+  const repoTarget = {
+    path: "/tmp/api",
+    base_branch: "main",
+    feature_branch: "feat/run-1",
+  };
+  const repos = {
+    api: repoTarget,
+    web: {
+      path: "/tmp/web",
+      base_branch: "main",
+      feature_branch: "feat/run-1",
+    },
+  };
+  const baseTasks = {
+    run_id: "run-1",
+    base_branch: "main",
+    feature_branch: "feat/run-1",
+    tasks: [] as Array<Record<string, unknown>>,
+  };
+
+  test("RepoTargetSchema accepts valid targets and rejects invalid ones", () => {
+    expect(RepoTargetSchema.safeParse(repoTarget).success).toBe(true);
+
+    expect(RepoTargetSchema.safeParse({ ...repoTarget, path: "relative/api" }).success).toBe(
+      false,
+    );
+    expect(
+      RepoTargetSchema.safeParse({ ...repoTarget, path: "relative/api" }).error?.issues[0]
+        ?.message,
+    ).toContain("absolute path");
+    expect(
+      RepoTargetSchema.safeParse({ ...repoTarget, base_branch: "" }).success,
+    ).toBe(false);
+    expect(
+      RepoTargetSchema.safeParse({ ...repoTarget, feature_branch: "" }).success,
+    ).toBe(false);
+  });
+
+  test("TaskSchema defaults repo to default", () => {
+    const parsed = TaskSchema.parse({
+      id: "t1",
+      title: "Do the thing",
+      instructions: "Change the code",
+    });
+    expect(parsed.repo).toBe("default");
+  });
+
+  test("TasksFileSchema accepts a valid multi-repo tasks file", () => {
+    const result = TasksFileSchema.safeParse({
+      ...baseTasks,
+      repos,
+      tasks: [
+        { id: "t1", title: "API", instructions: "Do API", repo: "api" },
+        { id: "t2", title: "Web", instructions: "Do Web", repo: "web" },
+      ],
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.repos).toEqual(repos);
+      expect(result.data.tasks.map((task) => task.repo)).toEqual(["api", "web"]);
+    }
+  });
+
+  test("TasksFileSchema rejects tasks referencing unknown repo aliases when repos is present", () => {
+    const result = TasksFileSchema.safeParse({
+      ...baseTasks,
+      repos,
+      tasks: [
+        { id: "t1", title: "Mobile", instructions: "Do mobile", repo: "mobile" },
+      ],
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0]?.message).toContain("mobile");
+      expect(result.error.issues[0]?.message).toContain("not defined in repos");
+    }
+  });
+
+  test("TasksFileSchema rejects tasks using default when default is not in repos", () => {
+    const result = TasksFileSchema.safeParse({
+      ...baseTasks,
+      repos,
+      tasks: [{ id: "t1", title: "Implicit", instructions: "No repo field" }],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  test("TasksFileSchema remains compatible with legacy single-repo files without repos", () => {
+    const result = TasksFileSchema.safeParse({
+      ...baseTasks,
+      repo_root: "/tmp/legacy",
+      tasks: [{ id: "t1", title: "Legacy", instructions: "Do legacy work" }],
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.repos).toBeUndefined();
+      expect(result.data.tasks[0]?.repo).toBe("default");
+    }
+  });
+
+  test("RunStateSchema preserves optional repos", () => {
+    const baseState = {
+      run_id: "run-1",
+      status: "running" as const,
+      pid: null,
+      started_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      tasks: {},
+    };
+    const withRepos = RunStateSchema.parse({ ...baseState, repos });
+    expect(withRepos.repos).toEqual(repos);
+    expect(RunStateSchema.parse(baseState).repos).toBeUndefined();
   });
 });

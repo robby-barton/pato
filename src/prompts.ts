@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RoleName, Task, TasksFile } from "./schemas.ts";
+import type { ReposMap, RoleName, Task, TasksFile } from "./schemas.ts";
 
 export const SYSTEM_PROMPTS: Record<RoleName, string> = {
   planner:
@@ -76,23 +76,55 @@ export interface BuildPlannerPromptOptions {
   featureBranch: string;
   spec: string;
   contextFiles?: LoadedContextFile[];
+  repos?: ReposMap;
 }
 
 export function buildPlannerPrompt(options: BuildPlannerPromptOptions): string {
+  const hasRepos = options.repos !== undefined;
+  const repoEntries = Object.entries(options.repos ?? {});
+  const repoNames = repoEntries.map(([alias]) => alias);
+
+  const metadataLines = [
+    `- \`run_id\`: "${options.runId}"`,
+    `- \`base_branch\`: "${options.baseBranch}"`,
+    `- \`feature_branch\`: "${options.featureBranch}"`,
+  ];
+  if (hasRepos) {
+    metadataLines.push(`- \`repos\`: ${JSON.stringify(options.repos)}`);
+  }
+
   const sections: string[] = [
     `Decompose the following specification into a valid \`TasksFile\` JSON object.`,
-    `Required metadata:\n- \`run_id\`: "${options.runId}"\n- \`base_branch\`: "${options.baseBranch}"\n- \`feature_branch\`: "${options.featureBranch}"`,
+    `Required metadata:\n${metadataLines.join("\n")}`,
     `## Specification\n\n${options.spec.trim()}`,
   ];
+
+  if (hasRepos) {
+    const repoLines = repoEntries.map(
+      ([alias, repo]) =>
+        `- \`${alias}\`: path=\`${repo.path}\`, base_branch=\`${repo.base_branch}\`, feature_branch=\`${repo.feature_branch}\``,
+    );
+    const aliasesList = repoNames.map((alias) => `\`${alias}\``).join(", ");
+    sections.push(
+      `## Target Repositories\n\n${repoLines.join("\n")}\n\nAssign each task to a repository by setting its \`"repo"\` field to one of the configured aliases (${aliasesList}). All \`"files"\` paths must be relative to that repository.`,
+    );
+  }
 
   const contextSection = formatContextFilesSection(options.contextFiles ?? []);
   if (contextSection) {
     sections.push(contextSection);
   }
 
-  sections.push(
-    `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
-  );
+  if (hasRepos) {
+    const exampleRepo = repoNames[0] ?? "default";
+    sections.push(
+      `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "repos": ${JSON.stringify(options.repos)},\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "repo": ${JSON.stringify(exampleRepo)},\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
+    );
+  } else {
+    sections.push(
+      `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
+    );
+  }
 
   return sections.join("\n\n");
 }

@@ -18,6 +18,17 @@ const OptionalAbsolutePathSchema = z
   .refine((p) => isAbsolute(p), { message: "repo_root must be an absolute path" })
   .optional();
 
+export const AbsolutePathSchema = z
+  .string()
+  .min(1)
+  .refine((p) => isAbsolute(p), { message: "path must be an absolute path" });
+
+export const WorkspaceReposSchema = z.record(z.string().min(1), z.string().min(1));
+export const WorkspacesConfigSchema = z.record(z.string().min(1), WorkspaceReposSchema);
+
+export type WorkspaceRepos = z.infer<typeof WorkspaceReposSchema>;
+export type WorkspacesConfig = z.infer<typeof WorkspacesConfigSchema>;
+
 export const PartialEngineConfigSchema = EngineConfigSchema.partial();
 
 // Repo-local config cannot override global run storage settings.
@@ -83,6 +94,7 @@ export const GlobalConfigInputSchema = z.object({
   engine: PartialEngineConfigSchema.optional(),
   defaults: PartialDefaultsConfigSchema.optional(),
   roles: PartialRolesConfigSchema.optional(),
+  workspaces: WorkspacesConfigSchema.optional(),
 });
 
 // ============================================================================
@@ -106,6 +118,7 @@ export const ResolvedConfigSchema = z.object({
   worktree_setup: z.array(z.string()),
   gates: z.record(z.string(), z.array(z.string())),
   e2e_gates: z.array(z.string()),
+  workspaces: WorkspacesConfigSchema.optional(),
 });
 
 export type EngineConfig = z.infer<typeof EngineConfigSchema>;
@@ -125,6 +138,14 @@ export type LoomConfig = z.infer<typeof ResolvedConfigSchema>;
 // Task & DAG Schemas (tasks.json)
 // ============================================================================
 
+export const RepoTargetSchema = z.object({
+  path: AbsolutePathSchema,
+  base_branch: z.string().min(1),
+  feature_branch: z.string().min(1),
+});
+
+export const ReposMapSchema = z.record(z.string().min(1), RepoTargetSchema);
+
 export const TaskSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -132,18 +153,39 @@ export const TaskSchema = z.object({
   files: z.array(z.string()).default([]),
   instructions: z.string().min(1),
   acceptance_criteria: z.array(z.string()).default([]),
+  repo: z.string().min(1).default("default"),
 });
 
-export const TasksFileSchema = z.object({
+export const TasksFileBaseSchema = z.object({
   run_id: z.string().min(1),
   base_branch: z.string().min(1),
   feature_branch: z.string().min(1),
   repo_root: OptionalAbsolutePathSchema,
+  repos: ReposMapSchema.optional(),
   tasks: z.array(TaskSchema),
 });
 
-export type Task = z.infer<typeof TaskSchema>;
-export type TasksFile = z.infer<typeof TasksFileSchema>;
+export const TasksFileSchema = TasksFileBaseSchema.superRefine((data, ctx) => {
+  if (data.repos === undefined) {
+    return;
+  }
+  data.tasks.forEach((task, index) => {
+    if (!Object.prototype.hasOwnProperty.call(data.repos, task.repo)) {
+      const available = Object.keys(data.repos ?? {}).join(", ");
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["tasks", index, "repo"],
+        message: `Task "${task.id}" references repo alias "${task.repo}" which is not defined in repos. Available aliases: ${available}`,
+      });
+    }
+  });
+});
+
+export type RepoTarget = z.infer<typeof RepoTargetSchema>;
+export type ReposMap = z.infer<typeof ReposMapSchema>;
+export type Task = Omit<z.infer<typeof TaskSchema>, "repo"> & { repo?: string };
+export type TaskInput = z.input<typeof TaskSchema>;
+export type TasksFile = Omit<z.infer<typeof TasksFileSchema>, "tasks"> & { tasks: Task[] };
 
 // ============================================================================
 // Run & Task State Schemas (state.json)
@@ -195,6 +237,7 @@ export const TaskStatusSchema = z.enum([
 ]);
 
 export const TaskStateSchema = z.object({
+  repo: z.string().min(1).optional(),
   status: TaskStatusSchema,
   attempts: z.number().int().nonnegative(),
   investigated: z.boolean(),
@@ -207,6 +250,7 @@ export const TaskStateSchema = z.object({
 export const StateFileSchema = z.object({
   run_id: z.string().min(1),
   repo_root: OptionalAbsolutePathSchema,
+  repos: ReposMapSchema.optional(),
   status: RunStatusSchema,
   stage: RunStageSchema.default("awaiting_approval"),
   error: z.string().nullable().default(null),

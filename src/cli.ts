@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -17,6 +18,7 @@ import {
   expandTilde,
   loadConfig,
   resolveRunsDir,
+  resolveWorkspace,
   type CliConfigOverrides,
 } from "./config.ts";
 import {
@@ -55,7 +57,9 @@ import {
 } from "./prompts.ts";
 import {
   PlannerOutputSchema,
+  TasksFileBaseSchema,
   TasksFileSchema,
+  type ReposMap,
   type RunStatus,
   type StateFile,
   type TaskStatus,
@@ -93,6 +97,7 @@ export interface CliDependencies {
 export interface ParsedGlobalArgs {
   positionals: string[];
   flags: Map<string, string | boolean>;
+  multiFlags: Map<string, string[]>;
   cliOverrides: CliConfigOverrides;
 }
 
@@ -102,7 +107,10 @@ const VALUE_FLAGS = new Set([
   "--max-agents",
   "--max-gates",
   "--message",
+  "--workspace",
 ]);
+
+export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
 
 const BOOLEAN_FLAGS = new Set([
   "--foreground",
@@ -116,13 +124,17 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
-  if (BOOLEAN_FLAGS.has(token) || VALUE_FLAGS.has(token)) {
+  if (
+    BOOLEAN_FLAGS.has(token) ||
+    VALUE_FLAGS.has(token) ||
+    REPEATABLE_VALUE_FLAGS.has(token)
+  ) {
     return true;
   }
   const eqIndex = token.indexOf("=");
   if (eqIndex > 0) {
     const key = token.slice(0, eqIndex);
-    return VALUE_FLAGS.has(key) || BOOLEAN_FLAGS.has(key);
+    return VALUE_FLAGS.has(key) || BOOLEAN_FLAGS.has(key) || REPEATABLE_VALUE_FLAGS.has(key);
   }
   return false;
 }
@@ -130,6 +142,16 @@ function isRecognizedOptionToken(token: string): boolean {
 export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
+  const multiFlags = new Map<string, string[]>();
+
+  const appendMultiFlag = (key: string, value: string) => {
+    const existing = multiFlags.get(key);
+    if (existing) {
+      existing.push(value);
+    } else {
+      multiFlags.set(key, [value]);
+    }
+  };
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
@@ -143,11 +165,31 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
       continue;
     }
 
+    if (REPEATABLE_VALUE_FLAGS.has(token)) {
+      const next = argv[i + 1];
+      if (
+        next === undefined ||
+        next === "--" ||
+        next.trim().length === 0 ||
+        isRecognizedOptionToken(next)
+      ) {
+        throw new Error(`Missing value for flag ${token}`);
+      }
+      appendMultiFlag(token, next);
+      i++;
+      continue;
+    }
+
     if (VALUE_FLAGS.has(token)) {
       const next = argv[i + 1];
       // A recognized option following a value flag means the value was omitted.
       // Callers can still pass literal option-like values via `--flag=value`.
-      if (next === undefined || isRecognizedOptionToken(next)) {
+      if (
+        next === undefined ||
+        next === "--" ||
+        isRecognizedOptionToken(next) ||
+        (token === "--workspace" && next.trim().length === 0)
+      ) {
         throw new Error(`Missing value for flag ${token}`);
       }
       flags.set(token, next);
@@ -160,7 +202,17 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
     if (eqIndex > 0) {
       const key = token.slice(0, eqIndex);
       const val = token.slice(eqIndex + 1);
+      if (REPEATABLE_VALUE_FLAGS.has(key)) {
+        if (val.trim().length === 0) {
+          throw new Error(`Missing value for flag ${key}`);
+        }
+        appendMultiFlag(key, val);
+        continue;
+      }
       if (VALUE_FLAGS.has(key)) {
+        if (key === "--workspace" && val.trim().length === 0) {
+          throw new Error(`Missing value for flag ${key}`);
+        }
         flags.set(key, val);
         continue;
       }
@@ -192,7 +244,93 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
     cliOverrides.maxGates = parsed;
   }
 
-  return { positionals, flags, cliOverrides };
+  return { positionals, flags, multiFlags, cliOverrides };
+}
+
+export interface ParsedRepoFlag {
+  alias: string;
+  path: string;
+}
+
+export function parseRepoFlag(raw: string, cwd: string): ParsedRepoFlag {
+  const eqIndex = raw.indexOf("=");
+  if (eqIndex < 0) {
+    throw new Error(
+      `Invalid --repo value "${raw}": expected <alias>=<path>`,
+    );
+  }
+  const alias = raw.slice(0, eqIndex);
+  const rawPath = raw.slice(eqIndex + 1);
+  if (alias.trim().length === 0) {
+    throw new Error(
+      `Invalid --repo value "${raw}": alias must not be empty`,
+    );
+  }
+  if (/\s/.test(alias)) {
+    throw new Error(
+      `Invalid --repo value "${raw}": alias "${alias}" must not contain whitespace`,
+    );
+  }
+  if (rawPath.trim().length === 0) {
+    throw new Error(
+      `Invalid --repo value "${raw}": path must not be empty`,
+    );
+  }
+  const expanded = expandTilde(rawPath.trim());
+  return {
+    alias,
+    path: resolve(cwd, expanded),
+  };
+}
+
+export interface ResolvePlanRepoPathsOptions {
+  workspaceName?: string;
+  repoFlags: string[];
+  cwd: string;
+  globalConfigPath?: string;
+}
+
+export async function resolvePlanRepoPaths(
+  options: ResolvePlanRepoPathsOptions,
+): Promise<Record<string, string>> {
+  const repos: Record<string, string> = {};
+
+  if (options.workspaceName !== undefined) {
+    if (options.workspaceName.trim().length === 0) {
+      throw new Error("--workspace must be a non-empty workspace name");
+    }
+    const workspaceRepos = resolveWorkspace(options.workspaceName, {
+      globalConfigPath: options.globalConfigPath,
+    });
+    for (const [alias, repoPath] of Object.entries(workspaceRepos)) {
+      repos[alias] = repoPath;
+    }
+  }
+
+  for (const rawFlag of options.repoFlags) {
+    const { alias, path } = parseRepoFlag(rawFlag, options.cwd);
+    repos[alias] = path;
+  }
+
+  if (options.workspaceName === undefined && options.repoFlags.length === 0) {
+    const repoRoot = await getRepoRoot(options.cwd);
+    if (repoRoot === null) {
+      throw new Error(
+        `Cannot run \`loom plan\`: ${options.cwd} is not inside a git repository`,
+      );
+    }
+    return { default: repoRoot };
+  }
+
+  if (Object.keys(repos).length === 0) {
+    throw new Error(
+      options.workspaceName !== undefined
+        ? `Workspace "${options.workspaceName}" does not define any repositories and no --repo flags were provided`
+        : "No repositories resolved for loom plan",
+    );
+  }
+
+  return repos;
 }
 
 export function slugify(input: string, maxLength = 36): string {
@@ -319,6 +457,7 @@ export interface RunSummary {
   status: RunStatus;
   started_at: string;
   repo_root?: string;
+  repos?: ReposMap;
 }
 
 /** Resolves symlinks when possible so repo comparisons are reliable. */
@@ -330,25 +469,39 @@ export function canonicalizePath(p: string): string {
   }
 }
 
-const TasksRepoMetadataSchema = TasksFileSchema.pick({ repo_root: true });
+const TasksRepoMetadataSchema = TasksFileBaseSchema.pick({ repo_root: true, repos: true });
 
-function readRunRepoRoot(runDir: string, stateRepoRoot?: string): string | undefined {
-  if (stateRepoRoot !== undefined) {
-    return stateRepoRoot;
+interface RunRepoMetadata {
+  repoRoot?: string;
+  repos?: ReposMap;
+}
+
+function readRunRepoMetadata(
+  runDir: string,
+  state: Pick<StateFile, "repo_root" | "repos">,
+): RunRepoMetadata {
+  let repoRoot = state.repo_root;
+  let repos = state.repos;
+  if (repoRoot === undefined || repos === undefined) {
+    const tasksPath = join(runDir, "tasks.json");
+    if (existsSync(tasksPath)) {
+      try {
+        const metadata = TasksRepoMetadataSchema.safeParse(
+          JSON.parse(readFileSync(tasksPath, "utf-8")),
+        );
+        if (metadata.success) {
+          repoRoot ??= metadata.data.repo_root;
+          repos ??= metadata.data.repos;
+        }
+      } catch {
+        // Ignore unreadable or malformed tasks.json and treat metadata as unavailable.
+      }
+    }
   }
-  const tasksPath = join(runDir, "tasks.json");
-  if (!existsSync(tasksPath)) {
-    return undefined;
-  }
-  try {
-    const metadata = TasksRepoMetadataSchema.safeParse(
-      JSON.parse(readFileSync(tasksPath, "utf-8")),
-    );
-    return metadata.success ? metadata.data.repo_root : undefined;
-  } catch {
-    // Ignore unreadable or malformed tasks.json and treat repo_root as unavailable.
-    return undefined;
-  }
+  return {
+    ...(repoRoot !== undefined ? { repoRoot } : {}),
+    ...(repos !== undefined ? { repos } : {}),
+  };
 }
 
 export function listRuns(
@@ -358,21 +511,45 @@ export function listRuns(
   const filterRepoRoot = options.repoRoot ? canonicalizePath(options.repoRoot) : undefined;
   const runs: RunSummary[] = [];
   for (const { dirName, state } of readStoredRuns(runsRoot)) {
-    const repoRoot = readRunRepoRoot(join(runsRoot, dirName), state.repo_root);
-    if (
-      filterRepoRoot !== undefined &&
-      (repoRoot === undefined || canonicalizePath(repoRoot) !== filterRepoRoot)
-    ) {
-      continue;
+    const { repoRoot, repos } = readRunRepoMetadata(join(runsRoot, dirName), state);
+    if (filterRepoRoot !== undefined) {
+      const candidatePaths: string[] = [];
+      if (repoRoot !== undefined) {
+        candidatePaths.push(repoRoot);
+      }
+      if (repos !== undefined) {
+        for (const target of Object.values(repos)) {
+          candidatePaths.push(target.path);
+        }
+      }
+      if (!candidatePaths.some((p) => canonicalizePath(p) === filterRepoRoot)) {
+        continue;
+      }
     }
+
+    const repoAliases = repos ? Object.keys(repos) : [];
+    const useAliasList =
+      repos !== undefined &&
+      (repoAliases.length > 1 ||
+        (repoAliases.length === 1 && repoAliases[0] !== "default"));
+    const fallbackRepoPath = repoRoot ?? repos?.default?.path;
+    const repo = useAliasList
+      ? repoAliases.join(",")
+      : fallbackRepoPath
+        ? basename(fallbackRepoPath)
+        : "-";
+
     const summary: RunSummary = {
       run_id: state.run_id,
-      repo: repoRoot ? basename(repoRoot) : "-",
+      repo,
       status: state.status,
       started_at: state.started_at,
     };
     if (repoRoot !== undefined) {
       summary.repo_root = repoRoot;
+    }
+    if (repos !== undefined) {
+      summary.repos = repos;
     }
     runs.push(summary);
   }
@@ -434,9 +611,11 @@ export function isPidAlive(pid: number | null): boolean {
 
 export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile?: TasksFile): string {
   const titleById = new Map<string, string>();
+  const repoAliasById = new Map<string, string>();
   if (tasksFile) {
     for (const task of tasksFile.tasks) {
       titleById.set(task.id, task.title);
+      repoAliasById.set(task.id, task.repo ?? "default");
     }
   }
 
@@ -447,16 +626,31 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
         ? `alive (pid ${state.pid})`
         : `exited (stale pid ${state.pid})`;
 
-  const repoRoot = state.repo_root ?? tasksFile?.repo_root;
+  const repos = state.repos ?? tasksFile?.repos;
+  const repoEntries = repos ? Object.entries(repos) : [];
+  const isMultiRepo = repoEntries.length > 1;
+  const repoRoot =
+    state.repo_root ?? tasksFile?.repo_root ?? repoEntries[0]?.[1].path;
   const isMerged = state.merged_at !== null || state.merge_commit !== null;
   const mergedLine = isMerged
     ? `Merged:    ${state.merged_at ?? "unknown"}${state.merge_commit !== null ? ` (${state.merge_commit.slice(0, 7)})` : ""}`
     : state.status === "completed"
       ? "Merged:    no"
       : null;
+  const repoHeaderLines = isMultiRepo
+    ? [
+        "Repos:",
+        ...repoEntries.map(
+          ([alias, repo]) =>
+            `  ${alias}: ${repo.path} (${repo.base_branch} -> ${repo.feature_branch})`,
+        ),
+      ]
+    : repoRoot !== undefined
+      ? [`Repo:      ${repoRoot}`]
+      : [];
   const lines: string[] = [
     `Run:       ${state.run_id}`,
-    ...(repoRoot !== undefined ? [`Repo:      ${repoRoot}`] : []),
+    ...repoHeaderLines,
     `Status:    ${state.status}`,
     ...(mergedLine !== null ? [mergedLine] : []),
     `Stage:     ${state.stage}`,
@@ -473,6 +667,7 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
   } else {
     const rows = entries.map(([id, taskState]) => ({
       id,
+      repo: tasksFile ? (repoAliasById.get(id) ?? "-") : "-",
       status: taskState.status,
       attempts: String(taskState.attempts),
       commit: taskState.commit_sha ? taskState.commit_sha.slice(0, 7) : "-",
@@ -483,6 +678,7 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
 
     const headers = {
       id: "TASK",
+      repo: "REPO",
       status: "STATUS",
       attempts: "ATTEMPTS",
       commit: "COMMIT",
@@ -490,17 +686,22 @@ export function formatStatusTable(state: StateFile, pidAlive: boolean, tasksFile
     };
 
     const wId = Math.max(headers.id.length, ...rows.map((r) => r.id.length));
+    const wRepo = Math.max(headers.repo.length, ...rows.map((r) => r.repo.length));
     const wStatus = Math.max(headers.status.length, ...rows.map((r) => r.status.length));
     const wAttempts = Math.max(headers.attempts.length, ...rows.map((r) => r.attempts.length));
     const wCommit = Math.max(headers.commit.length, ...rows.map((r) => r.commit.length));
 
     const formatRow = (r: typeof headers) =>
-      `${r.id.padEnd(wId)}  ${r.status.padEnd(wStatus)}  ${r.attempts.padEnd(wAttempts)}  ${r.commit.padEnd(wCommit)}  ${r.info}`.trimEnd();
+      (isMultiRepo
+        ? `${r.id.padEnd(wId)}  ${r.repo.padEnd(wRepo)}  ${r.status.padEnd(wStatus)}  ${r.attempts.padEnd(wAttempts)}  ${r.commit.padEnd(wCommit)}  ${r.info}`
+        : `${r.id.padEnd(wId)}  ${r.status.padEnd(wStatus)}  ${r.attempts.padEnd(wAttempts)}  ${r.commit.padEnd(wCommit)}  ${r.info}`
+      ).trimEnd();
 
     lines.push(formatRow(headers));
     lines.push(
       formatRow({
         id: "-".repeat(wId),
+        repo: "-".repeat(wRepo),
         status: "-".repeat(wStatus),
         attempts: "-".repeat(wAttempts),
         commit: "-".repeat(wCommit),
@@ -566,7 +767,7 @@ export function getUsageText(): string {
     "Usage: loom <command> [options]",
     "",
     "Commands:",
-    '  plan "<prompt>" [--spec <file>] [--base <branch>]   Generate a task DAG and plan.md',
+    '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...]   Generate a task DAG and plan.md',
     '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
     "  approve <run-id> [--foreground]                     Approve plan and start daemon",
     "  list [--here] [--json]                              List all runs (newest first)",
@@ -650,6 +851,40 @@ function ensureRunExists(runsRoot: string, runId: string): {
 }
 
 /**
+ * Rejects runs that require multi-repo execution. Multi-repo runs are planned and
+ * persisted but cannot yet be executed by the single-repo orchestrator.
+ */
+export function assertSingleRepoRunExecutable(
+  action: string,
+  runId: string,
+  state: StateFile,
+  tasksFile: TasksFile,
+): void {
+  const recordedRepoRoot = state.repo_root ?? tasksFile.repo_root;
+  const repoAliases = new Set([
+    ...Object.keys(tasksFile.repos ?? {}),
+    ...Object.keys(state.repos ?? {}),
+  ]);
+  const hasReposMetadata =
+    tasksFile.repos !== undefined || state.repos !== undefined;
+  if (
+    hasReposMetadata &&
+    (repoAliases.size > 1 || recordedRepoRoot === undefined)
+  ) {
+    const aliasList = Array.from(repoAliases).join(", ");
+    const suffix =
+      action === "approve"
+        ? ". Only single-repository runs can be approved."
+        : ". Only single-repository runs can be executed.";
+    throw new Error(
+      `Cannot ${action} run "${runId}": multi-repo execution is not yet supported` +
+        (aliasList.length > 0 ? ` (repositories: ${aliasList})` : "") +
+        suffix,
+    );
+  }
+}
+
+/**
  * Resolves the target repository root for a run from recorded metadata, falling back to
  * detecting the git repo containing `fallbackCwd` only for legacy runs lacking `repo_root`.
  */
@@ -700,7 +935,7 @@ function resolveConfigPath(
 function syncStateTasksWithTasksFile(state: StateFile, tasksFile: TasksFile): StateFile {
   const nextTasks: StateFile["tasks"] = {};
   for (const task of tasksFile.tasks) {
-    nextTasks[task.id] = state.tasks[task.id] ?? createInitialTaskState();
+    nextTasks[task.id] = state.tasks[task.id] ?? createInitialTaskState(task.repo ?? "default");
   }
   return {
     ...state,
@@ -711,6 +946,7 @@ function syncStateTasksWithTasksFile(state: StateFile, tasksFile: TasksFile): St
 async function handlePlan(
   args: string[],
   flags: Map<string, string | boolean>,
+  multiFlags: Map<string, string[]>,
   cliOverrides: CliConfigOverrides,
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
@@ -733,18 +969,72 @@ async function handlePlan(
   }
   const spec = specParts.join("\n\n");
 
-  const repoRoot = await getRepoRoot(deps.cwd);
-  if (repoRoot === null) {
-    throw new Error(
-      `Cannot run \`loom plan\`: ${deps.cwd} is not inside a git repository`,
-    );
+  const workspaceFlag = flags.get("--workspace");
+  if (typeof workspaceFlag === "string" && workspaceFlag.trim().length === 0) {
+    throw new Error("--workspace must be a non-empty workspace name");
   }
+  const resolvedRepoPaths = await resolvePlanRepoPaths({
+    workspaceName: typeof workspaceFlag === "string" ? workspaceFlag : undefined,
+    repoFlags: multiFlags.get("--repo") ?? [],
+    cwd: deps.cwd,
+    globalConfigPath: deps.globalConfigPath,
+  });
 
   const baseFlag = flags.get("--base");
-  const baseBranch =
+  const requestedBaseBranch =
     typeof baseFlag === "string" && baseFlag.trim().length > 0
       ? baseFlag.trim()
-      : ((await getCurrentBranch(repoRoot)) ?? "main");
+      : undefined;
+
+  // Validate every target repository before reserving a run directory so a bad path
+  // never leaves behind an empty run.
+  const validatedRepos: Array<{ alias: string; gitRoot: string; baseBranch: string }> = [];
+  for (const [alias, repoPath] of Object.entries(resolvedRepoPaths)) {
+    if (!existsSync(repoPath)) {
+      throw new Error(
+        `Repository "${alias}" path does not exist: ${repoPath}`,
+      );
+    }
+    let isDirectory = false;
+    try {
+      isDirectory = statSync(repoPath).isDirectory();
+    } catch {
+      isDirectory = false;
+    }
+    if (!isDirectory) {
+      throw new Error(
+        `Repository "${alias}" path is not a directory: ${repoPath}`,
+      );
+    }
+    let gitRoot: string | null;
+    try {
+      gitRoot = await getRepoRoot(repoPath);
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Repository "${alias}" at ${repoPath} could not be opened as a git repository: ${detail}`,
+      );
+    }
+    if (gitRoot === null) {
+      throw new Error(
+        `Repository "${alias}" at ${repoPath} is not inside a git repository`,
+      );
+    }
+    let baseBranch: string;
+    try {
+      baseBranch =
+        requestedBaseBranch ?? ((await getCurrentBranch(gitRoot)) ?? "main");
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Repository "${alias}" at ${repoPath} could not resolve its base branch: ${detail}`,
+      );
+    }
+    validatedRepos.push({ alias, gitRoot, baseBranch });
+  }
+  if (validatedRepos.length === 0) {
+    throw new Error("No repositories resolved for loom plan");
+  }
 
   const baseRunId = generateRunId(promptArg || specFileContent);
   const runsRoot = getRunsRoot({
@@ -758,8 +1048,19 @@ async function handlePlan(
   mkdirSync(logsDir, { recursive: true });
   writeFileSync(join(runDir, "spec.md"), `${spec}\n`, "utf-8");
 
+  const repos: ReposMap = {};
+  for (const { alias, gitRoot, baseBranch } of validatedRepos) {
+    repos[alias] = {
+      path: gitRoot,
+      base_branch: baseBranch,
+      feature_branch: featureBranch,
+    };
+  }
+  const primaryRepo = repos.default ?? Object.values(repos)[0]!;
+  const isSingleRepo = Object.keys(repos).length === 1;
+
   const config = loadConfig({
-    repoRoot,
+    repoRoot: primaryRepo.path,
     globalConfigPath: deps.globalConfigPath,
     gatesConfigPath: deps.gatesConfigPath,
     cliOverrides,
@@ -767,17 +1068,28 @@ async function handlePlan(
   });
 
   const plannerAdapter = deps.adapters.get(config.roles.planner.harness);
-  const contextFiles = loadContextFiles(repoRoot, config.defaults.context_files);
+  let contextFiles;
+  if (isSingleRepo) {
+    contextFiles = loadContextFiles(primaryRepo.path, config.defaults.context_files);
+  } else {
+    contextFiles = [];
+    for (const [alias, repo] of Object.entries(repos)) {
+      for (const file of loadContextFiles(repo.path, config.defaults.context_files)) {
+        contextFiles.push({ path: `${alias}/${file.path}`, content: file.content });
+      }
+    }
+  }
   const plannerPrompt = buildPlannerPrompt({
     runId,
-    baseBranch,
+    baseBranch: primaryRepo.base_branch,
     featureBranch,
     spec,
     contextFiles,
+    repos,
   });
 
   const plannerResult = await plannerAdapter.run({
-    cwd: repoRoot,
+    cwd: primaryRepo.path,
     model: config.roles.planner.model,
     tools: config.roles.planner.tools,
     mcpTools: config.roles.planner.mcp_tools,
@@ -803,13 +1115,14 @@ async function handlePlan(
     parseStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema),
   );
   const prepared = prepareDag(rawTasksFile.tasks);
-  const tasksFile: TasksFile = {
+  const tasksFile: TasksFile = TasksFileSchema.parse({
     run_id: runId,
-    base_branch: baseBranch,
+    base_branch: primaryRepo.base_branch,
     feature_branch: featureBranch,
-    repo_root: repoRoot,
+    repos,
+    ...(isSingleRepo ? { repo_root: primaryRepo.path } : {}),
     tasks: prepared.tasks,
-  };
+  });
 
   const planMd = renderPlanMarkdown(tasksFile, prepared);
   writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
@@ -820,7 +1133,11 @@ async function handlePlan(
 
   deps.stdout(planMd);
   deps.stdout(`\nRun ID: ${runId}\n`);
-  deps.stdout(`Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`);
+  deps.stdout(
+    isSingleRepo
+      ? `Status: awaiting_approval (run \`loom approve ${runId}\` to start)\n`
+      : "Status: awaiting_approval (multi-repo execution is not yet supported)\n",
+  );
   return 0;
 }
 
@@ -851,9 +1168,16 @@ async function handleReplan(
   const existingTasks = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
+  const recordedRepoRoot =
+    state.repo_root ??
+    existingTasks.repo_root ??
+    existingTasks.repos?.default?.path ??
+    (existingTasks.repos !== undefined
+      ? Object.values(existingTasks.repos)[0]?.path
+      : undefined);
   const repoRoot = await resolveRunRepoRoot(
     runId,
-    state.repo_root ?? existingTasks.repo_root,
+    recordedRepoRoot,
     deps.cwd,
   );
   const spec = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : "";
@@ -905,13 +1229,16 @@ async function handleReplan(
     parseStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema),
   );
   const prepared = prepareDag(rawTasksFile.tasks);
-  const updatedTasksFile: TasksFile = {
+  const isMultiRepoRun =
+    existingTasks.repos !== undefined && Object.keys(existingTasks.repos).length > 1;
+  const updatedTasksFile: TasksFile = TasksFileSchema.parse({
     run_id: existingTasks.run_id,
     base_branch: existingTasks.base_branch,
     feature_branch: existingTasks.feature_branch,
-    repo_root: repoRoot,
+    ...(isMultiRepoRun ? {} : { repo_root: repoRoot }),
+    ...(existingTasks.repos !== undefined ? { repos: existingTasks.repos } : {}),
     tasks: prepared.tasks,
-  };
+  });
 
   const planMd = renderPlanMarkdown(updatedTasksFile, prepared);
   writeFileSync(paths.tasksPath, `${JSON.stringify(updatedTasksFile, null, 2)}\n`, "utf-8");
@@ -959,6 +1286,7 @@ async function handleApprove(
   const diskTasksFile = TasksFileSchema.parse(
     JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
   );
+  assertSingleRepoRunExecutable("approve", runId, state, diskTasksFile);
   const repoRoot = await resolveRunRepoRoot(
     runId,
     state.repo_root ?? diskTasksFile.repo_root,
@@ -1118,9 +1446,11 @@ function handleStatus(
 
   if (flags.get("--json") === true) {
     const repoRoot = state.repo_root ?? tasksFile?.repo_root;
+    const repos = state.repos ?? tasksFile?.repos;
     const payload = {
       ...state,
       ...(repoRoot !== undefined ? { repo_root: repoRoot } : {}),
+      ...(repos !== undefined ? { repos } : {}),
       pid_alive: pidAlive,
     };
     deps.stdout(`${JSON.stringify(payload, null, 2)}\n`);
@@ -1160,6 +1490,7 @@ async function handleResume(
     readFileSync(paths.tasksPath, "utf-8"),
   ) as Record<string, unknown>;
   const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
+  assertSingleRepoRunExecutable("resume", runId, state, parsedTasksFile);
   // Validate and resolve the repository before touching tasks.json so a rejected
   // resume leaves the user-edited file (including extra annotations) untouched.
   validateDag(parsedTasksFile.tasks);
@@ -1293,6 +1624,7 @@ async function handleRetry(
     readFileSync(paths.tasksPath, "utf-8"),
   ) as Record<string, unknown>;
   const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
+  assertSingleRepoRunExecutable("retry", runId, state, parsedTasksFile);
   validateDag(parsedTasksFile.tasks);
 
   const targetTask = parsedTasksFile.tasks.find((task) => task.id === taskId);
@@ -1731,7 +2063,7 @@ async function handleAbort(
   let repoResolutionError: string | undefined;
   if (activeWorktreeTasks.length > 0) {
     try {
-      const recordedRepoRoot = readRunRepoRoot(paths.runDir, state.repo_root);
+      const recordedRepoRoot = readRunRepoMetadata(paths.runDir, state).repoRoot;
       repoRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, deps.cwd);
     } catch (err) {
       repoResolutionError = err instanceof Error ? err.message : String(err);
@@ -1821,17 +2153,15 @@ async function handleDaemon(
 
   try {
     const state = readStateFile(paths.statePath);
-    // Parse tasks.json strictly when repository metadata is needed from it so corrupt
-    // task files surface as their own error instead of a misleading missing-repo error.
-    let tasksFile: TasksFile | undefined;
-    if (state.repo_root === undefined) {
-      tasksFile = TasksFileSchema.parse(
-        JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-      );
-    }
+    // Parse tasks.json strictly so corrupt task files surface as their own error and
+    // multi-repo runs are rejected before touching the filesystem or git branches.
+    const tasksFile = TasksFileSchema.parse(
+      JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
+    );
+    assertSingleRepoRunExecutable("start daemon for", runId, state, tasksFile);
     const repoRoot = await resolveRunRepoRoot(
       runId,
-      state.repo_root ?? tasksFile?.repo_root,
+      state.repo_root ?? tasksFile.repo_root,
       deps.cwd,
     );
     const config = loadConfig({
@@ -1910,7 +2240,13 @@ export async function runCli(
   try {
     switch (command) {
       case "plan":
-        return await handlePlan(restArgs, parsed.flags, parsed.cliOverrides, deps);
+        return await handlePlan(
+          restArgs,
+          parsed.flags,
+          parsed.multiFlags,
+          parsed.cliOverrides,
+          deps,
+        );
       case "replan":
         return await handleReplan(restArgs, parsed.cliOverrides, deps);
       case "approve":

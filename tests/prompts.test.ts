@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { buildReviewerPrompt } from "../src/prompts.ts";
-import type { Task } from "../src/schemas.ts";
+import { buildPlannerPrompt, buildReviewerPrompt } from "../src/prompts.ts";
+import type { ReposMap, Task } from "../src/schemas.ts";
 
 const task: Task = {
   id: "t1",
@@ -17,6 +17,95 @@ const baseOptions = {
 };
 
 const normalPrompt = buildReviewerPrompt(baseOptions);
+
+describe("buildPlannerPrompt", () => {
+  const plannerBaseOptions = {
+    runId: "20261228-000000-test",
+    baseBranch: "main",
+    featureBranch: "feat/20261228-000000-test",
+    spec: "Implement the feature across repositories.",
+  };
+
+  test("preserves the existing single-repo prompt when repos is omitted", () => {
+    const prompt = buildPlannerPrompt(plannerBaseOptions);
+
+    expect(prompt).toContain("Decompose the following specification into a valid `TasksFile` JSON object.");
+    expect(prompt).toContain('- `run_id`: "20261228-000000-test"');
+    expect(prompt).toContain('- `base_branch`: "main"');
+    expect(prompt).toContain('- `feature_branch`: "feat/20261228-000000-test"');
+    expect(prompt).toContain("## Specification\n\nImplement the feature across repositories.");
+    expect(prompt).toContain('"depends_on": []');
+    expect(prompt).not.toContain("## Target Repositories");
+    expect(prompt).not.toContain('"repo"');
+    expect(prompt).not.toContain('"repos"');
+  });
+
+  test("includes single default repo metadata and task repo guidance when provided", () => {
+    const repos: ReposMap = {
+      default: {
+        path: "/tmp/repos/app",
+        base_branch: "main",
+        feature_branch: "feat/20261228-000000-test",
+      },
+    };
+    const prompt = buildPlannerPrompt({ ...plannerBaseOptions, repos });
+
+    expect(prompt).toContain("## Target Repositories");
+    expect(prompt).toContain("`default`");
+    expect(prompt).toContain("/tmp/repos/app");
+    expect(prompt).toContain("base_branch=`main`");
+    expect(prompt).toContain("feature_branch=`feat/20261228-000000-test`");
+    expect(prompt).toContain('"repos"');
+    expect(prompt).toContain('"repo": "default"');
+    expect(prompt).toContain('Assign each task');
+  });
+
+  test("includes all repositories and task repo schema guidance for multiple repos", () => {
+    const repos: ReposMap = {
+      api: {
+        path: "/tmp/repos/api",
+        base_branch: "main",
+        feature_branch: "feat/20261228-000000-test",
+      },
+      web: {
+        path: "/tmp/repos/web",
+        base_branch: "develop",
+        feature_branch: "feat/20261228-000000-test",
+      },
+    };
+    const prompt = buildPlannerPrompt({ ...plannerBaseOptions, repos });
+
+    expect(prompt).toContain("## Target Repositories");
+    expect(prompt).toContain("`api`");
+    expect(prompt).toContain("`web`");
+    expect(prompt).toContain("/tmp/repos/api");
+    expect(prompt).toContain("/tmp/repos/web");
+    expect(prompt).toContain("base_branch=`main`");
+    expect(prompt).toContain("base_branch=`develop`");
+    expect(prompt).toContain("feature_branch=`feat/20261228-000000-test`");
+    expect(prompt).toContain("Assign each task to a repository by setting its `\"repo\"` field");
+    expect(prompt).toContain('"repo": "api"');
+    expect(prompt).toContain('"repos":');
+    expect(prompt).toContain('relative to that repository');
+  });
+
+  test("escapes the example task repo alias so the JSON example stays valid", () => {
+    const repos: ReposMap = {
+      "team\\api": {
+        path: "/tmp/repos/api",
+        base_branch: "main",
+        feature_branch: "feat/20261228-000000-test",
+      },
+    };
+    const prompt = buildPlannerPrompt({ ...plannerBaseOptions, repos });
+
+    const match = prompt.match(/```json\n([\s\S]*?)\n```/);
+    expect(match).not.toBeNull();
+    const example = JSON.parse(match![1]!);
+    expect(example.tasks[0].repo).toBe("team\\api");
+    expect(example.repos["team\\api"].path).toBe("/tmp/repos/api");
+  });
+});
 
 describe("buildReviewerPrompt", () => {
   test("attempt 1 does not include retry review context", () => {

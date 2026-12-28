@@ -12,6 +12,8 @@ import {
   type GlobalConfigInput,
   type LoomConfig,
   type RepoGatesConfig,
+  type WorkspaceRepos,
+  type WorkspacesConfig,
 } from "./schemas.ts";
 
 export interface CliConfigOverrides {
@@ -225,6 +227,64 @@ function loadGlobalConfigFile(filePath: string): GlobalConfigInput {
   return result.data;
 }
 
+/**
+ * Expands `~` and resolves each workspace repo path relative to the directory
+ * containing the global config file.
+ */
+export function resolveWorkspacePaths(
+  workspaces: WorkspacesConfig | undefined,
+  globalConfigPath: string,
+): WorkspacesConfig {
+  if (!workspaces) {
+    return {};
+  }
+  const configDir = dirname(globalConfigPath);
+  const resolved: WorkspacesConfig = {};
+  for (const [workspaceName, repos] of Object.entries(workspaces)) {
+    const resolvedRepos: WorkspaceRepos = {};
+    for (const [alias, rawPath] of Object.entries(repos)) {
+      resolvedRepos[alias] = resolve(configDir, expandTilde(rawPath.trim()));
+    }
+    resolved[workspaceName] = resolvedRepos;
+  }
+  return resolved;
+}
+
+/**
+ * Loads named workspaces from the global config file with `~` expansion and
+ * paths resolved relative to the config file directory.
+ */
+export function loadWorkspaces(globalConfigPath?: string): WorkspacesConfig {
+  const configPath = globalConfigPath ?? getDefaultGlobalConfigPath();
+  const globalInput = loadGlobalConfigFile(configPath);
+  return resolveWorkspacePaths(globalInput.workspaces, configPath);
+}
+
+export interface ResolveWorkspaceOptions {
+  globalConfigPath?: string;
+}
+
+/**
+ * Resolves a named workspace to its alias-to-path map.
+ */
+export function resolveWorkspace(
+  name: string,
+  options: ResolveWorkspaceOptions = {},
+): WorkspaceRepos {
+  const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
+  const workspaces = loadWorkspaces(globalConfigPath);
+  if (!Object.prototype.hasOwnProperty.call(workspaces, name)) {
+    const configured = Object.keys(workspaces);
+    const details = configured.length > 0
+      ? `Configured workspaces: ${configured.join(", ")}`
+      : "No workspaces are configured.";
+    throw new Error(
+      `Unknown workspace "${name}" in ${globalConfigPath}. ${details}`,
+    );
+  }
+  return workspaces[name]!;
+}
+
 function loadRepoGatesFile(
   filePath: string,
   warn: (message: string) => void,
@@ -339,6 +399,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoomConfig {
         )
       : {},
     e2e_gates: repoInput.e2e_gates ? [...repoInput.e2e_gates] : [],
+    workspaces: resolveWorkspacePaths(globalInput.workspaces, globalConfigPath),
   };
 
   return ResolvedConfigSchema.parse(candidate);

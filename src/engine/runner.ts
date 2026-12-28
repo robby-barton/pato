@@ -133,8 +133,9 @@ export function readStateFile(statePath: string): StateFile {
   return StateFileSchema.parse(JSON.parse(raw));
 }
 
-export function createInitialTaskState(): TaskState {
+export function createInitialTaskState(repo = "default"): TaskState {
   return {
+    repo,
     status: "pending",
     attempts: 0,
     investigated: false,
@@ -153,7 +154,7 @@ export function createInitialState(
   const now = new Date().toISOString();
   const tasks: Record<string, TaskState> = {};
   for (const task of tasksFile.tasks) {
-    tasks[task.id] = createInitialTaskState();
+    tasks[task.id] = createInitialTaskState(task.repo ?? "default");
   }
   const stage: RunStage =
     status === "awaiting_approval"
@@ -164,6 +165,7 @@ export function createInitialState(
   return {
     run_id: tasksFile.run_id,
     ...(tasksFile.repo_root !== undefined ? { repo_root: tasksFile.repo_root } : {}),
+    ...(tasksFile.repos !== undefined ? { repos: tasksFile.repos } : {}),
     status,
     stage,
     error: null,
@@ -241,7 +243,7 @@ export async function runOrchestrator(
     state = readStateFile(statePath);
     for (const task of tasksFile.tasks) {
       if (!state.tasks[task.id]) {
-        state.tasks[task.id] = createInitialTaskState();
+        state.tasks[task.id] = createInitialTaskState(task.repo ?? "default");
       }
     }
   } else {

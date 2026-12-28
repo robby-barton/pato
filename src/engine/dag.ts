@@ -191,6 +191,10 @@ export function serializeFileOverlaps(tasks: Task[]): {
         continue;
       }
 
+      if ((taskA.repo ?? "default") !== (taskB.repo ?? "default")) {
+        continue;
+      }
+
       const sharedFiles: string[] = [];
       for (const file of filesA) {
         if (filesB.has(file)) {
@@ -311,15 +315,27 @@ export function renderPlanMarkdown(
   tasksFile: TasksFile,
   prepared: PreparedDag,
 ): string {
+  const repoEntries = Object.entries(tasksFile.repos ?? {});
+  const isMultiRepo = repoEntries.length > 1;
   const lines: string[] = [
     `# Loom Plan: ${tasksFile.run_id}`,
     "",
     `- **Base Branch:** \`${tasksFile.base_branch}\``,
     `- **Feature Branch:** \`${tasksFile.feature_branch}\``,
+  ];
+  if (isMultiRepo) {
+    lines.push("- **Target Repositories:**");
+    for (const [alias, repo] of repoEntries) {
+      lines.push(
+        `  - \`${alias}\`: \`${repo.path}\` (base: \`${repo.base_branch}\`, feature: \`${repo.feature_branch}\`)`,
+      );
+    }
+  }
+  lines.push(
     `- **Total Tasks:** ${prepared.tasks.length}`,
     `- **Execution Waves:** ${prepared.waves.length}`,
     "",
-  ];
+  );
 
   if (prepared.autoSerialized.length > 0) {
     lines.push("## Auto-Serialized File Overlaps", "");
@@ -347,6 +363,9 @@ export function renderPlanMarkdown(
           : "none";
       lines.push(`### ${task.id}: ${task.title}`);
       lines.push(`- **Depends on:** ${deps}`);
+      if (isMultiRepo) {
+        lines.push(`- **Repo:** \`${task.repo ?? "default"}\``);
+      }
       lines.push(`- **Files:** ${files}`);
       if (task.acceptance_criteria.length > 0) {
         lines.push("- **Acceptance Criteria:**");
