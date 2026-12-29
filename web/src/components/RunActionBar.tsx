@@ -117,15 +117,16 @@ interface ConfirmDialogProps {
   pending: boolean;
   error: string | null;
   onConfirm: () => void;
+  onOpenAutoFocus?: React.ComponentProps<typeof DialogContent>["onOpenAutoFocus"];
   children?: React.ReactNode;
 }
 
 /** Stays open while submitting and after a failure, so the server error can be read. */
-function ConfirmDialog(props: ConfirmDialogProps) {
+export function ConfirmDialog(props: ConfirmDialogProps) {
   const { pending, error } = props;
   return (
     <Dialog open={props.open} onOpenChange={(open) => !pending && props.onOpenChange(open)}>
-      <DialogContent showCloseButton={!pending}>
+      <DialogContent showCloseButton={!pending} onOpenAutoFocus={props.onOpenAutoFocus}>
         <DialogHeader>
           <DialogTitle>{props.title}</DialogTitle>
           <DialogDescription>{props.description}</DialogDescription>
@@ -152,6 +153,62 @@ function ConfirmDialog(props: ConfirmDialogProps) {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Focuses the dialog itself on open, instead of its first field. */
+function focusDialogContent(event: Event) {
+  event.preventDefault();
+  const content = event.currentTarget as Partial<HTMLElement> | null;
+  if (typeof content?.focus === "function") content.focus({ preventScroll: true });
+}
+
+interface MergePrDialogProps
+  extends Pick<ConfirmDialogProps, "open" | "onOpenChange" | "pending" | "error" | "onConfirm"> {
+  shortId: string;
+  disabled: boolean;
+  method: PrMergeMethod;
+  onMethodChange: (method: PrMergeMethod) => void;
+  deleteBranch: boolean;
+  onDeleteBranchChange: (deleteBranch: boolean) => void;
+}
+
+export function MergePrDialog(props: MergePrDialogProps) {
+  return (
+    <ConfirmDialog
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      title={`Merge PR for run ${props.shortId}`}
+      description="Merge the run's pull request on GitHub and clean up its worktrees."
+      confirmLabel="Merge PR"
+      icon={GitMerge}
+      pending={props.pending}
+      error={props.error}
+      onConfirm={props.onConfirm}
+      onOpenAutoFocus={focusDialogContent}
+    >
+      <label className="block space-y-1">
+        <span>Merge strategy</span>
+        <select
+          className={`${FIELD_CLASSES} h-8`}
+          value={props.method}
+          disabled={props.disabled}
+          onChange={(event) => props.onMethodChange(event.target.value as PrMergeMethod)}
+        >
+          {PR_MERGE_METHODS.map(({ value, label }) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <CheckboxField
+        label="Delete remote branch (--delete-branch)"
+        checked={props.deleteBranch}
+        disabled={props.disabled}
+        onChange={props.onDeleteBranchChange}
+      />
+    </ConfirmDialog>
   );
 }
 
@@ -350,39 +407,19 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
           />
         </label>
       </ConfirmDialog>
-      <ConfirmDialog
+      <MergePrDialog
         open={mergePrOpen}
         onOpenChange={setMergePrOpen}
-        title={`Merge PR for run ${detail.short_id}`}
-        description="Merge the run's pull request on GitHub and clean up its worktrees."
-        confirmLabel="Merge PR"
-        icon={GitMerge}
+        shortId={detail.short_id}
         pending={inFlightAction === "mergePr"}
+        disabled={busy}
         error={dialogError}
         onConfirm={mergePr}
-      >
-        <label className="block space-y-1">
-          <span>Merge strategy</span>
-          <select
-            className={`${FIELD_CLASSES} h-8`}
-            value={method}
-            disabled={busy}
-            onChange={(event) => setMethod(event.target.value as PrMergeMethod)}
-          >
-            {PR_MERGE_METHODS.map(({ value, label }) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <CheckboxField
-          label="Delete remote branch (--delete-branch)"
-          checked={deleteBranch}
-          disabled={busy}
-          onChange={setDeleteBranch}
-        />
-      </ConfirmDialog>
+        method={method}
+        onMethodChange={setMethod}
+        deleteBranch={deleteBranch}
+        onDeleteBranchChange={setDeleteBranch}
+      />
       <ConfirmDialog
         open={abortOpen}
         onOpenChange={setAbortOpen}
