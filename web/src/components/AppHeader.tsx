@@ -1,5 +1,5 @@
 import { RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type MouseEvent, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { fetchHealth } from "@/lib/api";
 import type { Route } from "@/lib/router";
@@ -23,6 +23,38 @@ function Indicator({ label, dot }: { label: string; dot: string }) {
       <span className={`size-2 rounded-full ${dot}`} />
       {label}
     </output>
+  );
+}
+
+export const PATO_DUCK_ASCII = ["    __", "  <(o )___", "   ( ._> /", "    `---'"].join("\n");
+
+/** Brand link back to Mission Control. */
+export function AppHeaderBrand({ onNavigate }: { onNavigate?: () => void }) {
+  function handleClick(event: MouseEvent<HTMLAnchorElement>) {
+    const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+    if (modified || event.button !== 0) return;
+    window.location.hash = "#/";
+    onNavigate?.();
+  }
+
+  return (
+    // biome-ignore lint/a11y/useValidAnchor: `#/` is a real hash route, so this is page navigation.
+    <a
+      href="#/"
+      onClick={handleClick}
+      className="group -mx-1 flex shrink-0 cursor-pointer items-center gap-3 rounded-sm px-1 transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <pre
+        aria-hidden="true"
+        className="shrink-0 select-none whitespace-pre font-mono text-[8px] leading-none text-muted-foreground transition-colors group-hover:text-foreground"
+      >
+        {PATO_DUCK_ASCII}
+      </pre>
+      <span className="font-mono text-sm font-semibold">Pato</span>
+      <span className="text-xs text-muted-foreground transition-colors group-hover:text-foreground">
+        control plane
+      </span>
+    </a>
   );
 }
 
@@ -50,8 +82,7 @@ export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHea
 
   return (
     <header className="flex h-12 items-center gap-3 border-b bg-card px-4">
-      <span className="font-mono text-sm font-semibold">Pato</span>
-      <span className="text-xs text-muted-foreground">control plane</span>
+      <AppHeaderBrand />
       {route.view === "run" && (
         <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-2 text-sm">
           <a href="#/" className="text-muted-foreground hover:text-foreground hover:underline">
