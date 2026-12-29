@@ -18,7 +18,9 @@ export type GitErrorCode =
   | "MERGE_FAILED"
   | "MERGE_CONFLICT"
   | "DIRTY_WORKING_TREE"
-  | "BRANCH_NOT_FOUND";
+  | "BRANCH_NOT_FOUND"
+  | "REMOTE_SYNC_FAILED"
+  | "REMOTE_DIVERGED";
 
 export class GitError extends Error {
   readonly code: GitErrorCode;
@@ -107,6 +109,26 @@ export interface CreateWorktreeOptions {
   worktreeSetup?: string[];
   /** Remove an existing worktree/branch with the same path/name before creating. */
   force?: boolean;
+  /** Fast-forward `featureBranch` from its remote before creating (default: true). */
+  syncRemote?: boolean;
+}
+
+export type RemoteBranchSyncStatus =
+  "no_remote" | "no_remote_branch" | "up_to_date" | "ahead" | "updated";
+
+export interface SyncBranchWithRemoteResult {
+  status: RemoteBranchSyncStatus;
+  branch: string;
+  remote: string | null;
+  remoteBranch: string | null;
+  previousSha: string;
+  currentSha: string;
+}
+
+export interface EnsureFeatureBranchOptions {
+  /** Fast-forward the target branch from its remote first (default: true). */
+  syncRemote?: boolean;
+  log?: (message: string) => void;
 }
 
 export interface RemoveWorktreeOptions {
@@ -374,15 +396,202 @@ export async function getCurrentBranch(cwd: string): Promise<string | null> {
 }
 
 /**
+ * Returns the remote and remote branch that local `branch` syncs with: its configured
+ * upstream, else the same-named branch on `origin` or on the sole remote. Returns
+ * `null` when there is no unambiguous remote.
+ */
+async function resolveRemoteBranch(
+  repoRoot: string,
+  branch: string,
+): Promise<{ remote: string; remoteBranch: string } | null> {
+  const readConfig = async (key: string) =>
+    (await runGit(["config", "--get", `branch.${branch}.${key}`], repoRoot)).stdout.trim();
+  const configured = await readConfig("remote");
+  // `.` means the upstream is another local branch.
+  if (configured && configured !== ".") {
+    const merge = (await readConfig("merge")).replace(/^refs\/heads\//, "");
+    return { remote: configured, remoteBranch: merge || branch };
+  }
+
+  const res = await execGitOrThrow(["remote"], repoRoot);
+  const remotes = res.stdout.split(/\r?\n/).filter((name) => name.length > 0);
+  const remote = remotes.includes("origin")
+    ? "origin"
+    : remotes.length === 1
+      ? remotes[0]
+      : undefined;
+  return remote ? { remote, remoteBranch: branch } : null;
+}
+
+async function isAncestor(
+  repoRoot: string,
+  ancestor: string,
+  descendant: string,
+): Promise<boolean> {
+  const res = await runGit(["merge-base", "--is-ancestor", ancestor, descendant], repoRoot);
+  return res.exitCode === 0;
+}
+
+/**
+ * Fast-forwards local `branch` to its remote counterpart when it is strictly behind,
+ * updating the working tree of whichever worktree has it checked out. Local commits
+ * are never discarded: a diverged branch throws `GitError("REMOTE_DIVERGED")`.
+ */
+export async function ensureBranchUpToDateWithRemote(
+  repoRoot: string,
+  branch: string,
+): Promise<SyncBranchWithRemoteResult> {
+  const localRef = `refs/heads/${branch}`;
+  const localRes = await execGitOrThrow(
+    ["rev-parse", "--verify", localRef],
+    repoRoot,
+    "BRANCH_NOT_FOUND",
+    `Branch "${branch}" does not exist in ${repoRoot}`,
+  );
+  const localSha = localRes.stdout.trim();
+
+  const target = await resolveRemoteBranch(repoRoot, branch);
+  const result = (
+    status: RemoteBranchSyncStatus,
+    currentSha = localSha,
+  ): SyncBranchWithRemoteResult => ({
+    status,
+    branch,
+    remote: target?.remote ?? null,
+    remoteBranch: target?.remoteBranch ?? null,
+    previousSha: localSha,
+    currentSha,
+  });
+  if (!target) {
+    return result("no_remote");
+  }
+
+  const { remote, remoteBranch } = target;
+  const remoteLabel = `${remote}/${remoteBranch}`;
+  const remoteRef = `refs/heads/${remoteBranch}`;
+  const env = { GIT_TERMINAL_PROMPT: "0" };
+
+  const lsRes = await runGit(
+    ["ls-remote", "--exit-code", "--heads", "--", remote, remoteRef],
+    repoRoot,
+    env,
+  );
+  // `--exit-code` reports "no matching refs" as 2.
+  if (lsRes.exitCode !== 0 && lsRes.exitCode !== 2) {
+    const detail = (lsRes.stderr || lsRes.stdout).trim();
+    throw new GitError(
+      "REMOTE_SYNC_FAILED",
+      `Failed to query remote "${remote}" for branch "${remoteBranch}"${detail ? `: ${detail}` : ""}`,
+      lsRes,
+    );
+  }
+  // Patterns match ref suffixes, so require the exact ref name.
+  const match = lsRes.stdout.split(/\r?\n/).find((line) => line.endsWith(`\t${remoteRef}`));
+  if (!match) {
+    return result("no_remote_branch");
+  }
+  if (match.split("\t")[0] === localSha) {
+    return result("up_to_date");
+  }
+
+  const trackingRef = `refs/remotes/${remoteLabel}`;
+  await execGitOrThrow(
+    ["fetch", "--no-tags", "--", remote, `+${remoteRef}:${trackingRef}`],
+    repoRoot,
+    "REMOTE_SYNC_FAILED",
+    `Failed to fetch "${remoteLabel}"`,
+    env,
+  );
+  const fetchedRes = await execGitOrThrow(
+    ["rev-parse", "--verify", trackingRef],
+    repoRoot,
+    "REMOTE_SYNC_FAILED",
+    `Failed to resolve fetched ref "${trackingRef}"`,
+  );
+  const fetchedSha = fetchedRes.stdout.trim();
+
+  if (localSha === fetchedSha) {
+    return result("up_to_date");
+  }
+  if (await isAncestor(repoRoot, fetchedSha, localSha)) {
+    return result("ahead");
+  }
+  if (!(await isAncestor(repoRoot, localSha, fetchedSha))) {
+    throw new GitError(
+      "REMOTE_DIVERGED",
+      `Branch "${branch}" in ${repoRoot} has diverged from "${remoteLabel}". Rebase or merge "${remoteLabel}" into "${branch}" (or reset it), then retry.`,
+    );
+  }
+
+  const failure = `Failed to fast-forward "${branch}" from "${remoteLabel}"`;
+  const checkout = (await listGitWorktrees(repoRoot)).find((entry) => entry.branch === localRef);
+  if (checkout) {
+    if (!existsSync(checkout.path)) {
+      throw new GitError(
+        "REMOTE_SYNC_FAILED",
+        `${failure}: its checkout "${checkout.path}" is missing. Run "git worktree prune" and retry.`,
+      );
+    }
+    const operation = await findInProgressGitOperation(checkout.path);
+    if (operation !== null) {
+      throw new GitError(
+        "DIRTY_WORKING_TREE",
+        `${failure}: another git operation is in progress in ${checkout.path} (${operation} exists). Conclude or abort it and retry.`,
+      );
+    }
+    await execGitOrThrow(
+      ["merge", "--ff-only", "--no-overwrite-ignore", fetchedSha],
+      checkout.path,
+      "REMOTE_SYNC_FAILED",
+      failure,
+    );
+  } else {
+    await execGitOrThrow(
+      [
+        "update-ref",
+        "-m",
+        `pato: fast-forward ${branch} from ${remoteLabel}`,
+        localRef,
+        fetchedSha,
+        localSha,
+      ],
+      repoRoot,
+      "REMOTE_SYNC_FAILED",
+      failure,
+    );
+  }
+
+  return result("updated", fetchedSha);
+}
+
+/**
  * Ensures `featureBranch` exists in `repoRoot`, creating it from `baseBranch` if absent.
+ * Unless `syncRemote` is false, the existing feature branch (or the local base branch
+ * it is created from) is first brought up to date with its remote.
  */
 export async function ensureFeatureBranch(
   repoRoot: string,
   featureBranch: string,
   baseBranch: string,
+  options: EnsureFeatureBranchOptions = {},
 ): Promise<void> {
+  const { syncRemote = true, log } = options;
+  const sync = async (branch: string) => {
+    const result = await ensureBranchUpToDateWithRemote(repoRoot, branch);
+    if (result.status === "updated") {
+      log?.(`Fast-forwarded "${branch}" from ${result.remote}/${result.remoteBranch}`);
+    }
+  };
+
   if (await branchExists(repoRoot, featureBranch)) {
+    if (syncRemote) {
+      await sync(featureBranch);
+    }
     return;
+  }
+
+  if (syncRemote && (await branchExists(repoRoot, baseBranch))) {
+    await sync(baseBranch);
   }
 
   const baseCheck = await runGit(["rev-parse", "--verify", "--quiet", baseBranch], repoRoot);
@@ -395,7 +604,8 @@ export async function ensureFeatureBranch(
   }
 
   await execGitOrThrow(
-    ["branch", featureBranch, baseBranch],
+    // `--no-track`: inheriting the base's upstream would sync the feature branch against it.
+    ["branch", "--no-track", featureBranch, baseBranch],
     repoRoot,
     "GIT_COMMAND_FAILED",
     `Failed to create feature branch "${featureBranch}" from "${baseBranch}"`,
@@ -415,6 +625,7 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
     featureBranch,
     worktreeSetup = [],
     force = false,
+    syncRemote = true,
   } = options;
 
   if (!(await branchExists(repoRoot, featureBranch))) {
@@ -422,6 +633,11 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
       "BRANCH_NOT_FOUND",
       `Feature branch "${featureBranch}" does not exist in ${repoRoot}`,
     );
+  }
+
+  // Before the `force` removal so a sync failure leaves existing worktrees untouched.
+  if (syncRemote) {
+    await ensureBranchUpToDateWithRemote(repoRoot, featureBranch);
   }
 
   const worktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, taskId);
