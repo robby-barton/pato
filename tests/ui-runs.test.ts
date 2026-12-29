@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import {
   assertSafeId,
   getUiRunDetail,
   getUiRunDiff,
+  getUiRunSummary,
   listUiRuns,
   resolveUiRun,
   resolveUiRunsRoot,
@@ -203,6 +204,7 @@ describe("listUiRuns", () => {
       started_at: "2026-03-01T00:00:00.000Z",
       updated_at: "2026-03-03T00:00:00.000Z",
       merged_at: "2026-03-02T00:00:00.000Z",
+      pr: null,
     });
     expect(runs[2]).toMatchObject({ goal: "-", repos, repo_label: "api,web", wave_count: 0 });
     expect(runs[3]?.display_status).toBe("completed");
@@ -293,6 +295,47 @@ describe("getUiRunDetail", () => {
 
     expect(getUiRunDetail(root, "no-tasks").tasks_file).toBeNull();
     expect(getUiRunDetail(root, "bad-tasks").tasks_file).toBeNull();
+  });
+});
+
+describe("persisted PR metadata", () => {
+  const url = (number: number) => `https://github.com/acme/widgets/pull/${number}`;
+  const pr = (number: number, state: "open" | "draft" | "merged") => ({
+    url: url(number),
+    number,
+    state,
+  });
+  const mergedAt = "2026-01-02T00:00:00.000Z";
+
+  test.each<[string, Partial<StateFileInput>, ReturnType<typeof pr> | null]>([
+    ["no PR", {}, null],
+    ["an open PR", { pr: pr(11, "open"), pr_url: url(11) }, pr(11, "open")],
+    ["a draft PR", { pr: pr(12, "draft"), pr_url: url(12) }, pr(12, "draft")],
+    [
+      "a merged PR",
+      { pr: pr(13, "merged"), pr_url: url(99), merged_at: mergedAt },
+      pr(13, "merged"),
+    ],
+    ["only a default entry in prs", { prs: { default: pr(14, "draft") } }, pr(14, "draft")],
+    ["only a legacy pr_url", { pr_url: url(15) }, pr(15, "open")],
+    ["a merged legacy pr_url", { pr_url: url(16), merged_at: mergedAt }, pr(16, "merged")],
+    [
+      "merged legacy pr_urls",
+      { pr_urls: { default: url(17), web: url(18) }, merged_at: mergedAt },
+      pr(17, "merged"),
+    ],
+  ])("is surfaced by every read for a run with %s", (_name, state, expected) => {
+    const root = tempDir();
+    writeRun(root, "run-pr", { state: { status: "completed", ...state } });
+    const spawns = [spyOn(Bun, "spawn"), spyOn(Bun, "spawnSync")];
+    try {
+      expect(listUiRuns(root)[0]?.pr).toEqual(expected);
+      expect(getUiRunSummary(root, "run-pr").pr).toEqual(expected);
+      expect(getUiRunDetail(root, "run-pr").pr).toEqual(expected);
+      for (const spawn of spawns) expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      for (const spawn of spawns) spawn.mockRestore();
+    }
   });
 });
 
@@ -414,6 +457,22 @@ describe("getUiRunDiff for merged runs", () => {
       expectFeaturePatch(fallback.diff);
     },
   );
+
+  test("diffs a run merged through its pull request", async () => {
+    const { repo, mergeBase, mergeCommit } = await mergeRepo(true);
+    const url = "https://github.com/acme/widgets/pull/21";
+    const metadata = { url, number: 21, state: "merged" as const };
+
+    const diff = await diffOfRun(repo, {
+      merge_base: mergeBase,
+      merge_commit: mergeCommit,
+      pr_url: url,
+      pr: metadata,
+      prs: { default: metadata },
+    });
+    expect(diff.available).toBe(true);
+    expectFeaturePatch(diff.diff);
+  });
 
   test("prefers merge_base over the first parent of merge_commit", async () => {
     const { repo, mergeBase } = await mergeRepo(false);
