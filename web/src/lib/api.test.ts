@@ -1,0 +1,141 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  ApiError,
+  fetchHealth,
+  fetchRunDetail,
+  fetchRunLogs,
+  fetchRuns,
+  fetchTaskLogs,
+} from "./api.ts";
+import { formatBytes, formatRelativeTime, formatStatusLabel, formatTimestamp } from "./format.ts";
+
+const realFetch = globalThis.fetch;
+let calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+
+/** `fetch` is the boundary: record each request and answer with a canned response. */
+function stubFetch(respond: () => Response): void {
+  calls = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    return respond();
+  }) as typeof fetch;
+}
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+describe("api", () => {
+  test("calls each GET endpoint with the signal and returns the parsed body", async () => {
+    stubFetch(() => Response.json({ ok: true }));
+    const { signal } = new AbortController();
+
+    expect(await fetchHealth(signal)).toEqual({ ok: true });
+    await fetchRuns(signal);
+    await fetchRunDetail("run-1", signal);
+    await fetchRunLogs("run-1", signal);
+    await fetchTaskLogs("run-1", "t2", undefined, signal);
+
+    expect(calls.map((call) => call.url)).toEqual([
+      "/api/health",
+      "/api/runs",
+      "/api/runs/run-1",
+      "/api/runs/run-1/logs",
+      "/api/runs/run-1/logs/t2",
+    ]);
+    for (const { init } of calls) {
+      expect(init?.signal).toBe(signal);
+      expect(init?.method).toBeUndefined();
+    }
+  });
+
+  test("encodes run and task IDs and appends only the given filters", async () => {
+    stubFetch(() => Response.json({}));
+
+    await fetchRunDetail("a b?c#d");
+    await fetchRunLogs("x%y");
+    await fetchTaskLogs("r/1", "t&2", { role: "reviewer", attempt: 3 });
+    await fetchTaskLogs("r", "t", { role: "gate" });
+    await fetchTaskLogs("r", "t", { attempt: 2 });
+
+    expect(calls.map((call) => call.url)).toEqual([
+      "/api/runs/a%20b%3Fc%23d",
+      "/api/runs/x%25y/logs",
+      "/api/runs/r%2F1/logs/t%262?role=reviewer&attempt=3",
+      "/api/runs/r/logs/t?role=gate",
+      "/api/runs/r/logs/t?attempt=2",
+    ]);
+  });
+
+  test("throws ApiError with the status and server message", async () => {
+    stubFetch(() => Response.json({ error: 'Run "nope" not found' }, { status: 404 }));
+
+    const error = await fetchRunDetail("nope").catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 404, message: 'Run "nope" not found' });
+  });
+
+  test("falls back to the status when the error body is not an API error", async () => {
+    for (const respond of [
+      () => new Response("<h1>Bad gateway</h1>", { status: 502 }),
+      () => Response.json(null, { status: 502 }),
+      () => Response.json({ error: { code: 1 } }, { status: 502 }),
+    ]) {
+      stubFetch(respond);
+      const error = await fetchRuns().catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status: 502, message: "Request failed with status 502" });
+    }
+  });
+});
+
+describe("format", () => {
+  test("formatTimestamp renders zero-padded local time", () => {
+    const iso = new Date(2026, 0, 2, 3, 4, 5).toISOString();
+    expect(formatTimestamp(iso)).toBe("2026-01-02 03:04:05");
+    for (const missing of [null, undefined, "", "not a date"]) {
+      expect(formatTimestamp(missing)).toBe("-");
+    }
+  });
+
+  test("formatRelativeTime picks the largest whole unit", () => {
+    const now = Date.parse("2026-03-10T12:00:00Z");
+    const ago = (seconds: number) =>
+      formatRelativeTime(new Date(now - seconds * 1000).toISOString(), now);
+
+    expect([ago(-30), ago(59), ago(60), ago(3599)]).toEqual([
+      "just now",
+      "just now",
+      "1m ago",
+      "59m ago",
+    ]);
+    expect([ago(3600), ago(86399), ago(86400), ago(86400 * 45)]).toEqual([
+      "1h ago",
+      "23h ago",
+      "1d ago",
+      "45d ago",
+    ]);
+    expect(formatRelativeTime(null, now)).toBe("-");
+  });
+
+  test("formatBytes switches units at binary boundaries", () => {
+    expect([0, 1023, 1024, 1536, 5 * 1024 ** 2, 3 * 1024 ** 3].map(formatBytes)).toEqual([
+      "0 B",
+      "1023 B",
+      "1.0 KB",
+      "1.5 KB",
+      "5.0 MB",
+      "3.0 GB",
+    ]);
+    expect([-1, Number.NaN].map(formatBytes)).toEqual(["-", "-"]);
+  });
+
+  test("formatStatusLabel title-cases snake_case statuses", () => {
+    expect(["merged", "awaiting_approval", "e2e_gates"].map(formatStatusLabel)).toEqual([
+      "Merged",
+      "Awaiting Approval",
+      "E2E Gates",
+    ]);
+  });
+});

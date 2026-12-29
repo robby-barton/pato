@@ -11,12 +11,18 @@
   "bin": {
     "pato": "./src/cli.ts"
   },
+  "workspaces": [
+    "web"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "format": "biome format --write ."
+    "format": "biome format --write .",
+    "ui:dev": "bun --cwd web run dev",
+    "ui:build": "bun --cwd web run build",
+    "ui:typecheck": "bun --cwd web run typecheck"
   },
   "dependencies": {
     "picomatch": "^4.0.2",
