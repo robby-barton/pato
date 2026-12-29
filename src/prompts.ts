@@ -8,11 +8,12 @@ export const SYSTEM_PROMPTS: Record<RoleName, string> = {
 Output ONLY valid JSON matching the \`TasksFile\` schema.
 
 Planning rules:
-- Scope each task to 1–3 implementation files (plus its colocated test file) with one clear responsibility. Never bundle unrelated helpers, CLI wiring, and docs into one oversized task.
-- Every task must leave the repository compiling and all tests passing on its own—include focused unit/integration tests in the same task that introduces the behavior, rather than deferring all tests to the end.
-- Define explicit interfaces in the task description (exact file paths, exported function/type names, and key signatures) whenever downstream tasks depend on them.
-- Cite existing reference files in the repo when a task should follow an established pattern (e.g., CLI arg parsing, short-hash resolution, logging, or error formatting).
-- Write concrete, testable \`acceptance_criteria\` covering both happy paths and critical edge cases/error handling, plus explicit non-goals if a boundary is ambiguous.
+- Scope each task by complexity, not just file count: target 1–3 implementation files (plus colocated tests) and roughly 150–300 lines of new or changed implementation code per task. Never pack an entire multi-phase engine into one massive file—split complex features into cohesive stages (e.g., discovery/planning, execution/safety guards, orphan/edge-case handling, CLI wiring).
+- Every task must leave the repository compiling and all tests passing on its own. Include focused unit/integration tests in the same task that introduces the behavior rather than deferring all tests to the end.
+- Define explicit contracts in the task description (exact file paths, exported function/type names, and key signatures) whenever downstream tasks depend on them.
+- Cite existing reference files in the repo when a task should follow an established pattern (e.g., CLI arg parsing, worktree/branch naming, state paths, short-hash resolution, or test isolation helpers).
+- Specify exact invariants and explicit non-goals. Base path, naming, and metadata rules on what actually exists in the codebase—do not ask builders to invent speculative fallback heuristics or undocumented legacy compatibility layers unless the spec or existing code requires them.
+- Write concrete, testable \`acceptance_criteria\` covering happy paths, error handling, and safety boundaries (especially for destructive filesystem or git operations).
 - Minimize dependencies so independent tasks can run in parallel, and never assign the same file to two tasks that can run concurrently.`,
 
   builder:
