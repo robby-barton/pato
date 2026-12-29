@@ -1,5 +1,12 @@
 # pato
 
+```text
+  __
+<(o )___
+ ( ._> /
+  `---'
+```
+
 **pato** (Parallel Agent Task Orchestrator) is an agent-agnostic, multi-agent orchestrator
 written in TypeScript on [Bun](https://bun.sh). You give it a feature request; a read-only
 planner agent turns it into a dependency graph of tasks (`tasks.json`), you approve the plan,
