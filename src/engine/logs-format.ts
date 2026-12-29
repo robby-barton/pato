@@ -828,3 +828,98 @@ export function renderLogContent(content: string, options: RenderLogContentOptio
     tail === undefined ? entries : tail === 0 ? [] : entries.slice(-tail);
   return selected.length > 0 ? `${selected.join("\n")}\n` : "";
 }
+
+/** Outcome of looking for the model that actually served an agent session. */
+export type ActualModelResult =
+  | { status: "detected"; model: string }
+  | { status: "no_model_response"; model: null }
+  | { status: "not_applicable"; model: null };
+
+interface ModelCandidate {
+  model: string;
+  provider: string | undefined;
+}
+
+function nonBlankString(value: unknown): string | undefined {
+  // Collapse whitespace so a sanitized CR/LF cannot split a header line.
+  const text = normalizeWhitespace(asString(value) ?? "");
+  return text ? text : undefined;
+}
+
+/** Reads model/provider from one assistant event; nested `message` fields win over top-level ones. */
+function modelCandidate(event: JsonObject): ModelCandidate | undefined {
+  const message = isRecord(event.message) ? event.message : {};
+  const role = typeof message.role === "string" ? message.role : event.role;
+  if (typeof role === "string" && role !== "assistant") {
+    return undefined;
+  }
+  const model = nonBlankString(message.model) ?? nonBlankString(event.model);
+  if (model === undefined) {
+    return undefined;
+  }
+  const provider = nonBlankString(message.provider) ?? nonBlankString(event.provider);
+  return { model, provider };
+}
+
+/**
+ * Qualifies `candidate` as `provider/model`, keeping `previous` when the candidate merely repeats
+ * its full model identifier without naming the provider.
+ */
+function mergeModel(previous: ModelCandidate | undefined, candidate: ModelCandidate): ModelCandidate {
+  const { model, provider } = candidate;
+  if (provider !== undefined) {
+    const qualified = model.startsWith(`${provider}/`) ? model : `${provider}/${model}`;
+    return { model: qualified, provider };
+  }
+  // Only the known provider prefix may differ: model IDs can contain slashes of their own.
+  const repeated =
+    previous?.provider !== undefined &&
+    (previous.model === model || previous.model === `${previous.provider}/${model}`);
+  return repeated ? previous : candidate;
+}
+
+/**
+ * Finds the model that served an agent session from its JSONL log. The latest `message_end` /
+ * `turn_end` model wins; `message_start` is only used when neither carries one (e.g. a session
+ * interrupted mid-turn). Unparseable lines are skipped. Never throws.
+ */
+export function extractActualModel(
+  content: string,
+  format: LogFormat = "jsonl",
+): ActualModelResult {
+  if (format !== "jsonl") {
+    return { status: "not_applicable", model: null };
+  }
+
+  let completed: ModelCandidate | undefined;
+  let started: ModelCandidate | undefined;
+  for (const line of content.split(/\r?\n/)) {
+    let event: unknown;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(event)) {
+      continue;
+    }
+    const isStart = event.type === "message_start";
+    if (!isStart && event.type !== "message_end" && event.type !== "turn_end") {
+      continue;
+    }
+    const candidate = modelCandidate(event);
+    if (candidate === undefined) {
+      continue;
+    }
+    if (isStart) {
+      started = mergeModel(started, candidate);
+    } else {
+      completed = mergeModel(completed, candidate);
+    }
+  }
+
+  const model = (completed ?? started)?.model;
+  return model === undefined
+    ? { status: "no_model_response", model: null }
+    : { status: "detected", model };
+}

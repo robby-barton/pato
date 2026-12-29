@@ -1,6 +1,7 @@
 import { readdirSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import type { StateFile, TaskState } from "../schemas.ts";
+import type { ActualModelResult } from "./logs-format.ts";
 import { formatLocalTimestamp } from "./time.ts";
 
 // ============================================================================
@@ -551,15 +552,42 @@ function disambiguationSuffix(entry: LogFileEntry, allEntries: readonly LogFileE
   return ` (${entry.filename})`;
 }
 
+export interface FormatLogHeaderOptions {
+  /** Model detected in the log's content; omit to render no model badge. */
+  modelResult?: ActualModelResult;
+  /** Configured model for this log's role, used to flag a mismatch. */
+  requestedModel?: string;
+}
+
+function modelBadge(entry: LogFileEntry, options: FormatLogHeaderOptions | undefined): string {
+  const result = options?.modelResult;
+  if (entry.format !== "jsonl" || result === undefined || result.status === "not_applicable") {
+    return "";
+  }
+  if (result.status === "no_model_response") {
+    return " [no model response]";
+  }
+  const requested = options?.requestedModel?.trim();
+  if (requested && requested !== result.model) {
+    return ` [actual: ${result.model} != requested: ${requested}]`;
+  }
+  return ` [${result.model}]`;
+}
+
 /**
  * Header line printed above a log's contents, e.g. `=== builder: t1 ===`.
  * When `allEntries` contains other logs with the same (role, taskId), the header is
  * disambiguated with ` (attempt N)` (distinct attempts) or ` (<filename>)` otherwise.
+ * `options.modelResult` adds a model badge to JSONL log headers.
  */
-export function formatLogHeader(entry: LogFileEntry, allEntries?: LogFileEntry[]): string {
+export function formatLogHeader(
+  entry: LogFileEntry,
+  allEntries?: LogFileEntry[],
+  options?: FormatLogHeaderOptions,
+): string {
   const label = entry.taskId !== undefined ? `${entry.role}: ${entry.taskId}` : entry.role;
   const suffix = allEntries !== undefined ? disambiguationSuffix(entry, allEntries) : "";
-  return `=== ${label}${suffix} ===`;
+  return `=== ${label}${suffix}${modelBadge(entry, options)} ===`;
 }
 
 const SIZE_UNITS = ["B", "KB", "MB", "GB", "TB"] as const;

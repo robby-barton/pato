@@ -725,7 +725,7 @@ describe("pato logs: --task and -t filtering", () => {
 
     expect(result.code).toBe(0);
     expect(markersIn(result.out)).toEqual(["BUILDER_T1_MARK"]);
-    expect(headersIn(result.out)).toEqual(["=== builder: t1 ==="]);
+    expect(headersIn(result.out)).toEqual(["=== builder: t1 [no model response] ==="]);
   });
 
   test("an unmatched task filter exits 1 with a clear stderr message", async () => {
@@ -776,12 +776,12 @@ describe("pato logs: default unfiltered display", () => {
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
     expect(headersIn(result.out)).toEqual([
-      "=== planner ===",
-      "=== builder: t1 ===",
-      "=== investigator: t1 ===",
-      "=== reviewer: t1 ===",
-      "=== builder: t2 ===",
-      "=== gate ===",
+      "=== planner [no model response] ===",
+      "=== builder: t1 [no model response] ===",
+      "=== investigator: t1 [no model response] ===",
+      "=== reviewer: t1 [no model response] ===",
+      "=== builder: t2 [no model response] ===",
+      "=== gate [no model response] ===",
       "=== daemon ===",
     ]);
     expect(markersIn(result.out)).toEqual(
@@ -803,8 +803,8 @@ describe("pato logs: default unfiltered display", () => {
 
     const result = await runLogs([RICH_RUN]);
 
-    expect(result.out.startsWith("=== planner ===\n")).toBe(true);
-    expect(result.out).toContain("\n\n=== builder: t1 ===\n");
+    expect(result.out.startsWith("=== planner [no model response] ===\n")).toBe(true);
+    expect(result.out).toContain("\n\n=== builder: t1 [no model response] ===\n");
     expect(result.out).toContain("\n\n=== daemon ===\nDAEMON_MARK\n");
   });
 
@@ -823,8 +823,8 @@ describe("pato logs: default unfiltered display", () => {
     const result = await runLogs(["20261228-120400-attempts"]);
 
     expect(headersIn(result.out)).toEqual([
-      "=== builder: t1 (attempt 1) ===",
-      "=== builder: t1 (attempt 2) ===",
+      "=== builder: t1 (attempt 1) [no model response] ===",
+      "=== builder: t1 (attempt 2) [no model response] ===",
     ]);
     expect(result.out.indexOf("FIRST_ATTEMPT")).toBeLessThan(result.out.indexOf("SECOND_ATTEMPT"));
   });
@@ -1035,7 +1035,7 @@ describe("pato logs: resilience to empty, missing, and malformed logs", () => {
 
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
-    expect(result.out).toBe("=== builder: t1 ===\n");
+    expect(result.out).toBe("=== builder: t1 [no model response] ===\n");
   });
 
   test("--raw on an empty log prints nothing", async () => {
@@ -1062,7 +1062,7 @@ describe("pato logs: resilience to empty, missing, and malformed logs", () => {
 
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
-    expect(headersIn(result.out)).toEqual(["=== planner ===", "=== daemon ==="]);
+    expect(headersIn(result.out)).toEqual(["=== planner [no model response] ===", "=== daemon ==="]);
   });
 
   test("a run with no logs/ directory exits 0 with a clear message", async () => {
@@ -1809,7 +1809,7 @@ describe("pato logs: --follow", () => {
 
 describe("pato logs: ANSI color handling", () => {
   const COLOR_RUN = "20261228-121200-color";
-  const HEADER_STYLE = "\u001b[1m\u001b[36m=== builder: t1 ===\u001b[0m";
+  const HEADER_STYLE = "\u001b[1m\u001b[36m=== builder: t1 [anthropic/claude-test] ===\u001b[0m";
 
   function writeColorRun(): void {
     freshRunsRoot();
@@ -1836,7 +1836,7 @@ describe("pato logs: ANSI color handling", () => {
     const result = await runLogs([COLOR_RUN], { isTTY: false, env: {} });
 
     expect(result.out).not.toMatch(ANSI);
-    expect(result.out).toContain("=== builder: t1 ===");
+    expect(result.out).toContain("=== builder: t1 [anthropic/claude-test] ===");
   });
 
   test("ANSI styling is stripped when NO_COLOR is set to a non-empty value", async () => {
@@ -1895,6 +1895,149 @@ describe("pato logs: ANSI color handling", () => {
     expect(plain.output()).not.toMatch(ANSI);
     plain.abort();
     await plain.done;
+  });
+});
+
+// ============================================================================
+// Actual model in section headers
+// ============================================================================
+
+describe("pato logs: actual model in section headers", () => {
+  const MODEL = "~google/gemini-neon-latest";
+  const BADGE = `[openrouter/${MODEL}]`;
+
+  /** A message lifecycle event for `role` carrying the given model metadata. */
+  function modelEvent(
+    type: "message_start" | "message_end" | "turn_end",
+    role: "user" | "assistant",
+    model: string | null,
+    provider: string | null = "openrouter",
+    text = "hi",
+  ): unknown {
+    return {
+      type,
+      message: { role, model, provider, content: [{ type: "text", text }] },
+    };
+  }
+
+  /** A null-model user prompt followed by a completed OpenRouter assistant turn. */
+  const OPENROUTER_EVENTS: unknown[] = [
+    modelEvent("message_start", "user", null, null),
+    modelEvent("message_end", "user", null, null),
+    modelEvent("message_end", "assistant", MODEL, "openrouter", "NEON_REPLY"),
+    modelEvent("turn_end", "assistant", MODEL, "openrouter", "NEON_REPLY"),
+  ];
+
+  /** Writes a completed run for task `t3` with the given logs and returns its ID. */
+  function writeModelRun(logs: Record<string, string>): string {
+    freshRunsRoot();
+    const runId = "20261228-121400-model";
+    writeRun({ runId, status: "completed", tasks: { t3: "merged" }, logs });
+    return runId;
+  }
+
+  test("shows the responding model after a null-model user message", async () => {
+    const runId = writeModelRun({ "t3.builder.1.jsonl": jsonl(...OPENROUTER_EVENTS) });
+
+    const result = await runLogs([runId]);
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(headersIn(result.out)).toEqual([`=== builder: t3 ${BADGE} ===`]);
+    expect(result.out).toContain("assistant: NEON_REPLY");
+  });
+
+  test("combines the attempt number with each attempt's own model badge", async () => {
+    const runId = writeModelRun({
+      "t3.builder.1.jsonl": jsonl(...OPENROUTER_EVENTS),
+      "t3.builder.2.jsonl": jsonl(
+        modelEvent("message_end", "assistant", "claude-test", "anthropic"),
+      ),
+    });
+
+    const result = await runLogs([runId]);
+
+    expect(headersIn(result.out)).toEqual([
+      `=== builder: t3 (attempt 1) ${BADGE} ===`,
+      "=== builder: t3 (attempt 2) [anthropic/claude-test] ===",
+    ]);
+  });
+
+  test("--tail does not hide the model from the header", async () => {
+    const runId = writeModelRun({ "t3.builder.1.jsonl": jsonl(...OPENROUTER_EVENTS) });
+
+    const result = await runLogs([runId, "-n", "0"]);
+
+    expect(headersIn(result.out)).toEqual([`=== builder: t3 ${BADGE} ===`]);
+  });
+
+  test("does not duplicate a provider prefix already in the model string", async () => {
+    const runId = writeModelRun({
+      "t3.builder.1.jsonl": jsonl(modelEvent("message_end", "assistant", `openrouter/${MODEL}`)),
+    });
+
+    const result = await runLogs([runId]);
+
+    expect(headersIn(result.out)).toEqual([`=== builder: t3 ${BADGE} ===`]);
+  });
+
+  test("falls back to message_start for an interrupted session", async () => {
+    const runId = writeModelRun({
+      "t3.builder.1.jsonl": jsonl(modelEvent("message_start", "assistant", MODEL)),
+    });
+
+    const result = await runLogs([runId]);
+
+    expect(headersIn(result.out)).toEqual([`=== builder: t3 ${BADGE} ===`]);
+  });
+
+  test("renders [no model response] for a log with only null and error events", async () => {
+    const runId = writeModelRun({
+      "t3.builder.1.jsonl": jsonl(
+        modelEvent("message_start", "user", null, null),
+        modelEvent("message_end", "user", null, null),
+        modelEvent("message_end", "assistant", null, null),
+        { type: "error", message: "model failed to load" },
+      ),
+    });
+
+    const result = await runLogs([runId]);
+
+    expect(result.code).toBe(0);
+    expect(headersIn(result.out)).toEqual(["=== builder: t3 [no model response] ==="]);
+    expect(result.out).toContain("error: model failed to load");
+  });
+
+  test("skips malformed lines and leaves plain .log headers unchanged", async () => {
+    const valid = JSON.stringify(modelEvent("message_end", "assistant", MODEL));
+    const runId = writeModelRun({
+      "plan.log": `${valid}\n`,
+      "t3.builder.1.jsonl": `not json\n{"type":"message_end",\n${valid}\n[1,2]\n`,
+      "daemon.log": `${valid}\n`,
+    });
+
+    const result = await runLogs([runId]);
+
+    expect(result.code).toBe(0);
+    expect(result.err).toBe("");
+    expect(headersIn(result.out)).toEqual([
+      "=== planner ===",
+      `=== builder: t3 ${BADGE} ===`,
+      "=== daemon ===",
+    ]);
+    expect(result.out).toContain("not json");
+  });
+
+  test("--raw passes model events through byte-for-byte", async () => {
+    const content = jsonl(...OPENROUTER_EVENTS);
+    const runId = writeModelRun({ "t3.builder.1.jsonl": content });
+
+    const result = await runLogs([runId, "--raw"], { isTTY: true, env: {} });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toBe(content);
+    expect(result.out).not.toContain("===");
+    expect(result.out).not.toMatch(ANSI);
   });
 });
 

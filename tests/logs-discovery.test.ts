@@ -851,6 +851,58 @@ describe("selectFollowLogs", () => {
 // formatLogHeader
 // ============================================================================
 
+describe("formatLogHeader model badges", () => {
+  const entry = makeEntry({
+    filename: "t3.builder.1.jsonl",
+    role: "builder",
+    taskId: "t3",
+    attempt: 1,
+    format: "jsonl",
+  });
+  const retry = makeEntry({
+    filename: "t3.builder.2.jsonl",
+    role: "builder",
+    taskId: "t3",
+    attempt: 2,
+    format: "jsonl",
+  });
+  const model = "openrouter/~google/gemini-neon-latest";
+  const modelResult = { status: "detected" as const, model };
+  const plain = "=== builder: t3 (attempt 1) ===";
+  const badged = `=== builder: t3 (attempt 1) [${model}] ===`;
+
+  test("renders detected and missing models", () => {
+    expect(formatLogHeader(entry, [entry, retry], { modelResult })).toBe(badged);
+    expect(
+      formatLogHeader(entry, [entry, retry], {
+        modelResult: { status: "no_model_response", model: null },
+        requestedModel: model,
+      }),
+    ).toBe("=== builder: t3 (attempt 1) [no model response] ===");
+  });
+
+  test("flags a mismatch only when the requested model differs", () => {
+    const header = (requestedModel: string) =>
+      formatLogHeader(entry, [entry, retry], { modelResult, requestedModel });
+    expect(header("other/model")).toBe(
+      `=== builder: t3 (attempt 1) [actual: ${model} != requested: other/model] ===`,
+    );
+    expect(header(` ${model} `)).toBe(badged);
+    expect(header("  ")).toBe(badged);
+  });
+
+  test("leaves headers unchanged without an applicable result", () => {
+    const all = [entry, retry];
+    expect(formatLogHeader(entry, all)).toBe(plain);
+    expect(formatLogHeader(entry, all, { requestedModel: "other/model" })).toBe(plain);
+    expect(
+      formatLogHeader(entry, all, { modelResult: { status: "not_applicable", model: null } }),
+    ).toBe(plain);
+    const daemon = makeEntry({ filename: "daemon.log", role: "daemon" });
+    expect(formatLogHeader(daemon, undefined, { modelResult })).toBe("=== daemon ===");
+  });
+});
+
 describe("formatLogHeader", () => {
   test("renders run-level and task-scoped headers", () => {
     expect(formatLogHeader(makeEntry({ filename: "planner.jsonl", role: "planner" }))).toBe(

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createJsonlFormatter,
+  extractActualModel,
   renderLogContent,
   shouldUseColor,
   styleLogHeader,
@@ -1082,5 +1083,137 @@ describe("review fix: terminal control sequences in pretty mode are escaped", ()
     const content = `${ESC}[2Jdaemon\r\n{"type":"stderr","text":"${ESC}[31m"}\n`;
     expect(renderLogContent(content, { format: "text" })).toBe(content);
     expect(renderLogContent(content, { format: "jsonl", raw: true })).toBe(content);
+  });
+});
+
+describe("extractActualModel", () => {
+  const served = { provider: "openrouter", model: "~google/gemini-neon-latest" };
+  const qualified = "openrouter/~google/gemini-neon-latest";
+  const detected = (model: string) => ({ status: "detected" as const, model });
+  const none = { status: "no_model_response" as const, model: null };
+  const userEvents = [
+    { type: "message_start", message: { role: "user", model: null } },
+    { type: "message_end", message: { role: "user", model: null } },
+  ];
+
+  test("detects the assistant model after null-model user events", () => {
+    for (const type of ["message_end", "turn_end"]) {
+      const content = jsonl(...userEvents, { type, message: { role: "assistant", ...served } });
+      expect(extractActualModel(content)).toEqual(detected(qualified));
+    }
+  });
+
+  test("reads top-level fields and lets nested fields win", () => {
+    expect(extractActualModel(jsonl({ type: "turn_end", role: "assistant", ...served }))).toEqual(
+      detected(qualified),
+    );
+    const content = jsonl({
+      type: "message_end",
+      model: "outer",
+      provider: "outer-provider",
+      message: { role: "assistant", model: "inner", provider: "inner-provider" },
+    });
+    expect(extractActualModel(content)).toEqual(detected("inner-provider/inner"));
+  });
+
+  test("ignores non-assistant roles and other event types", () => {
+    const content = jsonl(
+      { type: "message_end", message: { role: "user", ...served } },
+      { type: "message_end", message: { role: "system", ...served } },
+      { type: "turn_end", role: "toolResult", ...served },
+      { type: "message_update", message: { role: "assistant", ...served } },
+      { type: "agent_end", ...served },
+    );
+    expect(extractActualModel(content)).toEqual(none);
+  });
+
+  test("does not duplicate the provider prefix or add a leading slash", () => {
+    const end = (fields: object) => jsonl({ type: "message_end", ...fields });
+    expect(extractActualModel(end({ provider: "openrouter", model: qualified }))).toEqual(
+      detected(qualified),
+    );
+    for (const provider of [undefined, null, "", "  "]) {
+      expect(extractActualModel(end({ provider, model: " solo " }))).toEqual(detected("solo"));
+    }
+  });
+
+  test("keeps the provider when a later same-tier event omits it", () => {
+    const content = jsonl(
+      { type: "message_end", message: { role: "assistant", ...served } },
+      { type: "turn_end", model: served.model },
+    );
+    expect(extractActualModel(content)).toEqual(detected(qualified));
+  });
+
+  test("remembers the provider across an exact qualified repeat", () => {
+    const model = "google/gemini-2.5-pro";
+    const content = jsonl(
+      { type: "message_end", message: { role: "assistant", provider: "openrouter", model } },
+      { type: "turn_end", model: `openrouter/${model}` },
+      { type: "turn_end", model },
+    );
+    expect(extractActualModel(content)).toEqual(detected(`openrouter/${model}`));
+  });
+
+  test("does not treat a suffix of a slash-containing model ID as a repeat", () => {
+    const full = {
+      type: "message_end",
+      message: { role: "assistant", provider: "openrouter", model: "google/gemini-2.5-pro" },
+    };
+    const content = jsonl(full, { type: "turn_end", model: "gemini-2.5-pro" });
+    expect(extractActualModel(content)).toEqual(detected("gemini-2.5-pro"));
+    const repeat = jsonl(full, { type: "turn_end", model: "google/gemini-2.5-pro" });
+    expect(extractActualModel(repeat)).toEqual(detected("openrouter/google/gemini-2.5-pro"));
+  });
+
+  test("falls back to top-level values when nested values are unusable", () => {
+    for (const unusable of [undefined, null, "", "  ", 42, {}]) {
+      const content = jsonl({
+        type: "message_end",
+        ...served,
+        message: { role: "assistant", provider: unusable, model: unusable },
+      });
+      expect(extractActualModel(content)).toEqual(detected(qualified));
+    }
+  });
+
+  test("escapes terminal controls in extracted metadata", () => {
+    const content = jsonl({
+      type: "message_end",
+      message: { role: "assistant", provider: "pro\u001bvider", model: "mod\u0007el\u009b2J\rx" },
+    });
+    expect(extractActualModel(content)).toEqual(detected("pro\\x1bvider/mod\\x07el\\x9b2J x"));
+  });
+
+  test("uses message_start only when no completed event has a model", () => {
+    const start = { type: "message_start", message: { role: "assistant", ...served } };
+    expect(extractActualModel(jsonl(...userEvents, start))).toEqual(detected(qualified));
+    const end = { type: "message_end", message: { role: "assistant", model: "final" } };
+    expect(extractActualModel(jsonl(end, start))).toEqual(detected("final"));
+    expect(extractActualModel(jsonl(start, end))).toEqual(detected("final"));
+  });
+
+  test("reports no model response for empty, error, or non-model logs", () => {
+    expect(extractActualModel("")).toEqual(none);
+    const content = jsonl(
+      ...userEvents,
+      { type: "message_end", message: { role: "assistant", model: null, errorMessage: "boom" } },
+      { type: "turn_end", model: 42 },
+      { type: "message_start", model: "   " },
+      { type: "error", message: "model failed to load" },
+    );
+    expect(extractActualModel(content)).toEqual(none);
+  });
+
+  test("skips malformed, truncated, and non-object lines", () => {
+    const junk = ["not json", '{"type":"message_end","model":"trunc', "null", "[1]", "7", ""];
+    expect(extractActualModel(junk.join("\n"))).toEqual(none);
+    const content = [...junk, JSON.stringify({ type: "turn_end", ...served }), "{"].join("\r\n");
+    expect(extractActualModel(content)).toEqual(detected(qualified));
+  });
+
+  test("is not applicable to plain-text logs", () => {
+    const content = jsonl({ type: "message_end", ...served });
+    expect(extractActualModel(content, "text")).toEqual({ status: "not_applicable", model: null });
   });
 });

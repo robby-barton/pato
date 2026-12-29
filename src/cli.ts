@@ -81,6 +81,7 @@ import {
 } from "./engine/logs-discovery.ts";
 import { followRunLogs } from "./engine/logs-follow.ts";
 import {
+  extractActualModel,
   renderLogContent,
   shouldUseColor,
   styleLogHeader,
@@ -2643,7 +2644,9 @@ async function handleLogs(
     if (wroteAnything) {
       deps.stdout("\n");
     }
-    deps.stdout(`${styleLogHeader(formatLogHeader(entry, matched), color)}\n`);
+    const modelResult = extractActualModel(content, entry.format);
+    const header = formatLogHeader(entry, matched, { modelResult });
+    deps.stdout(`${styleLogHeader(header, color)}\n`);
     if (body.length > 0) {
       deps.stdout(body.endsWith("\n") ? body : `${body}\n`);
     }
