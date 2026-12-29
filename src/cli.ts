@@ -495,7 +495,10 @@ export function getRunDir(runsRoot: string, runId: string): string {
  * `mkdirSync` without `recursive` is atomic: the winner keeps the base ID and losers
  * retry with a numeric suffix instead of overwriting an existing run.
  */
-function reserveRunDir(runsRoot: string, baseRunId: string): { runId: string; runDir: string } {
+export function reserveRunDir(
+  runsRoot: string,
+  baseRunId: string,
+): { runId: string; runDir: string } {
   mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
   for (let suffix = 1; suffix <= 10_000; suffix++) {
     const runId = suffix === 1 ? baseRunId : `${baseRunId}-${suffix}`;

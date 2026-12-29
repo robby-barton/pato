@@ -1,18 +1,28 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MergeRunResult } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import { readStateFile } from "../src/engine/runner.ts";
-import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
+import { type StateFileInput, StateFileSchema, type TasksFile } from "../src/schemas.ts";
 import type { UiActionHandlers } from "../src/ui/actions.ts";
 import { type StartUiServerOptions, startUiServer, type UiServerHandle } from "../src/ui/server.ts";
 
 const RUN_ID = "20260301-000000-action-run";
 const JSON_TYPE = "application/json";
 const MUTATIONS = [
+  "/api/runs/plan",
   "/api/runs/prune",
   `/api/runs/${RUN_ID}/approve`,
   `/api/runs/${RUN_ID}/sync`,
@@ -115,6 +125,7 @@ function recordingHandlers(calls: Array<[string, unknown]>): UiActionHandlers {
       warnings: ["stale ref"],
     }),
     prune: record("prune", {}),
+    plan: record("plan", {}),
   };
 }
 
@@ -481,5 +492,102 @@ describe("end-to-end merge with the real engine", () => {
     expect(diff.status).toBe(200);
     expect(diff.body.diffs).toHaveLength(1);
     expect(diff.body.diffs[0]).toMatchObject({ available: false, diff: "" });
+  });
+});
+
+describe("plan", () => {
+  /** A server whose `cwd` is a repository on `trunk`, with runs stored elsewhere. */
+  async function startPlanServer(actions: Partial<UiActionHandlers>) {
+    const { repo } = await initMergeableRun();
+    await git(repo, "branch", "-m", "main", "trunk");
+    const runsDir = tempDir();
+    return { repo, runsDir, handle: start(runsDir, { cwd: repo, actions }) };
+  }
+
+  test("rejects a non-JSON Content-Type and invalid requests without creating a run", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const { repo, runsDir, handle } = await startPlanServer(recordingHandlers(calls));
+    const plain = tempDir();
+    const prompt = "Add dark mode";
+
+    const valid = JSON.stringify({ prompt });
+    expect((await post(handle, "/api/runs/plan", valid, "text/plain")).status).toBe(415);
+    expect((await post(handle, "/api/runs/plan", valid, null)).status).toBe(415);
+
+    for (const body of [
+      "{nope",
+      "",
+      JSON.stringify({ prompt: "  \n " }),
+      JSON.stringify({ prompt: 7 }),
+      JSON.stringify({ prompt, workspace: "all" }),
+      JSON.stringify({ prompt, repo: "  " }),
+      JSON.stringify({ prompt, repo: join(repo, "missing") }),
+      JSON.stringify({ prompt, repo: join(repo, "README.md") }),
+      JSON.stringify({ prompt, repo: plain }),
+      JSON.stringify({ prompt, thinking: "extreme" }),
+      JSON.stringify({ prompt, base: "no-such-branch" }),
+    ]) {
+      const res = await post(handle, "/api/runs/plan", body);
+      expect({ body, status: res.status }).toEqual({ body, status: 400 });
+      expect(typeof res.body.error).toBe("string");
+    }
+    expect(calls).toEqual([]);
+    expect(readdirSync(runsDir)).toEqual([]);
+  });
+
+  test("answers 202 for the server cwd while planning is pending, then records failure", async () => {
+    const engine = Promise.withResolvers<TasksFile>();
+    const { repo, runsDir, handle } = await startPlanServer({ plan: () => engine.promise });
+
+    const res = await post(handle, "/api/runs/plan", '{"prompt":"Add dark mode"}');
+    const runId: string = res.body.run_id;
+    expect(res).toEqual({
+      status: 202,
+      body: {
+        ok: true,
+        status: "planning",
+        run_id: runId,
+        repo,
+        base_branch: "trunk",
+        feature_branch: `feat/${runId}`,
+      },
+    });
+    const statePath = join(runsDir, runId, "state.json");
+    expect(readFileSync(join(runsDir, runId, "spec.md"), "utf-8")).toBe("Add dark mode\n");
+    expect(readStateFile(statePath)).toMatchObject({ status: "planning", pid: process.pid });
+    expect((await post(handle, `/api/runs/${runId}/abort`)).status).toBe(409);
+
+    engine.reject(new Error("planner exploded"));
+    await Bun.sleep(0);
+    expect(readStateFile(statePath)).toMatchObject({
+      status: "planning_failed",
+      stage: "done",
+      pid: null,
+      planning_error: "planner exploded",
+    });
+    // The lock is released, so the next action reaches the status precondition.
+    const merge = await post(handle, `/api/runs/${runId}/merge`);
+    expect(merge.body.error).toContain('status is "planning_failed"');
+  });
+
+  test("accepts an explicit repo and base without changing the run list routes", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const { handle } = await startPlanServer(recordingHandlers(calls));
+    const { repo } = await initMergeableRun();
+
+    const res = await post(
+      handle,
+      "/api/runs/plan",
+      JSON.stringify({ prompt: "Add dark mode", repo, base: "feat/action", thinking: "low" }),
+    );
+    expect(res).toMatchObject({ status: 202, body: { repo, base_branch: "feat/action" } });
+    expect(calls.map(([name]) => name)).toEqual(["plan"]);
+    expect(calls[0]![1]).toMatchObject({ cliOverrides: { thinking: "low" } });
+
+    const list = await fetch(`${handle.url}/api/runs`);
+    expect(list.status).toBe(200);
+    expect((await list.json()).runs).toHaveLength(1);
+    const create = await fetch(`${handle.url}/api/runs`, { method: "POST" });
+    expect([create.status, create.headers.get("allow")]).toEqual([405, "GET"]);
   });
 });

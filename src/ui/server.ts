@@ -53,6 +53,15 @@ const RUN_ACTIONS: Record<string, RunAction> = {
   abort: (dispatcher, runId) => dispatcher.abort(runId),
 };
 
+/** Handlers for `POST /api/runs/<action>`. */
+const COLLECTION_ACTIONS: Record<
+  string,
+  (dispatcher: UiActionDispatcher, body: string) => Promise<UiActionResponse>
+> = {
+  plan: (dispatcher, body) => dispatcher.plan(body),
+  prune: (dispatcher, body) => dispatcher.prune(body),
+};
+
 const PLACEHOLDER_HTML = `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Pato UI</title></head>
@@ -91,7 +100,7 @@ function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
   const [, resource, id, sub, task, ...rest] = segments;
   if (resource === "health" || resource === "events") return id === undefined ? "GET" : undefined;
   if (resource !== "runs" || rest.length > 0) return undefined;
-  if (sub === undefined) return id === "prune" ? "POST" : "GET";
+  if (sub === undefined) return Object.hasOwn(COLLECTION_ACTIONS, id ?? "") ? "POST" : "GET";
   if (sub === "logs") return "GET";
   if (task !== undefined) return undefined;
   if (sub === "diff") return "GET";
@@ -128,10 +137,10 @@ async function handleApiPost(
   const body = await readJsonObjectBody(req);
   if (apiRouteMethod(segments) !== "POST") return jsonError(404, "Not found");
   const [, , id = "", action] = segments;
-  // The only `POST` route without an action is `/api/runs/prune`.
+  // `POST` routes without an action are the collection actions.
   const result =
     action === undefined
-      ? await dispatcher.prune(body)
+      ? await COLLECTION_ACTIONS[id]!(dispatcher, body)
       : await RUN_ACTIONS[action]!(dispatcher, id, body);
   return Response.json(result.body, { status: result.status });
 }

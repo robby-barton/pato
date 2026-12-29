@@ -200,6 +200,24 @@ export interface RunDiffResponse {
   diffs: UiRepoDiff[];
 }
 
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface PlanRunRequest {
+  prompt: string;
+  repo?: string;
+  base?: string;
+  thinking?: ThinkingLevel;
+}
+
+export interface PlanRunResponse {
+  ok: true;
+  status: "planning";
+  run_id: string;
+  repo: string;
+  base_branch: string;
+  feature_branch: string;
+}
+
 export interface ApproveRunResponse {
   ok: true;
   status: "started";

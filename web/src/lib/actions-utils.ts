@@ -1,5 +1,11 @@
 /** Pure helpers for the run action bar and dialogs. */
-import type { PruneRunsRequest, UiDisplayStatus } from "./types.ts";
+import type {
+  PlanRunRequest,
+  PruneRunsRequest,
+  ThinkingLevel,
+  UiDisplayStatus,
+  UiRunSummary,
+} from "./types.ts";
 
 export interface RunAvailableActions {
   approve: boolean;
@@ -50,4 +56,46 @@ export function buildPruneRequest(
 ): PruneRunsRequest {
   const age = olderThan.trim();
   return { dryRun, includeFailed, ...(age ? { olderThan: age } : {}) };
+}
+
+export const THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function validatePlanPrompt(prompt: string): string | null {
+  return prompt.trim() ? null : "Enter a prompt describing what to plan.";
+}
+
+/** Blank optional fields are left out, so that the server applies its defaults. */
+export function buildPlanRequest(input: {
+  prompt: string;
+  repo: string;
+  base: string;
+  thinking: ThinkingLevel | "";
+}): PlanRunRequest {
+  const repo = input.repo.trim();
+  const base = input.base.trim();
+  return {
+    prompt: input.prompt.trim(),
+    ...(repo ? { repo } : {}),
+    ...(base ? { base } : {}),
+    ...(input.thinking ? { thinking: input.thinking } : {}),
+  };
+}
+
+/** Unique repo paths in the order of `runs`, which the API lists newest first. */
+export function extractRecentRepoPaths(
+  runs: readonly Pick<UiRunSummary, "repo_root" | "repos">[],
+): string[] {
+  const paths = runs.flatMap((run) => [
+    run.repo_root,
+    ...Object.values(run.repos ?? {}).map((repo) => repo.path),
+  ]);
+  return [...new Set(paths.filter((path): path is string => Boolean(path)))];
 }

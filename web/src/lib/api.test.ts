@@ -11,6 +11,7 @@ import {
   fetchRuns,
   fetchTaskLogs,
   mergeRun,
+  planRun,
   pruneRuns,
   syncRunAction,
 } from "./api.ts";
@@ -154,6 +155,48 @@ describe("api mutations", () => {
       post("/api/runs/prune", prune),
     ]);
     for (const { init } of calls) expect(init?.signal).toBe(signal);
+  });
+
+  test("planRun POSTs the request with the signal and returns the 202 body", async () => {
+    const accepted = {
+      ok: true,
+      status: "planning",
+      run_id: "20260102-030405-add-search",
+      repo: "/work/app",
+      base_branch: "develop",
+      feature_branch: "feat/add-search",
+    } as const;
+    stubFetch(() => Response.json(accepted, { status: 202 }));
+    const { signal } = new AbortController();
+    const request = {
+      prompt: "Add search",
+      repo: "/work/app",
+      base: "develop",
+      thinking: "xhigh",
+    } as const;
+
+    expect(await planRun(request, signal)).toEqual(accepted);
+
+    expect(sent()).toEqual([post("/api/runs/plan", request)]);
+    expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("planRun throws ApiError with the server message or the status fallback", async () => {
+    const json = (status: number, error: string) => () => Response.json({ error }, { status });
+    for (const [status, respond, message] of [
+      [400, json(400, "prompt is required"), "prompt is required"],
+      [415, json(415, "Expected JSON"), "Expected JSON"],
+      [500, json(500, "Planner crashed"), "Planner crashed"],
+      [400, json(400, "  "), "Request failed with status 400"],
+      [500, () => new Response("<h1>oops</h1>", { status: 500 }), "Request failed with status 500"],
+    ] as const) {
+      stubFetch(respond);
+
+      const error = await planRun({ prompt: "Add search" }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status, message });
+    }
   });
 
   test("sends an empty JSON object when options are omitted", async () => {

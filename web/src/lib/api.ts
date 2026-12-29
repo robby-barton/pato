@@ -6,6 +6,8 @@ import type {
   HealthResponse,
   MergeRunRequest,
   MergeRunResponse,
+  PlanRunRequest,
+  PlanRunResponse,
   PruneRunsRequest,
   PruneRunsResponse,
   RunDiffResponse,
@@ -102,6 +104,10 @@ export function fetchTaskLogs(
   if (filter.attempt !== undefined) query.set("attempt", String(filter.attempt));
   const suffix = query.size > 0 ? `?${query}` : "";
   return requestJson(`${runPath(runId)}/logs/${encodeURIComponent(taskId)}${suffix}`, signal);
+}
+
+export function planRun(options: PlanRunRequest, signal?: AbortSignal): Promise<PlanRunResponse> {
+  return postJson("/api/runs/plan", options, signal);
 }
 
 export function approveRun(runId: string, signal?: AbortSignal): Promise<ApproveRunResponse> {

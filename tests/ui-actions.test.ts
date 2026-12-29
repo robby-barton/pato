@@ -1,12 +1,23 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import type { MergeRunResult } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
+import type { RunPlannerOptions } from "../src/engine/planner.ts";
 import { formatShortIds } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
-import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
+import { type StateFileInput, StateFileSchema, type TasksFile } from "../src/schemas.ts";
 import {
   createUiActionDispatcher,
   type UiActionDispatcher,
@@ -65,6 +76,7 @@ function forbiddenHandlers(calls: string[]): UiActionHandlers {
     merge: forbid("merge"),
     abort: forbid("abort"),
     prune: forbid("prune"),
+    plan: forbid("plan"),
   };
 }
 
@@ -483,5 +495,138 @@ describe("real engine", () => {
     expect(existsSync(aborted)).toBe(false);
     expect(existsSync(active)).toBe(true);
     expect((await dispatcher.prune("{}")).body).toMatchObject({ nothing_to_prune: true, runs: [] });
+  });
+});
+
+/** A repository checked out on `trunk`, with a second `release` branch. */
+async function initPlanRepo(): Promise<string> {
+  const repo = tempDir();
+  await git(repo, "init", "-b", "trunk");
+  await git(repo, "config", "user.name", "Pato Test");
+  await git(repo, "config", "user.email", "pato@example.com");
+  await git(repo, "config", "commit.gpgsign", "false");
+  await git(repo, "commit", "--allow-empty", "-m", "init");
+  await git(repo, "branch", "release");
+  return repo;
+}
+
+describe("plan", () => {
+  test("resolves the repo, writes the initial run and forwards planner options", async () => {
+    const repo = await initPlanRepo();
+    mkdirSync(join(repo, "nested"));
+    const runsRoot = tempDir();
+    const engine = Promise.withResolvers<TasksFile>();
+    const calls: RunPlannerOptions[] = [];
+    const dispatcher = dispatch(runsRoot, {
+      plan: (options) => {
+        calls.push(options);
+        return engine.promise;
+      },
+    });
+
+    const response = await dispatcher.plan(
+      JSON.stringify({
+        prompt: "  Add dark mode \n",
+        repo: relative(runsRoot, join(repo, "nested")),
+        base: " release ",
+        thinking: "xhigh",
+      }),
+    );
+    const runId = response.body.run_id as string;
+    const runDir = join(runsRoot, runId);
+    expect(runId).toEndWith("-add-dark-mode");
+    expect(response).toEqual({
+      status: 202,
+      body: {
+        ok: true,
+        status: "planning",
+        run_id: runId,
+        repo,
+        base_branch: "release",
+        feature_branch: `feat/${runId}`,
+      },
+    });
+    const repos = {
+      default: { path: repo, base_branch: "release", feature_branch: `feat/${runId}` },
+    };
+    expect(readFileSync(join(runDir, "spec.md"), "utf-8")).toBe("Add dark mode\n");
+    expect(existsSync(join(runDir, "logs"))).toBe(true);
+    expect(readStateFile(join(runDir, "state.json"))).toMatchObject({
+      run_id: runId,
+      repo_root: repo,
+      repos,
+      status: "planning",
+      stage: "planning",
+      pid: process.pid,
+      plan_log: join(runDir, "logs", "plan.log"),
+    });
+    expect([...dispatcher.locks.activeRuns]).toEqual([runId]);
+    await Bun.sleep(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      runDir,
+      runId,
+      spec: "Add dark mode",
+      repos,
+      isSingleRepo: true,
+      cliOverrides: { thinking: "xhigh" },
+      pid: process.pid,
+      planLogPath: join(runDir, "logs", "plan.log"),
+      globalConfigPath: join(runsRoot, "missing-config.yaml"),
+    });
+
+    engine.resolve({} as TasksFile);
+    await Bun.sleep(0);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test("expands a leading tilde in the repo path", async () => {
+    const dispatcher = dispatch(tempDir(), forbiddenHandlers([]));
+    const err = await apiError(dispatcher.plan('{"prompt":"x","repo":"~/pato-missing-repo"}'));
+    expect(err.message).toContain(join(homedir(), "pato-missing-repo"));
+  });
+
+  test("rejects an unreadable repo with 400 without reserving a run", async () => {
+    // Root can read any directory, so permissions cannot be tested as root.
+    if (process.getuid?.() === 0) return;
+    const repo = await initPlanRepo();
+    const runsRoot = tempDir();
+    const calls: string[] = [];
+    chmodSync(repo, 0o300);
+    try {
+      const err = await apiError(
+        dispatch(runsRoot, forbiddenHandlers(calls)).plan(
+          JSON.stringify({ prompt: "Add dark mode", repo }),
+        ),
+      );
+      expect(err.status).toBe(400);
+      expect(err.message).toStartWith(`Cannot read repository at ${repo}`);
+    } finally {
+      chmodSync(repo, 0o700);
+    }
+    expect(calls).toEqual([]);
+    expect(readdirSync(runsRoot)).toEqual([]);
+  });
+
+  test("a failure does not overwrite an aborted run and releases the lock", async () => {
+    const repo = await initPlanRepo();
+    const runsRoot = tempDir();
+    const engine = Promise.withResolvers<TasksFile>();
+    const dispatcher = dispatch(runsRoot, { plan: () => engine.promise });
+
+    const response = await dispatcher.plan(JSON.stringify({ prompt: "Add dark mode", repo }));
+    const statePath = join(runsRoot, response.body.run_id as string, "state.json");
+    writeStateAtomic(statePath, {
+      ...readStateFile(statePath),
+      status: "aborted",
+      stage: "done",
+      pid: null,
+    });
+    engine.reject(new Error("killed"));
+    await Bun.sleep(0);
+
+    expect(readStateFile(statePath)).toMatchObject({ status: "aborted", pid: null });
+    expect(readStateFile(statePath).planning_error).toBeNull();
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
   });
 });

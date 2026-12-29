@@ -2,7 +2,8 @@
  * Control-plane actions for the `pato ui` HTTP API. Each action validates the run, takes an
  * in-memory lock and calls the same engine helpers as the CLI, without spawning `pato`.
  */
-import { join } from "node:path";
+import { accessSync, constants, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   ACTIVE_RUN_STATUSES,
@@ -10,16 +11,21 @@ import {
   executeApproveRun,
   executeMergeRun,
   executeSyncRun,
+  generateRunId,
   isPidAlive,
+  reserveRunDir,
   resolveConfigPath,
   STALE_ACTIVE_TASK_STATUSES,
   toSyncJson,
 } from "../cli.ts";
+import { expandTilde } from "../config.ts";
 import { createDefaultAdapterRegistry } from "../engine/adapters/index.ts";
+import { branchExists, getCurrentBranch, getRepoRoot } from "../engine/git.ts";
+import { createInitialPlanningState, getPlanLogPath, runPlanner } from "../engine/planner.ts";
 import { executePrunePlan, formatPruneJson, type PruneResult } from "../engine/prune-exec.ts";
 import { buildPrunePlan, type PruneOptions, parseDurationMs } from "../engine/prune-plan.ts";
 import { readStateFile, writeStateAtomic } from "../engine/runner.ts";
-import type { StateFile } from "../schemas.ts";
+import { type ReposMap, type StateFile, ThinkingLevelSchema } from "../schemas.ts";
 import { type ResolvedUiRun, resolveUiRun, UiApiError } from "./runs.ts";
 
 export class ActionLockManager {
@@ -61,6 +67,15 @@ export const SyncBodySchema = z
     dryRun: z.boolean(),
   })
   .partial()
+  .strict();
+
+export const PlanBodySchema = z
+  .object({
+    prompt: z.string().trim().min(1),
+    repo: z.string().trim().min(1).optional(),
+    base: z.string().trim().min(1).optional(),
+    thinking: ThinkingLevelSchema.optional(),
+  })
   .strict();
 
 export const PruneBodySchema = z
@@ -107,6 +122,7 @@ function parseBody<T>(schema: z.ZodType<T>, raw: string): T {
 export const parseMergeBody = (raw: string) => parseBody(MergeBodySchema, raw);
 export const parseSyncBody = (raw: string) => parseBody(SyncBodySchema, raw);
 export const parsePruneBody = (raw: string) => parseBody(PruneBodySchema, raw);
+export const parsePlanBody = (raw: string) => parseBody(PlanBodySchema, raw);
 
 export interface UiActionHandlers {
   approve: typeof executeApproveRun;
@@ -114,6 +130,7 @@ export interface UiActionHandlers {
   merge: typeof executeMergeRun;
   abort: typeof executeAbortRun;
   prune: (options: PruneOptions) => Promise<PruneResult>;
+  plan: typeof runPlanner;
 }
 
 export interface UiActionDispatcherOptions {
@@ -174,6 +191,48 @@ function recordApproveFailure({ runDir }: ResolvedUiRun, err: unknown): void {
   }
 }
 
+/** Records a background planning failure, keeping any other transition such as `aborted`. */
+function recordPlanFailure(runDir: string, err: unknown): void {
+  try {
+    const statePath = join(runDir, "state.json");
+    const state = readStateFile(statePath);
+    if (state.status !== "planning") return;
+    writeStateAtomic(statePath, {
+      ...state,
+      status: "planning_failed",
+      stage: "done",
+      planning_error: errorMessage(err),
+      pid: null,
+    });
+  } catch {
+    // Best-effort: the run may have been removed or its state corrupted.
+  }
+}
+
+/** The git root and base branch to plan against, checked before a run directory is reserved. */
+async function resolvePlanRepo(repoPath: string, requestedBase: string | undefined) {
+  const invalid = (reason: string) => new UiApiError(400, "INVALID_REPO", reason);
+  let gitRoot: string | null;
+  try {
+    if (!statSync(repoPath).isDirectory()) {
+      throw invalid(`Repository path is not a directory: ${repoPath}`);
+    }
+    accessSync(repoPath, constants.R_OK);
+    gitRoot = await getRepoRoot(repoPath);
+  } catch (err) {
+    if (err instanceof UiApiError) throw err;
+    throw invalid(`Cannot read repository at ${repoPath}: ${errorMessage(err)}`);
+  }
+  if (gitRoot === null) {
+    throw invalid(`Repository at ${repoPath} is not inside a git repository`);
+  }
+  const baseBranch = requestedBase ?? (await getCurrentBranch(gitRoot)) ?? "main";
+  if (!(await branchExists(gitRoot, baseBranch))) {
+    throw invalid(`Base branch "${baseBranch}" does not exist in repository at ${gitRoot}`);
+  }
+  return { gitRoot, baseBranch };
+}
+
 export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
   const { runsRoot, cwd = process.cwd() } = options;
   const handlers: UiActionHandlers = {
@@ -183,21 +242,26 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     abort: executeAbortRun,
     prune: async (pruneOptions) =>
       executePrunePlan(await buildPrunePlan(pruneOptions), { isPidAlive }),
+    plan: runPlanner,
     ...options.actions,
   };
   const locks = new ActionLockManager();
   const adapters = createDefaultAdapterRegistry();
+
+  const configPaths = () => ({
+    globalConfigPath: resolveConfigPath(
+      options.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
+      cwd,
+    ),
+    gatesConfigPath: resolveConfigPath(process.env.PATO_GATES_CONFIG, cwd),
+  });
 
   const engineOptions = ({ dirName }: ResolvedUiRun) => ({
     runId: dirName,
     runsDir: runsRoot,
     cwd,
     adapters,
-    globalConfigPath: resolveConfigPath(
-      options.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
-      cwd,
-    ),
-    gatesConfigPath: resolveConfigPath(process.env.PATO_GATES_CONFIG, cwd),
+    ...configPaths(),
   });
 
   const withRunLock = async <T>(runId: string, action: () => Promise<T>): Promise<T> => {
@@ -314,6 +378,63 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
           },
         };
       });
+    },
+
+    async plan(rawBody: string): Promise<UiActionResponse> {
+      const body = parsePlanBody(rawBody);
+      const { gitRoot, baseBranch } = await resolvePlanRepo(
+        resolve(cwd, expandTilde(body.repo ?? ".")),
+        body.base,
+      );
+
+      const { runId, runDir } = reserveRunDir(runsRoot, generateRunId(body.prompt));
+      const featureBranch = `feat/${runId}`;
+      const repos: ReposMap = {
+        default: { path: gitRoot, base_branch: baseBranch, feature_branch: featureBranch },
+      };
+      const planLogPath = getPlanLogPath(runDir);
+      mkdirSync(join(runDir, "logs"), { recursive: true });
+      writeFileSync(join(runDir, "spec.md"), `${body.prompt}\n`, "utf-8");
+      writeStateAtomic(
+        join(runDir, "state.json"),
+        createInitialPlanningState({
+          runId,
+          repos,
+          isSingleRepo: true,
+          planLogPath,
+          pid: process.pid,
+        }),
+      );
+
+      const release = locks.acquireRun(runId);
+      void Promise.resolve()
+        .then(() =>
+          handlers.plan({
+            runDir,
+            runId,
+            spec: body.prompt,
+            repos,
+            isSingleRepo: true,
+            ...configPaths(),
+            cliOverrides: { thinking: body.thinking },
+            adapters,
+            pid: process.pid,
+            planLogPath,
+          }),
+        )
+        .catch((err) => recordPlanFailure(runDir, err))
+        .finally(release);
+      return {
+        status: 202,
+        body: {
+          ok: true,
+          status: "planning",
+          run_id: runId,
+          repo: gitRoot,
+          base_branch: baseBranch,
+          feature_branch: featureBranch,
+        },
+      };
     },
 
     async prune(rawBody: string): Promise<UiActionResponse> {

@@ -1,5 +1,6 @@
 import { XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { NewPlanDialog } from "@/components/NewPlanDialog";
 import { PruneRunsDialog } from "@/components/PruneRunsDialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +15,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { extractRecentRepoPaths } from "@/lib/actions-utils";
 import { fetchRuns } from "@/lib/api";
 import { mergeRunSummary } from "@/lib/events-utils";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
@@ -26,7 +28,7 @@ import {
   RUN_GROUP_ORDER,
   type RunGroupKey,
 } from "@/lib/runs-utils";
-import type { PruneRunsResponse, UiRunSummary } from "@/lib/types";
+import type { PlanRunResponse, PruneRunsResponse, UiRunSummary } from "@/lib/types";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 
 type Filter = "all" | RunGroupKey;
@@ -126,11 +128,13 @@ function Notice({ children }: { children: React.ReactNode }) {
 interface RunsListProps {
   runs: UiRunSummary[];
   onPruned: (result: PruneRunsResponse) => void;
+  onPlanCreated: (result: PlanRunResponse) => void;
 }
 
-function RunsList({ runs, onPruned }: RunsListProps) {
+function RunsList({ runs, onPruned, onPlanCreated }: RunsListProps) {
   const [filter, setFilter] = useState<Filter>("all");
   const groups = groupRunsByStatus(runs);
+  const recentRepos = extractRecentRepoPaths(runs);
   const sections = (filter === "all" ? RUN_GROUP_ORDER : [filter]).filter(
     (key) => groups[key].length > 0,
   );
@@ -148,7 +152,10 @@ function RunsList({ runs, onPruned }: RunsListProps) {
             </TabsTrigger>
           ))}
         </TabsList>
-        <PruneRunsDialog onPruned={onPruned} />
+        <div className="flex items-center gap-2">
+          <NewPlanDialog recentRepos={recentRepos} onCreated={onPlanCreated} />
+          <PruneRunsDialog onPruned={onPruned} />
+        </div>
       </div>
       <TabsContent value={filter} className="space-y-4">
         {sections.map((key) => (
@@ -219,6 +226,11 @@ export function MissionControl({ refreshKey, onRefresh, subscribe }: MissionCont
     onRefresh();
   };
 
+  const handlePlanCreated = (result: PlanRunResponse) => {
+    if (result.run_id) window.location.hash = runRouteHash(result.run_id);
+    else onRefresh();
+  };
+
   return (
     <div className="space-y-4">
       {pruned && (
@@ -249,7 +261,7 @@ export function MissionControl({ refreshKey, onRefresh, subscribe }: MissionCont
         </Card>
       )}
       {runs ? (
-        <RunsList runs={runs} onPruned={handlePruned} />
+        <RunsList runs={runs} onPruned={handlePruned} onPlanCreated={handlePlanCreated} />
       ) : (
         error === null && <Notice>Loading runs…</Notice>
       )}
