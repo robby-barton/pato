@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runGit } from "../src/engine/git.ts";
 import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
-import { type StartUiServerOptions, startUiServer, type UiServerHandle } from "../src/ui/server.ts";
+import {
+  resolveUiStaticDir,
+  type StartUiServerOptions,
+  startUiServer,
+  type UiServerHandle,
+} from "../src/ui/server.ts";
 
 const RUN_ID = "20260301-000000-modern-run";
 const LEGACY_ID = "20260101-000000-legacy-run";
@@ -293,6 +298,11 @@ test("maps unexpected errors to a generic 500", async () => {
 });
 
 describe("static assets", () => {
+  test("resolves staticDir to dist/ui unless overridden", () => {
+    expect(resolveUiStaticDir()).toBe(join(import.meta.dir, "..", "dist", "ui"));
+    expect(resolveUiStaticDir("some/other-ui")).toBe("some/other-ui");
+  });
+
   test.each(["missing", "without index.html"])(
     "serves a placeholder when staticDir is %s",
     async (kind) => {
@@ -304,6 +314,7 @@ describe("static assets", () => {
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
       expect(res.text).toContain("has not been built yet");
+      expect(res.text).toContain("bun run ui:build");
       expect(res.text).toContain("/api/health");
       expect(res.text).toContain("/api/runs");
       expect(await rawStatus(handle, "/%2e%2e/secret")).toBe(400);

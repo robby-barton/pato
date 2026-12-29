@@ -59,6 +59,7 @@ const PLACEHOLDER_HTML = `<!doctype html>
 <body>
 <h1>Pato UI</h1>
 <p>The Pato UI bundle (<code>dist/ui/index.html</code>) has not been built yet.</p>
+<p>Run <code>bun run ui:build</code> to build it.</p>
 <p>The read-only API is available:</p>
 <ul>
 <li><a href="/api/health">/api/health</a></li>
@@ -67,6 +68,15 @@ const PLACEHOLDER_HTML = `<!doctype html>
 </body>
 </html>
 `;
+
+/** Directory the web UI is served from: `staticDir`, or the bundle built into `dist/ui`. */
+export function resolveUiStaticDir(staticDir?: string): string {
+  return staticDir ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/ui");
+}
+
+export function hasUiBundle(staticDir?: string): boolean {
+  return existsSync(join(resolveUiStaticDir(staticDir), "index.html"));
+}
 
 function jsonError(status: number, error: string, headers?: Record<string, string>): Response {
   return Response.json({ error }, { status, headers });
@@ -157,7 +167,7 @@ function isWithin(root: string, path: string): boolean {
 }
 
 function serveStatic(staticDir: string, relPath: string): Response {
-  if (!existsSync(join(staticDir, "index.html"))) {
+  if (!hasUiBundle(staticDir)) {
     return new Response(PLACEHOLDER_HTML, {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
@@ -179,8 +189,7 @@ function serveStatic(staticDir: string, relPath: string): Response {
 
 export function startUiServer(options: StartUiServerOptions = {}): UiServerHandle {
   const { host = "127.0.0.1", signal } = options;
-  const staticDir =
-    options.staticDir ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/ui");
+  const staticDir = resolveUiStaticDir(options.staticDir);
   const runsRoot = resolveUiRunsRoot(options);
   const streams = new AbortController();
   const dispatcher = createUiActionDispatcher({

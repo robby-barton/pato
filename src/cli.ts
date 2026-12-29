@@ -116,7 +116,7 @@ import {
   TasksFileSchema,
   ThinkingLevelSchema,
 } from "./schemas.ts";
-import { startUiServer } from "./ui/server.ts";
+import { hasUiBundle, resolveUiStaticDir, startUiServer } from "./ui/server.ts";
 
 export const STALE_ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
@@ -171,6 +171,8 @@ export interface CliDependencies {
   confirm?: (prompt: string) => Promise<boolean>;
   /** Clock used by `pato prune --older-than`. */
   now?: () => Date;
+  /** Replaces the directory `pato ui` serves the web UI from, for tests. */
+  uiStaticDir?: string;
 }
 
 export interface ParsedGlobalArgs {
@@ -2624,8 +2626,8 @@ async function handleLogs(
 async function handleUi(
   args: string[],
   flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "stdout">> &
-    Pick<CliDependencies, "globalConfigPath" | "runsDir" | "signal">,
+  deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir" | "signal" | "uiStaticDir">,
 ): Promise<number> {
   if (args.length > 0) {
     throw new Error(`Unexpected argument "${args[0]}". Usage: pato ui [options]`);
@@ -2647,13 +2649,18 @@ async function handleUi(
     process.once("SIGTERM", onShutdownSignal);
   }
   try {
+    const staticDir = resolveUiStaticDir(deps.uiStaticDir);
     const handle = startUiServer({
       port,
       host,
+      staticDir,
       runsDir: deps.runsDir,
       globalConfigPath: deps.globalConfigPath,
       signal: deps.signal ?? ownController?.signal,
     });
+    if (!hasUiBundle(staticDir)) {
+      deps.stderr(`Warning: UI bundle not found in ${staticDir}; run "bun run ui:build".\n`);
+    }
     deps.stdout(`Pato UI server listening at ${handle.url}\n`);
     await handle.closed;
   } finally {
@@ -4730,6 +4737,7 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
     followPollIntervalMs: overrides.followPollIntervalMs,
     confirm: overrides.confirm,
     now: overrides.now,
+    uiStaticDir: overrides.uiStaticDir,
   };
 
   let parsed: ParsedGlobalArgs;

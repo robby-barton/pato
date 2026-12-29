@@ -1,17 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliDependencies, runCli } from "../src/cli.ts";
 
 let runsDir = "";
+/** Stands in for a built UI bundle, so tests do not depend on `dist/ui` existing. */
+let uiStaticDir = "";
 
 beforeEach(() => {
   runsDir = mkdtempSync(join(tmpdir(), "pato-ui-cli-"));
+  uiStaticDir = mkdtempSync(join(tmpdir(), "pato-ui-cli-static-"));
+  writeFileSync(join(uiStaticDir, "index.html"), "<h1>built</h1>");
 });
 
 afterEach(() => {
   rmSync(runsDir, { recursive: true, force: true });
+  rmSync(uiStaticDir, { recursive: true, force: true });
 });
 
 async function pato(args: string[], deps: CliDependencies = {}) {
@@ -43,6 +48,7 @@ async function startUi(deps: CliDependencies = {}) {
   const port = freePort();
   const printed = Promise.withResolvers<string>();
   const done = pato(["ui", "--port", String(port), "--host", "127.0.0.1"], {
+    uiStaticDir,
     ...deps,
     stdout: printed.resolve,
   });
@@ -118,6 +124,27 @@ describe("pato ui server", () => {
     expect(await done).toMatchObject({ code: 0, err: "" });
     await expect(fetch(`${url}/api/health`)).rejects.toThrow();
   });
+
+  test.each(["missing", "without index.html"])(
+    "warns once but still serves when the UI bundle directory is %s",
+    async (kind) => {
+      rmSync(join(uiStaticDir, "index.html"));
+      const dir = kind === "missing" ? join(uiStaticDir, "nope") : uiStaticDir;
+      const controller = new AbortController();
+      const { url, line, done } = await startUi({ uiStaticDir: dir, signal: controller.signal });
+      try {
+        expect(line).toBe(`Pato UI server listening at ${url}\n`);
+        await expectHealthy(url);
+      } finally {
+        controller.abort();
+      }
+
+      const res = await done;
+      expect(res.code).toBe(0);
+      expect(res.err).toMatch(/^Warning: [^\n]*bun run ui:build[^\n]*\n$/);
+      expect(res.err).toContain(dir);
+    },
+  );
 
   test.each(["SIGINT", "SIGTERM"] as const)("shuts down cleanly on %s", async (signal) => {
     const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
