@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_MAX_DIFF_CHARS,
+  DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
   buildBuilderPrompt,
+  buildInvestigatorPrompt,
   buildPlannerPrompt,
   buildReviewerPrompt,
+  truncatePromptContext,
 } from "../src/prompts.ts";
 import type { CrossRepoUpstreamChange } from "../src/prompts.ts";
 import type { ReposMap, Task } from "../src/schemas.ts";
@@ -282,5 +286,95 @@ describe("buildReviewerPrompt", () => {
     expect(empty).toBe(normalPrompt);
     expect(empty).not.toContain("This is retry attempt");
     expect(empty).not.toContain("Previously reported issues");
+  });
+
+  test("truncates large diffs and includes omitted bytes/lines, base ref, and full diff path", () => {
+    const bigDiff = Array.from({ length: 2_500 }, (_, i) => `+export const line_${i} = "${"x".repeat(40)}";`).join("\n");
+    expect(bigDiff.length).toBeGreaterThan(DEFAULT_MAX_DIFF_CHARS);
+
+    const prompt = buildReviewerPrompt({
+      task,
+      diff: bigDiff,
+      diffBaseRef: "486dcfd8701e97d2c65618d9671c372f91fa6ebc",
+      fullDiffPath: "/tmp/run/prompts/t3.reviewer.1.diff",
+    });
+
+    expect(prompt.length).toBeLessThan(DEFAULT_MAX_DIFF_CHARS + 2_000);
+    expect(prompt).toContain("...[truncated: omitted ");
+    expect(prompt).toContain("bytes / ");
+    expect(prompt).toContain("lines of git diff");
+    expect(prompt).toContain("ref: `486dcfd8701e`");
+    expect(prompt).toContain("full git diff: `/tmp/run/prompts/t3.reviewer.1.diff`");
+  });
+});
+
+describe("prompt context truncation", () => {
+  test("truncatePromptContext leaves text under the cap untouched", () => {
+    const res = truncatePromptContext("short text", 100, { label: "diff" });
+    expect(res).toEqual({
+      text: "short text",
+      truncated: false,
+      omittedBytes: 0,
+      omittedLines: 0,
+    });
+  });
+
+  test("truncatePromptContext enforces maxChars and reports omitted bytes, lines, ref, and path", () => {
+    const lines = Array.from({ length: 200 }, (_, i) => `line-${i}: ${"a".repeat(30)}`);
+    const input = lines.join("\n");
+    const res = truncatePromptContext(input, 500, {
+      label: "git diff",
+      ref: "abc1234",
+      path: "/tmp/run/prompts/t1.diff",
+    });
+
+    expect(res.truncated).toBe(true);
+    expect(res.text.length).toBeLessThanOrEqual(500);
+    expect(res.omittedBytes).toBeGreaterThan(0);
+    expect(res.omittedLines).toBeGreaterThan(0);
+    expect(res.text).toContain(
+      `...[truncated: omitted ${res.omittedBytes} bytes / ${res.omittedLines} lines of git diff (ref: \`abc1234\`, full git diff: \`/tmp/run/prompts/t1.diff\`)]`,
+    );
+  });
+
+  test("buildInvestigatorPrompt caps both diff and failureOutput with truncation markers", () => {
+    const bigDiff = Array.from({ length: 2_000 }, (_, i) => `+const d${i} = "${"d".repeat(30)}";`).join("\n");
+    const bigFailure = Array.from({ length: 1_000 }, (_, i) => `FAIL test ${i}: ${"e".repeat(30)}`).join("\n");
+    expect(bigDiff.length).toBeGreaterThan(DEFAULT_MAX_DIFF_CHARS);
+    expect(bigFailure.length).toBeGreaterThan(DEFAULT_MAX_FAILURE_OUTPUT_CHARS);
+
+    const prompt = buildInvestigatorPrompt({
+      task,
+      spec: "Spec",
+      diff: bigDiff,
+      failureOutput: bigFailure,
+      diffBaseRef: "55f8bbd",
+      fullDiffPath: "/tmp/run/prompts/t3.investigator.1.diff",
+      failureLogPath: "/tmp/run/logs/t3.builder.2.jsonl",
+    });
+
+    expect(prompt.length).toBeLessThan(
+      DEFAULT_MAX_DIFF_CHARS + DEFAULT_MAX_FAILURE_OUTPUT_CHARS + 2_000,
+    );
+    expect(prompt).toContain("lines of git diff (ref: `55f8bbd`, full git diff: `/tmp/run/prompts/t3.investigator.1.diff`)");
+    expect(prompt).toContain("lines of failure output (full failure output: `/tmp/run/logs/t3.builder.2.jsonl`)");
+  });
+
+  test("buildBuilderPrompt caps previousError with truncation marker and previousLogPath", () => {
+    const bigError = Array.from({ length: 1_000 }, (_, i) => `ERR ${i}: ${"z".repeat(30)}`).join("\n");
+    expect(bigError.length).toBeGreaterThan(DEFAULT_MAX_FAILURE_OUTPUT_CHARS);
+
+    const prompt = buildBuilderPrompt({
+      task,
+      spec: "Spec",
+      attempt: 2,
+      previousError: bigError,
+      previousLogPath: "/tmp/run/logs/t3.builder.1.jsonl",
+    });
+
+    expect(prompt.length).toBeLessThan(DEFAULT_MAX_FAILURE_OUTPUT_CHARS + 2_000);
+    expect(prompt).toContain(
+      "lines of previous attempt output (full previous attempt output: `/tmp/run/logs/t3.builder.1.jsonl`)",
+    );
   });
 });

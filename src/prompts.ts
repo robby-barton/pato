@@ -162,11 +162,104 @@ export interface CrossRepoUpstreamChange {
   diff: string;
 }
 
+export const DEFAULT_MAX_DIFF_CHARS = 32_000;
+export const DEFAULT_MAX_FAILURE_OUTPUT_CHARS = 12_000;
+
+export interface TruncatePromptContextOptions {
+  /** Human-readable label for the truncated section (e.g. "diff", "failure output"). */
+  label?: string;
+  /** Optional git ref or commit hash the agent can inspect on demand. */
+  ref?: string;
+  /** Optional file/log path the agent can read on demand. */
+  path?: string;
+}
+
+export interface TruncatedPromptContext {
+  text: string;
+  truncated: boolean;
+  omittedBytes: number;
+  omittedLines: number;
+}
+
+/**
+ * Truncates large prompt context sections to `maxChars` while preserving a clear
+ * marker reporting omitted bytes/lines and an optional ref or file/log path for
+ * on-demand inspection.
+ */
+export function truncatePromptContext(
+  text: string,
+  maxChars: number,
+  options: TruncatePromptContextOptions = {},
+): TruncatedPromptContext {
+  if (maxChars <= 0 || text.length <= maxChars) {
+    return {
+      text,
+      truncated: false,
+      omittedBytes: 0,
+      omittedLines: 0,
+    };
+  }
+
+  const label = options.label ?? "content";
+  const hints: string[] = [];
+  if (options.ref) {
+    hints.push(`ref: \`${options.ref}\``);
+  }
+  if (options.path) {
+    hints.push(`full ${label}: \`${options.path}\``);
+  }
+  const hintSuffix = hints.length > 0 ? ` (${hints.join(", ")})` : "";
+
+  const buildMarker = (omittedBytes: number, omittedLines: number) =>
+    `\n...[truncated: omitted ${omittedBytes} bytes / ${omittedLines} lines of ${label}${hintSuffix}]`;
+
+  const worstMarkerLen = buildMarker(
+    Buffer.byteLength(text, "utf-8"),
+    text.split("\n").length,
+  ).length;
+  const targetPrefixLen = Math.max(0, maxChars - worstMarkerLen);
+
+  let splitAt = targetPrefixLen;
+  if (targetPrefixLen > 0) {
+    const lastNewline = text.lastIndexOf("\n", targetPrefixLen);
+    if (lastNewline >= Math.floor(targetPrefixLen * 0.8)) {
+      splitAt = lastNewline;
+    }
+  }
+
+  const kept = text.slice(0, splitAt);
+  const omitted = text.slice(splitAt);
+  const omittedBytes = Buffer.byteLength(omitted, "utf-8");
+  const omittedLines =
+    omitted.length === 0 ? 0 : omitted.replace(/^\n/, "").split("\n").length;
+  const marker = buildMarker(omittedBytes, omittedLines);
+
+  if (kept.length + marker.length <= maxChars) {
+    return {
+      text: `${kept}${marker}`,
+      truncated: true,
+      omittedBytes,
+      omittedLines,
+    };
+  }
+
+  return {
+    text: `${kept}${marker}`.slice(0, maxChars),
+    truncated: true,
+    omittedBytes,
+    omittedLines,
+  };
+}
+
 export interface BuildBuilderPromptOptions {
   task: Task;
   spec: string;
   contextFiles?: LoadedContextFile[];
   previousError?: string;
+  /** Optional log path from the previous failed attempt for on-demand inspection. */
+  previousLogPath?: string;
+  /** Maximum characters for inline `previousError` (default: {@link DEFAULT_MAX_FAILURE_OUTPUT_CHARS}). */
+  maxPreviousErrorChars?: number;
   investigatorGuidance?: {
     rootCause: string;
     guidance: string;
@@ -241,8 +334,16 @@ export function buildBuilderPrompt(options: BuildBuilderPromptOptions): string {
   }
 
   if (options.previousError && options.previousError.trim().length > 0) {
+    const truncatedError = truncatePromptContext(
+      options.previousError.trim(),
+      options.maxPreviousErrorChars ?? DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
+      {
+        label: "previous attempt output",
+        path: options.previousLogPath,
+      },
+    ).text;
     sections.push(
-      `## Previous Attempt Failure Output\n\nFix the following failure before finishing:\n\n\`\`\`\n${options.previousError.trim()}\n\`\`\``,
+      `## Previous Attempt Failure Output\n\nFix the following failure before finishing:\n\n\`\`\`\n${truncatedError}\n\`\`\``,
     );
   }
 
@@ -266,6 +367,16 @@ export interface BuildInvestigatorPromptOptions {
   spec: string;
   diff: string;
   failureOutput: string;
+  /** Optional git base ref/commit hash for the diff. */
+  diffBaseRef?: string;
+  /** Optional path to the full untruncated diff file for on-demand inspection. */
+  fullDiffPath?: string;
+  /** Optional path to the failing attempt log file for on-demand inspection. */
+  failureLogPath?: string;
+  /** Maximum characters for inline diff (default: {@link DEFAULT_MAX_DIFF_CHARS}). */
+  maxDiffChars?: number;
+  /** Maximum characters for inline failure output (default: {@link DEFAULT_MAX_FAILURE_OUTPUT_CHARS}). */
+  maxFailureOutputChars?: number;
 }
 
 export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions): string {
@@ -285,12 +396,38 @@ export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions)
     sections.push(`## Overall Specification\n\n${spec.trim()}`);
   }
 
+  const trimmedDiff = diff.trim();
+  const renderedDiff =
+    trimmedDiff.length > 0
+      ? truncatePromptContext(
+          trimmedDiff,
+          options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS,
+          {
+            label: "git diff",
+            ref: options.diffBaseRef ? options.diffBaseRef.slice(0, 12) : undefined,
+            path: options.fullDiffPath,
+          },
+        ).text
+      : "(no changes)";
+  const diffFence = createDiffFence(renderedDiff);
   sections.push(
-    `## Current Git Diff\n\n\`\`\`diff\n${diff.trim() || "(no changes)"}\n\`\`\``,
+    `## Current Git Diff\n\n${diffFence}diff\n${renderedDiff}\n${diffFence}`,
   );
 
+  const trimmedFailure = failureOutput.trim();
+  const renderedFailure =
+    trimmedFailure.length > 0
+      ? truncatePromptContext(
+          trimmedFailure,
+          options.maxFailureOutputChars ?? DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
+          {
+            label: "failure output",
+            path: options.failureLogPath,
+          },
+        ).text
+      : "(no output)";
   sections.push(
-    `## Failing Verification / Review Output\n\n\`\`\`\n${failureOutput.trim() || "(no output)"}\n\`\`\``,
+    `## Failing Verification / Review Output\n\n\`\`\`\n${renderedFailure}\n\`\`\``,
   );
 
   sections.push(
@@ -305,6 +442,12 @@ export interface BuildReviewerPromptOptions {
   diff: string;
   attempt?: number;
   previousReviewIssues?: string[];
+  /** Optional git base ref/commit hash for the diff. */
+  diffBaseRef?: string;
+  /** Optional path to the full untruncated diff file for on-demand inspection. */
+  fullDiffPath?: string;
+  /** Maximum characters for inline diff (default: {@link DEFAULT_MAX_DIFF_CHARS}). */
+  maxDiffChars?: number;
 }
 
 export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string {
@@ -320,8 +463,22 @@ export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string
     );
   }
 
+  const trimmedDiff = diff.trim();
+  const renderedDiff =
+    trimmedDiff.length > 0
+      ? truncatePromptContext(
+          trimmedDiff,
+          options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS,
+          {
+            label: "git diff",
+            ref: options.diffBaseRef ? options.diffBaseRef.slice(0, 12) : undefined,
+            path: options.fullDiffPath,
+          },
+        ).text
+      : "(no changes)";
+  const diffFence = createDiffFence(renderedDiff);
   sections.push(
-    `## Git Diff\n\n\`\`\`diff\n${diff.trim() || "(no changes)"}\n\`\`\``,
+    `## Git Diff\n\n${diffFence}diff\n${renderedDiff}\n${diffFence}`,
   );
 
   if (

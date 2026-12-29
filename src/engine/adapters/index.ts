@@ -5,7 +5,10 @@ export {
   PiAdapter,
   buildPiArgs,
   extractAssistantTextFromPiJsonl,
+  getSystemPromptFilePath,
+  resolvePromptDir,
   type PiAdapterOptions,
+  type PiPromptFiles,
 } from "./pi.ts";
 export {
   StructuredOutputError,

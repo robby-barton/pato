@@ -7,6 +7,8 @@ export interface AgentRunOptions {
   tools: string[];
   mcpTools?: string[];
   systemPrompt: string;
+  /** Optional appended system prompt text(s), passed to `pi` via `--append-system-prompt <file>`. */
+  appendSystemPrompt?: string | string[];
   prompt: string;
   maxTurns: number;
   idleTimeoutSec: number;

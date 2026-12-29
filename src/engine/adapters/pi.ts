@@ -1,7 +1,12 @@
 import { spawn } from "node:child_process";
-import { createWriteStream, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { createWriteStream, mkdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentAdapter, AgentRunOptions, AgentRunResult } from "./types.ts";
+
+export interface PiPromptFiles {
+  systemPromptPath?: string;
+  appendSystemPromptPaths?: string[];
+}
 
 export interface PiAdapterOptions {
   /** Executable to spawn (default: "pi"). */
@@ -9,15 +14,87 @@ export interface PiAdapterOptions {
   /** Grace period in ms between SIGTERM and SIGKILL on idle timeout (default: 5000). */
   hardKillGraceMs?: number;
   /** Optional custom argument builder (useful for testing). */
-  buildArgs?: (opts: AgentRunOptions) => string[];
+  buildArgs?: (opts: AgentRunOptions, promptFiles?: PiPromptFiles) => string[];
   /** Optional extra environment variables merged with `process.env`. */
   env?: Record<string, string | undefined>;
 }
 
 /**
- * Builds the default CLI arguments for headless `pi -p --mode json`.
+ * Resolves the `<run-dir>/prompts` directory for a given agent log path.
+ * When `logPath` lives under a `logs/` directory, uses the sibling `prompts/` directory;
+ * otherwise places `prompts/` alongside the log file.
  */
-export function buildPiArgs(opts: AgentRunOptions): string[] {
+export function resolvePromptDir(logPath: string): string {
+  const absLogPath = resolve(logPath);
+  const logDir = dirname(absLogPath);
+  if (basename(logDir) === "logs") {
+    return join(dirname(logDir), "prompts");
+  }
+  return join(logDir, "prompts");
+}
+
+function getPromptFileBase(logPath: string): string {
+  const name = basename(logPath);
+  const stripped = name.endsWith(".jsonl") ? name.slice(0, -".jsonl".length) : name;
+  return stripped.length > 0 ? stripped : "prompt";
+}
+
+export function getSystemPromptFilePath(logPath: string): string {
+  return join(resolvePromptDir(logPath), `${getPromptFileBase(logPath)}.system.md`);
+}
+
+function getAppendSystemPromptFilePath(logPath: string, index: number): string {
+  return join(
+    resolvePromptDir(logPath),
+    `${getPromptFileBase(logPath)}.append-system.${index + 1}.md`,
+  );
+}
+
+function normalizeAppendSystemPrompts(
+  value: string | string[] | undefined,
+): string[] {
+  if (value === undefined) {
+    return [];
+  }
+  const items = Array.isArray(value) ? value : [value];
+  return items.filter((item) => item.trim().length > 0);
+}
+
+function writePromptFiles(opts: AgentRunOptions): PiPromptFiles {
+  const files: PiPromptFiles = {};
+  const promptDir = resolvePromptDir(opts.logPath);
+
+  if (opts.systemPrompt.trim().length > 0) {
+    const systemPromptPath = getSystemPromptFilePath(opts.logPath);
+    mkdirSync(promptDir, { recursive: true });
+    writeFileSync(systemPromptPath, opts.systemPrompt, "utf-8");
+    files.systemPromptPath = systemPromptPath;
+  }
+
+  const appended = normalizeAppendSystemPrompts(opts.appendSystemPrompt);
+  if (appended.length > 0) {
+    mkdirSync(promptDir, { recursive: true });
+    files.appendSystemPromptPaths = appended.map((text, idx) => {
+      const filePath = getAppendSystemPromptFilePath(opts.logPath, idx);
+      writeFileSync(filePath, text, "utf-8");
+      return filePath;
+    });
+  }
+
+  return files;
+}
+
+/**
+ * Builds the default CLI arguments for headless `pi -p --mode json`.
+ *
+ * Raw prompt and system-prompt bodies are never placed in `argv`:
+ * - User prompts are delivered via `stdin`.
+ * - System prompts and appended system prompts are passed as file paths.
+ */
+export function buildPiArgs(
+  opts: AgentRunOptions,
+  promptFiles?: PiPromptFiles,
+): string[] {
   const args: string[] = [
     "-p",
     "--mode",
@@ -47,10 +124,20 @@ export function buildPiArgs(opts: AgentRunOptions): string[] {
   }
 
   if (opts.systemPrompt.trim().length > 0) {
-    args.push("--system-prompt", opts.systemPrompt);
+    const systemPromptPath =
+      promptFiles?.systemPromptPath ?? getSystemPromptFilePath(opts.logPath);
+    args.push("--system-prompt", systemPromptPath);
   }
 
-  args.push("--", opts.prompt);
+  const appendPaths =
+    promptFiles?.appendSystemPromptPaths ??
+    normalizeAppendSystemPrompts(opts.appendSystemPrompt).map((_, idx) =>
+      getAppendSystemPromptFilePath(opts.logPath, idx),
+    );
+  for (const appendPath of appendPaths) {
+    args.push("--append-system-prompt", appendPath);
+  }
+
   return args;
 }
 
@@ -161,7 +248,10 @@ export class PiAdapter implements AgentAdapter {
   readonly name = "pi";
   private readonly executable: string;
   private readonly hardKillGraceMs: number;
-  private readonly buildArgsFn: (opts: AgentRunOptions) => string[];
+  private readonly buildArgsFn: (
+    opts: AgentRunOptions,
+    promptFiles?: PiPromptFiles,
+  ) => string[];
   private readonly env?: Record<string, string | undefined>;
 
   constructor(options: PiAdapterOptions = {}) {
@@ -179,16 +269,23 @@ export class PiAdapter implements AgentAdapter {
       return { rawOutput: "", exitCode: 143, timedOut: false };
     }
     const useProcessGroup = process.platform !== "win32";
-    const args = this.buildArgsFn(opts);
+    const promptFiles = writePromptFiles(opts);
+    const args = this.buildArgsFn(opts, promptFiles);
     const idleTimeoutMs = opts.idleTimeoutSec > 0 ? opts.idleTimeoutSec * 1_000 : 0;
 
     return new Promise<AgentRunResult>((resolve, reject) => {
       const child = spawn(this.executable, args, {
         cwd: opts.cwd,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         detached: useProcessGroup,
         env: this.env ? { ...process.env, ...this.env } : process.env,
       });
+
+      if (child.stdin) {
+        // Ignore EPIPE / stream errors when the child exits before consuming stdin.
+        child.stdin.on("error", () => {});
+        child.stdin.end(opts.prompt, "utf-8");
+      }
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];

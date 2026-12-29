@@ -273,16 +273,17 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
 });
 
 describe("PiAdapter", () => {
-  test("builds headless pi CLI args with isolation flags, --no-mcp by default, tools, model, system prompt, and -- separator", () => {
+  test("builds headless pi CLI args with isolation flags, --no-mcp by default, tools, model, and system prompt file path (never raw prompt text)", () => {
     const args = buildPiArgs({
       cwd: "/tmp",
       model: "openrouter/anthropic/claude-sonnet-4",
       tools: ["read", "grep"],
       systemPrompt: "Be strict.",
+      appendSystemPrompt: "Extra rule.",
       prompt: "- Check this",
       maxTurns: 10,
       idleTimeoutSec: 30,
-      logPath: "/tmp/out.jsonl",
+      logPath: "/tmp/run-1/logs/t1.reviewer.1.jsonl",
     });
 
     expect(args).toEqual([
@@ -299,10 +300,14 @@ describe("PiAdapter", () => {
       "--tools",
       "read,grep",
       "--system-prompt",
-      "Be strict.",
-      "--",
-      "- Check this",
+      "/tmp/run-1/prompts/t1.reviewer.1.system.md",
+      "--append-system-prompt",
+      "/tmp/run-1/prompts/t1.reviewer.1.append-system.1.md",
     ]);
+    expect(args).not.toContain("Be strict.");
+    expect(args).not.toContain("Extra rule.");
+    expect(args).not.toContain("- Check this");
+    expect(args).not.toContain("--");
   });
 
   test("passes --no-mcp and --no-tools when both tools and mcpTools are empty", () => {
@@ -816,6 +821,68 @@ describe("per-role thinking level pass-through", () => {
     const unsetArgs = readFileSync(argvFile, "utf-8").split("\n");
     expect(unsetArgs).not.toContain("--thinking");
     expect(unsetArgs).toContain("--model");
+  });
+
+  test("PiAdapter.run handles >150 KB prompt and system prompt via stdin and prompt files without placing raw text in argv", async () => {
+    const dir = makeTempDir("pato-pi-e2big-");
+    const argvFile = join(dir, "argv.txt");
+    const stdinFile = join(dir, "stdin.txt");
+    const fakePi = join(dir, "fake-pi.sh");
+    writeFileSync(
+      fakePi,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvFile}"\ncat > "${stdinFile}"\nprintf '%s\\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}'\n`,
+      "utf-8",
+    );
+    chmodSync(fakePi, 0o755);
+
+    const largeSystemPrompt = `SYS_HEADER\n${"S".repeat(160_000)}\nSYS_FOOTER`;
+    const largeAppendPrompt = `APP_HEADER\n${"A".repeat(160_000)}\nAPP_FOOTER`;
+    const largePrompt = `PROMPT_HEADER\n${"P".repeat(160_000)}\nPROMPT_FOOTER`;
+
+    const logPath = join(dir, "logs", "t3.reviewer.1.jsonl");
+    const adapter = new PiAdapter({ executable: fakePi });
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: ["read", "grep"],
+      systemPrompt: largeSystemPrompt,
+      appendSystemPrompt: largeAppendPrompt,
+      prompt: largePrompt,
+      maxTurns: 5,
+      idleTimeoutSec: 15,
+      logPath,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(result.rawOutput).toBe("ok");
+
+    const args = readFileSync(argvFile, "utf-8")
+      .split("\n")
+      .filter((line) => line.length > 0);
+
+    // No raw prompt/system-prompt text in argv and every arg stays small
+    for (const arg of args) {
+      expect(arg.length).toBeLessThan(1_024);
+      expect(arg).not.toContain("SYS_HEADER");
+      expect(arg).not.toContain("APP_HEADER");
+      expect(arg).not.toContain("PROMPT_HEADER");
+    }
+
+    const sysIdx = args.indexOf("--system-prompt");
+    expect(sysIdx).toBeGreaterThan(-1);
+    const sysPath = args[sysIdx + 1]!;
+    expect(sysPath).toBe(join(dir, "prompts", "t3.reviewer.1.system.md"));
+    expect(readFileSync(sysPath, "utf-8")).toBe(largeSystemPrompt);
+
+    const appIdx = args.indexOf("--append-system-prompt");
+    expect(appIdx).toBeGreaterThan(-1);
+    const appPath = args[appIdx + 1]!;
+    expect(appPath).toBe(join(dir, "prompts", "t3.reviewer.1.append-system.1.md"));
+    expect(readFileSync(appPath, "utf-8")).toBe(largeAppendPrompt);
+
+    // User prompt arrived intact via stdin
+    expect(readFileSync(stdinFile, "utf-8")).toBe(largePrompt);
   });
 
   test("runOrchestrator forwards configured builder, reviewer, and investigator thinking levels to adapters", async () => {
@@ -2974,5 +3041,78 @@ describe("runOrchestrator integration", () => {
     expect(existsSync(e2eWorktreePath)).toBe(false);
     const afterList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
     expect(afterList.stdout).not.toContain(e2eWorktreePath);
+  });
+
+  test("truncates >128 KB task diffs in reviewer prompts and saves the full diff under <runDir>/prompts/", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const runId = "20261228-230000-large-diff";
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Generate large module",
+          depends_on: [],
+          files: ["big.ts"],
+          instructions: "Create big.ts",
+          acceptance_criteria: ["big.ts exists"],
+        },
+      ],
+    };
+    writeRunFiles(runDir, tasksFile);
+
+    let capturedReviewerPrompt = "";
+    const bigContent =
+      Array.from(
+        { length: 2_500 },
+        (_, i) => `export const entry_${i} = "${"v".repeat(50)}";`,
+      ).join("\n") + "\n";
+    expect(bigContent.length).toBeGreaterThan(150_000);
+
+    const adapters = new AdapterRegistry([
+      {
+        name: "mock",
+        async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+          const { role } = detectRoleFromLogPath(opts.logPath);
+          if (role === "builder") {
+            writeFileSync(join(opts.cwd, "big.ts"), bigContent, "utf-8");
+            return { rawOutput: "done", exitCode: 0, timedOut: false };
+          }
+          if (role === "reviewer") {
+            capturedReviewerPrompt = opts.prompt;
+            return {
+              rawOutput: JSON.stringify({ approved: true, issues: [] }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          throw new Error(`Unexpected role ${role}`);
+        },
+      },
+    ]);
+
+    const config = makeTestConfig(worktreeRoot);
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config,
+      adapters,
+    });
+
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(capturedReviewerPrompt.length).toBeLessThan(40_000);
+    expect(capturedReviewerPrompt).toContain("...[truncated: omitted ");
+    expect(capturedReviewerPrompt).toContain("lines of git diff");
+
+    const savedDiffPath = join(runDir, "prompts", "t1.reviewer.1.diff");
+    expect(existsSync(savedDiffPath)).toBe(true);
+    expect(capturedReviewerPrompt).toContain(savedDiffPath);
+    const savedDiff = readFileSync(savedDiffPath, "utf-8");
+    expect(savedDiff.length).toBeGreaterThan(150_000);
+    expect(savedDiff).toContain("entry_2499");
   });
 });

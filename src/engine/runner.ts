@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
+  DEFAULT_MAX_DIFF_CHARS,
   buildBuilderPrompt,
   buildInvestigatorPrompt,
   buildReviewerPrompt,
@@ -500,6 +501,7 @@ export async function runOrchestrator(
   const specPath = join(runDir, "spec.md");
   const statePath = join(runDir, "state.json");
   const logsDir = join(runDir, "logs");
+  const promptsDir = join(runDir, "prompts");
 
   mkdirSync(logsDir, { recursive: true });
 
@@ -818,19 +820,35 @@ export async function runOrchestrator(
     let reviewerCallCount = 0;
 
     let previousError: string | undefined;
+    let previousLogPath: string | undefined;
     let reviewIssues: string[] | undefined;
     let previousReviewIssues: string[] | undefined;
     let investigatorGuidance: { rootCause: string; guidance: string } | undefined;
 
+    const writeFullDiffIfLarge = (
+      filename: string,
+      diff: string,
+    ): string | undefined => {
+      if (diff.trim().length <= DEFAULT_MAX_DIFF_CHARS) {
+        return undefined;
+      }
+      mkdirSync(promptsDir, { recursive: true });
+      const diffPath = resolve(join(promptsDir, filename));
+      writeFileSync(diffPath, diff, "utf-8");
+      return diffPath;
+    };
+
     const handleFailure = async (
       failureMessage: string,
       issues?: string[],
+      logPath?: string,
     ): Promise<"retry" | "block"> => {
       updateTaskState(task.id, { last_error: truncateText(failureMessage) });
 
       // 1. Normal retries remaining
       if (normalAttemptsUsed < maxNormalAttempts) {
         previousError = issues ? undefined : failureMessage;
+        previousLogPath = issues ? undefined : logPath;
         reviewIssues = issues;
         return "retry";
       }
@@ -838,6 +856,7 @@ export async function runOrchestrator(
       // 2. Steered attempts still remaining (when max_steered_attempts > 1)
       if (steeredAttemptsRemaining > 0) {
         previousError = issues ? undefined : failureMessage;
+        previousLogPath = issues ? undefined : logPath;
         reviewIssues = issues;
         return "retry";
       }
@@ -851,11 +870,18 @@ export async function runOrchestrator(
 
         const invBaseRef = await resolveDiffBaseRef();
         const diff = await getDiff(worktree.path, invBaseRef).catch(() => "");
+        const fullDiffPath = writeFullDiffIfLarge(
+          `${task.id}.investigator.${investigatorCallCount}.diff`,
+          diff,
+        );
         const invPrompt = buildInvestigatorPrompt({
           task,
           spec,
           diff,
           failureOutput: failureMessage,
+          diffBaseRef: invBaseRef,
+          fullDiffPath,
+          failureLogPath: logPath,
         });
         const invLogPath = join(
           logsDir,
@@ -918,6 +944,7 @@ export async function runOrchestrator(
           guidance: parsedInv.guidance,
         };
         previousError = issues ? undefined : failureMessage;
+        previousLogPath = issues ? undefined : logPath;
         reviewIssues = issues;
         return "retry";
       }
@@ -1014,6 +1041,7 @@ export async function runOrchestrator(
         spec,
         contextFiles,
         previousError,
+        previousLogPath,
         reviewIssues,
         investigatorGuidance,
         crossRepoChanges,
@@ -1021,6 +1049,7 @@ export async function runOrchestrator(
       });
       // Consume feedback for this attempt
       previousError = undefined;
+      previousLogPath = undefined;
       reviewIssues = undefined;
       investigatorGuidance = undefined;
 
@@ -1049,7 +1078,7 @@ export async function runOrchestrator(
                 ? `: ${truncateText(builderResult.rawOutput, 2_000)}`
                 : ""
             }`;
-        const decision = await handleFailure(msg);
+        const decision = await handleFailure(msg, undefined, builderLogPath);
         if (decision === "block") {
           return "blocked";
         }
@@ -1071,7 +1100,11 @@ export async function runOrchestrator(
       if (!gateResult.passed) {
         previousReviewIssues = undefined;
         const formatted = formatGateFailures(gateResult);
-        const decision = await handleFailure(formatted || "Verification gates failed");
+        const decision = await handleFailure(
+          formatted || "Verification gates failed",
+          undefined,
+          builderLogPath,
+        );
         if (decision === "block") {
           return "blocked";
         }
@@ -1088,11 +1121,17 @@ export async function runOrchestrator(
       updateTaskState(task.id, { status: "reviewing" });
       const reviewBaseRef = await resolveDiffBaseRef();
       const diff = await getDiff(worktree.path, reviewBaseRef);
+      const fullDiffPath = writeFullDiffIfLarge(
+        `${task.id}.reviewer.${reviewerCallCount}.diff`,
+        diff,
+      );
       const reviewPrompt = buildReviewerPrompt({
         task,
         diff,
         attempt: builderCallCount,
         previousReviewIssues,
+        diffBaseRef: reviewBaseRef,
+        fullDiffPath,
       });
       const reviewLogPath = join(logsDir, `${task.id}.reviewer.${reviewerCallCount}.jsonl`);
 
