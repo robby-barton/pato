@@ -539,7 +539,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
         };
       }
 
-      if (opts.systemPrompt.includes("implementation engineer")) {
+      if (opts.systemPrompt.includes("senior software engineer")) {
         mkdirSync(join(opts.cwd, "src"), { recursive: true });
         writeFileSync(join(opts.cwd, "src", "hello.txt"), "hello world\n", "utf-8");
         return { rawOutput: "done", exitCode: 0, timedOut: false };
@@ -1602,7 +1602,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
           timedOut: false,
         };
       }
-      if (opts.systemPrompt.includes("implementation engineer")) {
+      if (opts.systemPrompt.includes("senior software engineer")) {
         builderCwds.push(opts.cwd);
         mkdirSync(join(opts.cwd, "src"), { recursive: true });
         writeFileSync(join(opts.cwd, "src", "env.txt"), "hello\n", "utf-8");
@@ -1794,7 +1794,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     const builderCwds: string[] = [];
     const adapters = createMockPlannerAdapter(async (opts) => {
-      if (opts.systemPrompt.includes("implementation engineer")) {
+      if (opts.systemPrompt.includes("senior software engineer")) {
         builderCwds.push(opts.cwd);
         mkdirSync(join(opts.cwd, "src"), { recursive: true });
         writeFileSync(join(opts.cwd, "src", "daemon.txt"), "daemon\n", "utf-8");

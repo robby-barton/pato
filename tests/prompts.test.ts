@@ -325,8 +325,9 @@ describe("reviewer system prompt", () => {
       "Realistic data loss",
       "unsafe destructive operations",
       "security",
-      "broken error handling",
       "Missing or ineffective tests",
+      "Major unnecessary complexity",
+      "`Approach & Constraints`",
     ]) {
       expect(blocking).toContain(term);
     }
@@ -336,8 +337,9 @@ describe("reviewer system prompt", () => {
       "non-goals",
       "Speculative future-proofing",
       "Adversarial, exotic, or second-order edge cases",
-      "Exotic Git topologies",
-      "Narrow TOCTOU race windows",
+      "Exotic Git topologies or configs",
+      "Unusual OS/filesystem anomalies",
+      "Narrow sub-second TOCTOU race windows",
       "Artificial naming collisions",
     ]) {
       expect(nonBlocking).toContain(term);
@@ -345,7 +347,7 @@ describe("reviewer system prompt", () => {
   });
 
   test("covers passed gates, review modes, and anti-rabbit-hole guidance", () => {
-    expect(system).toContain("(typecheck, lint, formatting, and tests) have already passed");
+    expect(system).toContain("(typecheck, lint, formatting, build, and tests) have already passed");
     expect(system).toContain("do not re-run them or flag anything a linter/formatter owns");
     expect(system).toContain("Attempt 1 (Full Review)");
     expect(system).toContain("Attempt 2+ (Delta Verification & Anti-Rabbit-Hole Rule)");
