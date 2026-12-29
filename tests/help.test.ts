@@ -43,7 +43,17 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
   ui: ["--port", "--host", "-f, --foreground"],
   merge: ["--squash", "--resolve", "--message", "--keep-branch"],
   sync: ["--strategy", "--repo", "--no-resolve", "--no-gates", "-n, --dry-run", "--json"],
-  pr: ["--draft", "--title", "--remote", "--dry-run"],
+  pr: [
+    "--draft",
+    "--title",
+    "--remote",
+    "--dry-run",
+    "--squash",
+    "--merge",
+    "--rebase",
+    "--delete-branch",
+    "--no-delete-branch",
+  ],
   abort: [],
   prune: [
     "--failed",

@@ -32,6 +32,10 @@ import type { RunStatus, StateFileInput } from "../src/schemas.ts";
  *   PATO_GH_CREATE_EXISTS=<branch>            `gh pr create --head <branch>` reports "already exists"
  *   PATO_GH_FAIL_EDIT=<url>                   `gh pr edit <url>` exits 1 (the body is left unchanged)
  *
+ * Created PRs are recorded under PATO_GH_STUB_DIR/prs.json for `gh pr view ... --json
+ * number,url,state,mergeCommit`. `gh pr merge` really moves `main` in the bare `origin` remote
+ * (squash, merge commit, or replayed commits), so the engine can fetch the result.
+ *
  * PR bodies are stored under PATO_GH_STUB_DIR/bodies so `gh pr view <url> --json body` and
  * reruns observe what earlier `create`/`edit` calls wrote. Single quotes are used on purpose
  * because this source sits inside a TypeScript template literal.
@@ -39,6 +43,7 @@ import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 const GH_STUB_SOURCE = `#!${process.execPath}
 const { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
+const { execFileSync } = require("node:child_process");
 
 const env = process.env;
 const argv = process.argv.slice(2);
@@ -59,6 +64,45 @@ function saveBody(url, body) {
   writeFileSync(bodyPath(url), body === undefined ? "" : body, "utf-8");
 }
 
+const prsPath = join(stubDir, "prs.json");
+
+function loadPrs() {
+  return existsSync(prsPath) ? JSON.parse(readFileSync(prsPath, "utf-8")) : [];
+}
+
+function findPr(prs, selector, repo) {
+  return prs.find((pr) => pr.repo === repo && (String(pr.number) === selector || pr.head === selector));
+}
+
+function git(cwd, args) {
+  const identity = ["-c", "user.name=GitHub", "-c", "user.email=noreply@github.com"];
+  return execFileSync("git", identity.concat(args), { cwd: cwd, encoding: "utf-8" }).trim();
+}
+
+/** Lands the PR on the bare remote's main the way GitHub would for the chosen method. */
+function mergeOnRemote(pr) {
+  const bare = git(process.cwd(), ["remote", "get-url", "origin"]);
+  const base = git(bare, ["rev-parse", "refs/heads/main"]);
+  const head = git(bare, ["rev-parse", "refs/heads/" + pr.head]);
+  const commit = (source, parents) => {
+    const args = ["commit-tree", source + "^{tree}", "-m", "landed " + pr.number];
+    return git(bare, args.concat(parents.flatMap((parent) => ["-p", parent])));
+  };
+  let tip = base;
+  if (argv.includes("--rebase")) {
+    for (const sha of git(bare, ["rev-list", "--reverse", base + ".." + head]).split("\\n")) {
+      tip = commit(sha, [tip]);
+    }
+  } else {
+    tip = commit(head, argv.includes("--merge") ? [base, head] : [base]);
+  }
+  git(bare, ["update-ref", "refs/heads/main", tip]);
+  if (argv.includes("--delete-branch")) {
+    git(bare, ["update-ref", "-d", "refs/heads/" + pr.head]);
+  }
+  return tip;
+}
+
 function handle() {
   const group = argv[0];
   const sub = argv[1];
@@ -70,6 +114,30 @@ function handle() {
       return 1;
     }
     console.log("Logged in to github.com");
+    return 0;
+  }
+
+  if (group === "pr" && sub === "view" && valueAfter("--json") === "number,url,state,mergeCommit") {
+    const pr = findPr(loadPrs(), rest[0], valueAfter("--repo"));
+    if (!pr) {
+      console.error('no pull requests found for branch "' + rest[0] + '"');
+      return 1;
+    }
+    const mergeCommit = pr.mergeCommit ? { oid: pr.mergeCommit } : null;
+    console.log(JSON.stringify({ number: pr.number, url: pr.url, state: pr.state, mergeCommit: mergeCommit }));
+    return 0;
+  }
+
+  if (group === "pr" && sub === "merge") {
+    const prs = loadPrs();
+    const pr = findPr(prs, rest[0], valueAfter("--repo"));
+    if (!pr || pr.state !== "OPEN") {
+      console.error("fake gh: no open pull request " + rest[0]);
+      return 1;
+    }
+    pr.mergeCommit = mergeOnRemote(pr);
+    pr.state = "MERGED";
+    writeFileSync(prsPath, JSON.stringify(prs));
     return 0;
   }
 
@@ -106,6 +174,8 @@ function handle() {
     writeFileSync(counterPath, String(previous + 1));
     const url = "https://github.com/" + slug + "/pull/" + (previous + 1);
     saveBody(url, valueAfter("--body"));
+    const record = { repo: repoArg, head: head, number: previous + 1, url: url, state: "OPEN" };
+    writeFileSync(prsPath, JSON.stringify(loadPrs().concat(record)));
     console.log(url);
     return 0;
   }
@@ -275,7 +345,7 @@ async function createRepo(spec: RepoSpec): Promise<RepoFixture> {
   return { path: realpathSync(path), branch: spec.branch, featureSha, remotes };
 }
 
-/** True when the bare remote has the branch, i.e. a real `git push` reached it. */
+/** True when the repository (usually a bare remote) has the local branch. */
 async function remoteHasBranch(bare: string, branch: string): Promise<boolean> {
   const res = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], bare);
   return res.exitCode === 0;
@@ -1106,6 +1176,210 @@ describe("pato pr: pre-flight failures push nothing", () => {
       expect(calls.length).toBeGreaterThan(0);
       expect(calls.every((call) => call.argv[0] === "auth")).toBe(true);
       expect(ghSubcommand("create")).toHaveLength(0);
+    },
+    TEST_TIMEOUT_MS,
+  );
+});
+
+// ============================================================================
+// pato pr merge
+// ============================================================================
+
+/** A single-repo run whose `main` is on the remote and whose feature branch has two commits. */
+async function createMergeRun(runId: string) {
+  const repo = await createRepo({ dirName: "api", branch: `feat/${runId}` });
+  await git(repo.path, ["push", "-q", "origin", "main"]);
+  await git(repo.path, ["checkout", "-q", repo.branch]);
+  writeFileSync(join(repo.path, "second.txt"), "more feature work\n", "utf-8");
+  await git(repo.path, ["add", "-A"]);
+  await git(repo.path, ["commit", "-q", "-m", "feat: second commit"]);
+  await git(repo.path, ["checkout", "-q", "main"]);
+  const baseSha = await git(repo.path, ["rev-parse", "main"]);
+  const run = writeRun({
+    runId,
+    repos: [{ alias: "default", fixture: repo }],
+    tasks: [{ id: "t1", title: "Mergeable change", repo: "default" }],
+  });
+  return { repo, run, baseSha };
+}
+
+/** Checks state.json against what really landed on the remote's main. */
+async function expectMergedState(
+  fixture: Awaited<ReturnType<typeof createMergeRun>>,
+): Promise<{ mergeCommit: string; parents: string[] }> {
+  const { repo, run, baseSha } = fixture;
+  const landed = await git(repo.remotes.origin!, ["rev-parse", "main"]);
+  const state = loadState(run);
+  expect(landed).not.toBe(baseSha);
+  expect(state.merge_commit).toBe(landed);
+  expect(state.merge_base).toBe(baseSha);
+  expect(Number.isNaN(Date.parse(state.merged_at!))).toBe(false);
+  expect(state.pr).toEqual({ url: prUrlFor("api", 1), number: 1, state: "merged" });
+  // The post-merge diff is computable from the local checkout.
+  const diff = await git(repo.path, ["diff", "--name-only", baseSha, landed]);
+  expect(diff.split("\n").sort()).toEqual(["api.txt", "second.txt"]);
+  const [, ...parents] = (await git(repo.path, ["rev-list", "--parents", "-n", "1", landed])).split(
+    " ",
+  );
+  return { mergeCommit: landed, parents };
+}
+
+describe("pato pr merge", () => {
+  const cases = [
+    { flags: [], method: "squash", deletes: true },
+    { flags: ["--squash", "--delete-branch"], method: "squash", deletes: true },
+    { flags: ["--merge", "--no-delete-branch"], method: "merge", deletes: false },
+    { flags: ["--rebase"], method: "rebase", deletes: true },
+  ];
+  for (const [index, { flags, method, deletes }] of cases.entries()) {
+    test(
+      `merges with [${flags.join(" ")}] using ${method} and records the result`,
+      async () => {
+        const fixture = await createMergeRun(`run-merge-${index}`);
+        const { repo, run } = fixture;
+        expect((await runPato(["pr", run.runId])).code).toBe(0);
+
+        const result = await runPato(["pr", "merge", run.runId, ...flags]);
+        expect(result.err).toBe("");
+        expect(result.code).toBe(0);
+
+        const [merge] = ghSubcommand("merge");
+        expect(merge!.argv).toContain(`--${method}`);
+        expect(merge!.argv.includes("--delete-branch")).toBe(deletes);
+        expect(await remoteHasBranch(repo.path, repo.branch)).toBe(!deletes);
+        expect(await remoteHasBranch(repo.remotes.origin!, repo.branch)).toBe(!deletes);
+
+        const { mergeCommit, parents } = await expectMergedState(fixture);
+        expect(parents).toHaveLength(method === "merge" ? 2 : 1);
+        expect(result.out).toContain(`PR #1 ${prUrlFor("api", 1)} (${method} merge)`);
+        expect(result.out).toContain(`Merge commit: ${mergeCommit}`);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  }
+
+  test(
+    "removes the run's real task worktrees and runner refs",
+    async () => {
+      const fixture = await createMergeRun("run-merge-cleanup");
+      const { repo, run } = fixture;
+      const worktree = join(createTempDir("pato-pr-worktree-"), "t1");
+      const taskBranch = `pato/${run.runId}/t1`;
+      await git(repo.path, ["worktree", "add", "-q", "-b", taskBranch, worktree, repo.branch]);
+      await git(repo.path, ["update-ref", `refs/pato/${run.runId}/checkpoint`, "main"]);
+      const state = loadState(run);
+      state.tasks.t1!.worktree = worktree;
+      writeStateAtomic(run.statePath, state);
+      expect((await runPato(["pr", run.runId])).code).toBe(0);
+
+      const result = await runPato(["pr", "merge", run.runId]);
+      expect(result.code).toBe(0);
+      expect(result.out).toContain("Cleaned up 1 task worktree(s).");
+
+      expect(existsSync(worktree)).toBe(false);
+      expect(await git(repo.path, ["worktree", "list"])).not.toContain(worktree);
+      expect(await remoteHasBranch(repo.path, taskBranch)).toBe(false);
+      expect(await git(repo.path, ["for-each-ref", `refs/pato/${run.runId}`])).toBe("");
+      expect(loadState(run).tasks.t1!.worktree).toBeNull();
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "reconciles a PR already merged on GitHub without merging again",
+    async () => {
+      const fixture = await createMergeRun("run-merge-external");
+      const { repo, run } = fixture;
+      expect((await runPato(["pr", run.runId])).code).toBe(0);
+      const external = await defaultPrCommandRunner.runGh(
+        ["pr", "merge", "1", "--repo", "github.com/pato-test/api", "--squash"],
+        repo.path,
+      );
+      expect(external.exitCode).toBe(0);
+
+      const result = await runPato(["pr", "merge", run.runId, "--rebase"]);
+      expect(result.code).toBe(0);
+      expect(result.out).toContain("reconciled: already merged on GitHub");
+      // Only the external merge ran.
+      expect(ghSubcommand("merge")).toHaveLength(1);
+      await expectMergedState(fixture);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "finds a PR by branch on the chosen remote when state.json does not record it",
+    async () => {
+      const fixture = await createMergeRun("run-merge-unrecorded");
+      const { repo, run } = fixture;
+      await git(repo.path, ["remote", "rename", "origin", "upstream"]);
+      // The stub's GitHub side always lives behind "origin".
+      await git(repo.path, ["remote", "add", "origin", repo.remotes.origin!]);
+      await git(repo.path, ["push", "-q", "upstream", repo.branch]);
+      const created = await defaultPrCommandRunner.runGh(
+        ["pr", "create", "--repo", "github.com/pato-test/api", "--head", repo.branch],
+        repo.path,
+      );
+      expect(created.exitCode).toBe(0);
+
+      const result = await runPato(["pr", "merge", run.runId, "--remote", "upstream"]);
+      expect(result.code).toBe(0);
+      expect(ghSubcommand("view")[0]!.argv[2]).toBe(repo.branch);
+      await expectMergedState(fixture);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "fails clearly and leaves state.json untouched when the run has no PR",
+    async () => {
+      const { run } = await createMergeRun("run-merge-no-pr");
+      const before = readFileSync(run.statePath, "utf-8");
+
+      const result = await runPato(["pr", "merge", run.runId]);
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("no pull request found");
+      expect(ghSubcommand("merge")).toHaveLength(0);
+      expect(readFileSync(run.statePath, "utf-8")).toBe(before);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "rejects conflicting or misplaced flags before calling gh",
+    async () => {
+      const { run } = await createMergeRun("run-merge-flags");
+      const before = readFileSync(run.statePath, "utf-8");
+      const exclusive = "--squash, --merge, and --rebase are mutually exclusive";
+      const rejected: Array<[string[], string]> = [
+        [["merge", run.runId, "--squash", "--merge"], exclusive],
+        [["merge", run.runId, "--merge", "--rebase"], exclusive],
+        [
+          ["merge", run.runId, "--delete-branch", "--no-delete-branch"],
+          "--delete-branch and --no-delete-branch are mutually exclusive",
+        ],
+        [["merge", run.runId, "--draft"], '--draft is not supported by "pato pr merge"'],
+        [["merge", run.runId, "--title", "Nope"], "--title is not supported"],
+        [["merge", run.runId, "--dry-run"], "--dry-run is not supported"],
+        [["merge", run.runId, "--keep-branch"], "use --no-delete-branch"],
+        [["merge", run.runId, "--remote="], "--remote must be a non-empty string"],
+        [["merge", run.runId, "--fast"], "Unknown flag: --fast"],
+        [["merge"], "Usage: pato pr merge <run-id>"],
+        ...["--squash", "--merge", "--rebase", "--delete-branch", "--no-delete-branch"].map(
+          (flag): [string[], string] => [
+            [run.runId, flag],
+            `${flag} is only supported by "pato pr merge"`,
+          ],
+        ),
+      ];
+
+      for (const [argv, message] of rejected) {
+        const result = await runPato(["pr", ...argv]);
+        expect(result.code).toBe(1);
+        expect(result.err).toContain(message);
+      }
+      expect(ghCalls()).toEqual([]);
+      expect(readFileSync(run.statePath, "utf-8")).toBe(before);
     },
     TEST_TIMEOUT_MS,
   );
