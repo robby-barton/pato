@@ -1292,7 +1292,7 @@ export function getUsageText(): string {
     "Global Options:",
     "  --max-agents <n>   Override engine.max_concurrent_agents",
     "  --max-gates <n>    Override engine.max_concurrent_gates",
-    "  --thinking <level> Override thinking level for all roles (off|minimal|low|medium|high|xhigh)",
+    "  --thinking <level> Override thinking level for all roles (off|minimal|low|medium|high|xhigh|max)",
     "  -h, --help         Show this help message",
     "",
   ].join("\n");

@@ -270,14 +270,13 @@ describe("createInitialState planning stage mapping", () => {
 });
 
 describe("ThinkingLevelSchema", () => {
-  test("accepts the six supported thinking levels", () => {
-    for (const level of ["off", "minimal", "low", "medium", "high", "xhigh"]) {
+  test("accepts the seven supported thinking levels", () => {
+    for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
       expect(ThinkingLevelSchema.parse(level)).toBe(level as ThinkingLevel);
     }
   });
 
-  test("rejects unknown strings, including max", () => {
-    expect(ThinkingLevelSchema.safeParse("max").success).toBe(false);
+  test("rejects unknown strings", () => {
     expect(ThinkingLevelSchema.safeParse("extreme").success).toBe(false);
     expect(ThinkingLevelSchema.safeParse("").success).toBe(false);
     expect(ThinkingLevelSchema.safeParse("HIGH").success).toBe(false);

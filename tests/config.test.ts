@@ -1199,7 +1199,7 @@ describe("per-role thinking config", () => {
     writeFileSync(gatesPath, contents, "utf-8");
   }
 
-  test("parses all six valid thinking levels per role and leaves omitted roles undefined", () => {
+  test("parses all seven valid thinking levels per role and leaves omitted roles undefined", () => {
     writeGlobal(`
 roles:
   planner:
@@ -1215,7 +1215,7 @@ roles:
     expect(config.roles.reviewer.thinking).toBe("xhigh");
     expect(config.roles.investigator.thinking).toBeUndefined();
 
-    const levels = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+    const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
     for (const level of levels) {
       writeGlobal(`
 roles:
@@ -1242,7 +1242,7 @@ roles:
     writeGates(`
 roles:
   reviewer:
-    thinking: max
+    thinking: extreme
 `);
     expect(() => loadConfig({ globalConfigPath, repoRoot, warn: () => {} })).toThrow(
       /Invalid repo gates config .*roles\.reviewer\.thinking/,

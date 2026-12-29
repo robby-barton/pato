@@ -44,7 +44,6 @@ export const DefaultsConfigSchema = z.object({
 export const PartialDefaultsConfigSchema = DefaultsConfigSchema.partial();
 
 // Per-role thinking levels passed through to Pi's `--thinking <level>` flag.
-// Limited to the six levels in the Pato spec; Pi's help also lists `max`, which is intentionally excluded.
 export const ThinkingLevelSchema = z.enum([
   "off",
   "minimal",
@@ -52,6 +51,7 @@ export const ThinkingLevelSchema = z.enum([
   "medium",
   "high",
   "xhigh",
+  "max",
 ]);
 
 export const BaseRoleConfigSchema = z.object({

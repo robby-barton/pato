@@ -140,7 +140,7 @@ clear error listing candidate runs.
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
 | `pato abort <run-id>` | Stop the daemon and clean up worktrees |
 
-Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh>`,
+Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`,
 and `-h, --help`.
 
 Run `pato --help` for the authoritative, up-to-date usage text.

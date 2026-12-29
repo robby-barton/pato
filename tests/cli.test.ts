@@ -196,7 +196,7 @@ describe("CLI helpers", () => {
   });
 
   test("parseCliArgs accepts every supported --thinking level", () => {
-    const levels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+    const levels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     for (const level of levels) {
       expect(parseCliArgs(["replan", "r1", "--thinking", level]).cliOverrides.thinking).toBe(
         level,
@@ -205,8 +205,8 @@ describe("CLI helpers", () => {
   });
 
   test("parseCliArgs rejects invalid --thinking values and lists valid levels", () => {
-    expect(() => parseCliArgs(["plan", "x", "--thinking", "max"])).toThrow(
-      '--thinking must be one of off, minimal, low, medium, high, xhigh, got "max"',
+    expect(() => parseCliArgs(["plan", "x", "--thinking", "extreme"])).toThrow(
+      '--thinking must be one of off, minimal, low, medium, high, xhigh, max, got "extreme"',
     );
     expect(() => parseCliArgs(["plan", "x", "--thinking=HIGH"])).toThrow(/--thinking/);
     expect(() => parseCliArgs(["plan", "x", "--thinking="])).toThrow(/--thinking/);
@@ -224,7 +224,7 @@ describe("CLI helpers", () => {
     const thinkingIdx = usage.indexOf("--thinking <level>");
     expect(globalOptionsIdx).toBeGreaterThan(-1);
     expect(thinkingIdx).toBeGreaterThan(globalOptionsIdx);
-    expect(usage).toContain("off|minimal|low|medium|high|xhigh");
+    expect(usage).toContain("off|minimal|low|medium|high|xhigh|max");
   });
 });
 
