@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type CliDependencies, getUsageText, parseCliArgs, runCli } from "../src/cli.ts";
 import { branchExists, runGit } from "../src/engine/git.ts";
-import { StateFileSchema, type RunStatus, type StateFileInput } from "../src/schemas.ts";
+import { type RunStatus, type StateFileInput, StateFileSchema } from "../src/schemas.ts";
 
 // End-to-end coverage of `pato prune` through `runCli`, using isolated temp repos and runs
 // directories. Every invocation passes `runsDir` and `cwd` so nothing real is ever touched.

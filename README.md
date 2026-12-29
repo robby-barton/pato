@@ -397,6 +397,9 @@ Missing or empty files are handled without crashing.
 ## Development
 
 ```bash
+bun run lint        # biome check . (lint, formatting, and import order; no writes)
+bun run lint:fix    # biome check --write . (apply safe fixes)
+bun run format      # biome format --write . (formatting only)
 bun run typecheck   # tsc --noEmit
 bun test            # full test suite
 ```

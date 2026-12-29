@@ -20,7 +20,6 @@ import {
   canonicalizePath,
   makeBranchKey,
   measureDirectoryBytes,
-  type PlannedOrphanDir,
   type PlannedWorktreeRemoval,
   type PrunePlan,
 } from "./prune-plan.ts";

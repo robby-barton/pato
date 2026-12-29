@@ -9,8 +9,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { followRunLogs, isFollowTargetFinished } from "../src/engine/logs-follow.ts";
 import type { FilterableLogRole } from "../src/engine/logs-discovery.ts";
+import { followRunLogs, isFollowTargetFinished } from "../src/engine/logs-follow.ts";
 import type { RunStatus, StateFile, TaskStatus } from "../src/schemas.ts";
 
 const POLL_MS = 20;
@@ -265,7 +265,13 @@ describe("followRunLogs live JSONL streaming", () => {
     const run = createRun();
     run.writeState("running", { t1: "running" });
     const log = join(run.logsDir, "t1.builder.1.jsonl");
-    writeFileSync(log, jsonl({ type: "session", timestamp: SAMPLE_ISO, cwd: "/w" }, assistantMessage("Starting work")));
+    writeFileSync(
+      log,
+      jsonl(
+        { type: "session", timestamp: SAMPLE_ISO, cwd: "/w" },
+        assistantMessage("Starting work"),
+      ),
+    );
 
     const follow = startFollow(run, { taskId: "t1" });
     await waitFor(() => follow.output().includes("assistant: Starting work"), "initial content");
@@ -305,7 +311,12 @@ describe("followRunLogs live JSONL streaming", () => {
         },
         {
           type: "message_end",
-          message: { role: "assistant", content: [], stopReason: "error", errorMessage: "provider exploded" },
+          message: {
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            errorMessage: "provider exploded",
+          },
         },
       ),
     );

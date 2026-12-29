@@ -12,8 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import { runGit } from "../src/engine/git.ts";
+import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import type { RunStatus, StateFileInput } from "../src/schemas.ts";
 

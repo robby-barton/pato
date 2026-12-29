@@ -24,8 +24,8 @@ import {
   type StateFile,
   type Task,
   type TaskState,
-  type TasksFile,
   type TaskStatus,
+  type TasksFile,
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
@@ -139,9 +139,7 @@ interface RetryFixtureOptions {
   runId?: string;
   tasks: Task[];
   taskStates?: Record<string, Partial<TaskState>>;
-  stateOverrides?: Partial<
-    Pick<StateFile, "status" | "stage" | "pid" | "error" | "e2e_gates">
-  >;
+  stateOverrides?: Partial<Pick<StateFile, "status" | "stage" | "pid" | "error" | "e2e_gates">>;
   gates?: Record<string, string[]>;
   e2eGates?: string[];
   builderMaxRetries?: number;
@@ -212,11 +210,7 @@ async function createRetryFixture(options: RetryFixtureOptions): Promise<RetryFi
     repo_root: repoRoot,
     tasks: options.tasks,
   };
-  writeFileSync(
-    join(runDir, "tasks.json"),
-    `${JSON.stringify(tasksFile, null, 2)}\n`,
-    "utf-8",
-  );
+  writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
   writeFileSync(join(runDir, "spec.md"), "# Retry spec\n", "utf-8");
   writeFileSync(join(runDir, "plan.md"), "# Plan\n", "utf-8");
 
@@ -659,10 +653,7 @@ describe("pato retry worktree reuse and recreation", () => {
       gates: {
         "src/**": ["test -f src/manual.txt"],
       },
-      e2eGates: [
-        "grep -q 'manual patch content' src/manual.txt",
-        "test -f src/dependent.txt",
-      ],
+      e2eGates: ["grep -q 'manual patch content' src/manual.txt", "test -f src/dependent.txt"],
       builderMaxRetries: 0,
       investigatorMaxSteered: 0,
     });
@@ -696,19 +687,13 @@ describe("pato retry worktree reuse and recreation", () => {
             expect(opts.cwd).toBe(t1Worktree);
             t1SawPatch =
               existsSync(join(opts.cwd, "src", "manual.txt")) &&
-              readFileSync(join(opts.cwd, "src", "manual.txt"), "utf-8") ===
-                manualContent;
-            writeFileSync(
-              join(opts.cwd, "src", "builder.txt"),
-              "builder retry output\n",
-              "utf-8",
-            );
+              readFileSync(join(opts.cwd, "src", "manual.txt"), "utf-8") === manualContent;
+            writeFileSync(join(opts.cwd, "src", "builder.txt"), "builder retry output\n", "utf-8");
           } else if (taskId === "t2") {
             expect(opts.cwd).not.toBe(t1Worktree);
             t2SawPatch =
               existsSync(join(opts.cwd, "src", "manual.txt")) &&
-              readFileSync(join(opts.cwd, "src", "manual.txt"), "utf-8") ===
-                manualContent;
+              readFileSync(join(opts.cwd, "src", "manual.txt"), "utf-8") === manualContent;
             writeFileSync(
               join(opts.cwd, "src", "dependent.txt"),
               "dependent task output\n",
@@ -731,17 +716,14 @@ describe("pato retry worktree reuse and recreation", () => {
       });
 
       const io = createIoCapture();
-      const code = await runCli(
-        ["retry", fixture.runId, "t1", "--foreground"],
-        {
-          cwd: fixture.outsideCwd,
-          globalConfigPath: fixture.globalConfigPath,
-          gatesConfigPath: fixture.gatesConfigPath,
-          adapters: retryAdapters,
-          stdout: io.stdout,
-          stderr: io.stderr,
-        },
-      );
+      const code = await runCli(["retry", fixture.runId, "t1", "--foreground"], {
+        cwd: fixture.outsideCwd,
+        globalConfigPath: fixture.globalConfigPath,
+        gatesConfigPath: fixture.gatesConfigPath,
+        adapters: retryAdapters,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
 
       expect(code).toBe(0);
       expect(io.getErr()).toBe("");
@@ -779,10 +761,7 @@ describe("pato retry worktree reuse and recreation", () => {
       expect(dependentOnFeature.stdout).toContain("dependent task output");
 
       if (patchMode === "committed") {
-        const log = await runGit(
-          ["log", "--format=%s", fixture.featureBranch],
-          fixture.repoRoot,
-        );
+        const log = await runGit(["log", "--format=%s", fixture.featureBranch], fixture.repoRoot);
         expect(log.stdout).toContain("manual patch");
       }
     });
@@ -813,20 +792,11 @@ describe("pato retry worktree reuse and recreation", () => {
       "utf-8",
     );
     await runGit(["add", "src/feature-only.txt"], seedWorktree);
-    const seedCommit = await runGit(
-      ["commit", "-m", "seed feature branch commit"],
-      seedWorktree,
-    );
+    const seedCommit = await runGit(["commit", "-m", "seed feature branch commit"], seedWorktree);
     expect(seedCommit.exitCode).toBe(0);
     const seedSha = (await runGit(["rev-parse", "HEAD"], seedWorktree)).stdout.trim();
-    await runGit(
-      ["update-ref", `refs/heads/${fixture.featureBranch}`, seedSha],
-      fixture.repoRoot,
-    );
-    await runGit(
-      ["worktree", "remove", "--force", seedWorktree],
-      fixture.repoRoot,
-    );
+    await runGit(["update-ref", `refs/heads/${fixture.featureBranch}`, seedSha], fixture.repoRoot);
+    await runGit(["worktree", "remove", "--force", seedWorktree], fixture.repoRoot);
 
     let t1BuilderCwd = "";
     let t1SawFeatureFile = false;
@@ -844,21 +814,12 @@ describe("pato retry worktree reuse and recreation", () => {
             readFileSync(join(opts.cwd, "src", "feature-only.txt"), "utf-8") ===
               "already on feature branch\n";
           mkdirSync(join(opts.cwd, "src"), { recursive: true });
-          writeFileSync(
-            join(opts.cwd, "src", "manual.txt"),
-            "manual patch content\n",
-            "utf-8",
-          );
+          writeFileSync(join(opts.cwd, "src", "manual.txt"), "manual patch content\n", "utf-8");
         } else if (taskId === "t2") {
           t2SawRecreatedFile =
             existsSync(join(opts.cwd, "src", "manual.txt")) &&
-            readFileSync(join(opts.cwd, "src", "manual.txt"), "utf-8") ===
-              "manual patch content\n";
-          writeFileSync(
-            join(opts.cwd, "src", "dependent.txt"),
-            "dependent task output\n",
-            "utf-8",
-          );
+            readFileSync(join(opts.cwd, "src", "manual.txt"), "utf-8") === "manual patch content\n";
+          writeFileSync(join(opts.cwd, "src", "dependent.txt"), "dependent task output\n", "utf-8");
         } else {
           throw new Error(`Unexpected task ${taskId}`);
         }
@@ -875,17 +836,14 @@ describe("pato retry worktree reuse and recreation", () => {
     });
 
     const io = createIoCapture();
-    const code = await runCli(
-      ["retry", fixture.runId, "t1", "--foreground"],
-      {
-        cwd: fixture.outsideCwd,
-        globalConfigPath: fixture.globalConfigPath,
-        gatesConfigPath: fixture.gatesConfigPath,
-        adapters: retryAdapters,
-        stdout: io.stdout,
-        stderr: io.stderr,
-      },
-    );
+    const code = await runCli(["retry", fixture.runId, "t1", "--foreground"], {
+      cwd: fixture.outsideCwd,
+      globalConfigPath: fixture.globalConfigPath,
+      gatesConfigPath: fixture.gatesConfigPath,
+      adapters: retryAdapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
 
     expect(code).toBe(0);
     expect(io.getErr()).toBe("");
@@ -941,11 +899,7 @@ describe("pato retry --skip-review behavior", () => {
       if (role === "builder") {
         builderCalls++;
         mkdirSync(join(opts.cwd, "src"), { recursive: true });
-        writeFileSync(
-          join(opts.cwd, "src", "output.txt"),
-          `output for ${taskId}\n`,
-          "utf-8",
-        );
+        writeFileSync(join(opts.cwd, "src", "output.txt"), `output for ${taskId}\n`, "utf-8");
         return { rawOutput: "implemented", exitCode: 0, timedOut: false };
       }
       if (role === "reviewer") {
@@ -960,17 +914,14 @@ describe("pato retry --skip-review behavior", () => {
     });
 
     const io = createIoCapture();
-    const code = await runCli(
-      ["retry", fixture.runId, "t1", "--skip-review", "--foreground"],
-      {
-        cwd: fixture.outsideCwd,
-        globalConfigPath: fixture.globalConfigPath,
-        gatesConfigPath: fixture.gatesConfigPath,
-        adapters,
-        stdout: io.stdout,
-        stderr: io.stderr,
-      },
-    );
+    const code = await runCli(["retry", fixture.runId, "t1", "--skip-review", "--foreground"], {
+      cwd: fixture.outsideCwd,
+      globalConfigPath: fixture.globalConfigPath,
+      gatesConfigPath: fixture.gatesConfigPath,
+      adapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
 
     expect(code).toBe(0);
     expect(io.getErr()).toBe("");
@@ -1018,11 +969,7 @@ describe("pato retry --skip-review behavior", () => {
         builderCalls++;
         mkdirSync(join(opts.cwd, "src"), { recursive: true });
         // Deliberately do not create src/required.txt so verification gates fail.
-        writeFileSync(
-          join(opts.cwd, "src", "output.txt"),
-          `output for ${taskId}\n`,
-          "utf-8",
-        );
+        writeFileSync(join(opts.cwd, "src", "output.txt"), `output for ${taskId}\n`, "utf-8");
         return { rawOutput: "implemented", exitCode: 0, timedOut: false };
       }
       if (role === "investigator") {
@@ -1049,17 +996,14 @@ describe("pato retry --skip-review behavior", () => {
     });
 
     const io = createIoCapture();
-    const code = await runCli(
-      ["retry", fixture.runId, "t1", "--skip-review", "--foreground"],
-      {
-        cwd: fixture.outsideCwd,
-        globalConfigPath: fixture.globalConfigPath,
-        gatesConfigPath: fixture.gatesConfigPath,
-        adapters,
-        stdout: io.stdout,
-        stderr: io.stderr,
-      },
-    );
+    const code = await runCli(["retry", fixture.runId, "t1", "--skip-review", "--foreground"], {
+      cwd: fixture.outsideCwd,
+      globalConfigPath: fixture.globalConfigPath,
+      gatesConfigPath: fixture.gatesConfigPath,
+      adapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
 
     expect(code).toBe(0);
     expect(builderCalls).toBe(1);

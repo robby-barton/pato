@@ -14,29 +14,29 @@ import { isAbsolute, join, resolve } from "node:path";
 import { isPidAlive, runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
-  PiAdapter,
-  StructuredOutputError,
-  buildPiArgs,
-  createDefaultAdapterRegistry,
-  extractAssistantTextFromPiJsonl,
-  parseStructuredOutput,
   type AgentAdapter,
   type AgentRunOptions,
   type AgentRunResult,
+  buildPiArgs,
+  createDefaultAdapterRegistry,
+  extractAssistantTextFromPiJsonl,
+  PiAdapter,
+  parseStructuredOutput,
+  StructuredOutputError,
 } from "../src/engine/adapters/index.ts";
 import { runGit } from "../src/engine/git.ts";
 import { runPlanner } from "../src/engine/planner.ts";
 import {
-  Semaphore,
   createInitialState,
   readStateFile,
   runOrchestrator,
+  Semaphore,
   writeStateAtomic,
 } from "../src/engine/runner.ts";
 import {
   InvestigatorOutputSchema,
-  ReviewerOutputSchema,
   type PatoConfig,
+  ReviewerOutputSchema,
   type TasksFile,
   type ThinkingLevel,
 } from "../src/schemas.ts";
@@ -184,10 +184,7 @@ afterEach(() => {
 
 describe("parseStructuredOutput & AdapterRegistry", () => {
   test("extracts plain JSON, fenced ```json blocks, and prose-embedded JSON", () => {
-    const plain = parseStructuredOutput(
-      '{"approved": true, "issues": []}',
-      ReviewerOutputSchema,
-    );
+    const plain = parseStructuredOutput('{"approved": true, "issues": []}', ReviewerOutputSchema);
     expect(plain).toEqual({ approved: true, issues: [] });
 
     const fenced = parseStructuredOutput(
@@ -219,7 +216,8 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
   });
 
   test("repairs unrecognized escapes while preserving valid escapes in the same string", () => {
-    const output = 'Review: {"approved": false, "issues": ["see \\"\\`pato\\`\\" at \\u002Ftmp\\."]}';
+    const output =
+      'Review: {"approved": false, "issues": ["see \\"\\`pato\\`\\" at \\u002Ftmp\\."]}';
     expect(parseStructuredOutput(output, ReviewerOutputSchema)).toEqual({
       approved: false,
       issues: ['see "`pato`" at /tmp.'],
@@ -235,7 +233,8 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
     });
 
     // During repair: an invalid escape elsewhere must not break the `\\` pair.
-    const duringRepair = '{"approved": false, "issues": ["path: C:\\\\`name`", "use \\`pato\\` to start"]}';
+    const duringRepair =
+      '{"approved": false, "issues": ["path: C:\\\\`name`", "use \\`pato\\` to start"]}';
     expect(parseStructuredOutput(duringRepair, ReviewerOutputSchema)).toEqual({
       approved: false,
       issues: ["path: C:\\`name`", "use `pato` to start"],
@@ -249,15 +248,16 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
       '{"approved": false, "issues": ["\\u12\\34"]}', // Malformed Unicode escape.
     ];
     for (const output of malformed) {
-      expect(() => parseStructuredOutput(output, ReviewerOutputSchema))
-        .toThrow(/Failed to parse valid JSON from agent output/);
+      expect(() => parseStructuredOutput(output, ReviewerOutputSchema)).toThrow(
+        /Failed to parse valid JSON from agent output/,
+      );
     }
   });
 
   test("throws StructuredOutputError when JSON is missing or invalid for schema", () => {
-    expect(() =>
-      parseStructuredOutput("No json here at all", ReviewerOutputSchema),
-    ).toThrow(StructuredOutputError);
+    expect(() => parseStructuredOutput("No json here at all", ReviewerOutputSchema)).toThrow(
+      StructuredOutputError,
+    );
 
     expect(() =>
       parseStructuredOutput('{"action": "invalid_action"}', InvestigatorOutputSchema),
@@ -352,9 +352,7 @@ describe("PiAdapter", () => {
 
     const toolsIdx = args.indexOf("--tools");
     expect(toolsIdx).toBeGreaterThan(-1);
-    expect(args[toolsIdx + 1]).toBe(
-      "read,grep,mcp__linear__list_issues,mcp__github__get_pr",
-    );
+    expect(args[toolsIdx + 1]).toBe("read,grep,mcp__linear__list_issues,mcp__github__get_pr");
   });
 
   test("uses --tools with only mcpTools when built-in tools is empty", () => {
@@ -429,10 +427,7 @@ describe("PiAdapter", () => {
     const adapter = new PiAdapter({
       executable: "sh",
       hardKillGraceMs: 120,
-      buildArgs: () => [
-        "-c",
-        `trap '' TERM; printf '%s\\n' '${turnEvent}'; sleep 10`,
-      ],
+      buildArgs: () => ["-c", `trap '' TERM; printf '%s\\n' '${turnEvent}'; sleep 10`],
     });
 
     const startedAt = Date.now();
@@ -465,7 +460,10 @@ describe("PiAdapter", () => {
     });
     const msgEvent = JSON.stringify({
       type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text: '{"approved": true, "issues": []}' }] },
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: '{"approved": true, "issues": []}' }],
+      },
     });
 
     const adapter = new PiAdapter({
@@ -563,10 +561,7 @@ describe("PiAdapter", () => {
     const adapter = new PiAdapter({
       executable: "sh",
       hardKillGraceMs: 200,
-      buildArgs: () => [
-        "-c",
-        `sleep 10 & echo $! > ${JSON.stringify(grandchildPidPath)}; wait`,
-      ],
+      buildArgs: () => ["-c", `sleep 10 & echo $! > ${JSON.stringify(grandchildPidPath)}; wait`],
     });
 
     const controller = new AbortController();
@@ -595,9 +590,7 @@ describe("PiAdapter", () => {
       }
       await Bun.sleep(10);
     }
-    const grandchildPid = Number(
-      readFileSync(grandchildPidPath, "utf-8").trim(),
-    );
+    const grandchildPid = Number(readFileSync(grandchildPidPath, "utf-8").trim());
     expect(isPidAlive(grandchildPid)).toBe(true);
 
     controller.abort();
@@ -622,10 +615,7 @@ describe("PiAdapter", () => {
     const adapter = new PiAdapter({
       executable: "sh",
       hardKillGraceMs: 120,
-      buildArgs: () => [
-        "-c",
-        `trap '' TERM; echo ready > ${JSON.stringify(readyPath)}; sleep 10`,
-      ],
+      buildArgs: () => ["-c", `trap '' TERM; echo ready > ${JSON.stringify(readyPath)}; sleep 10`],
     });
 
     const controller = new AbortController();
@@ -755,9 +745,7 @@ describe("PiAdapter", () => {
       }),
     ].join("\n");
 
-    expect(extractAssistantTextFromPiJsonl(deltaStream)).toBe(
-      '{"approved": true, "issues": []}',
-    );
+    expect(extractAssistantTextFromPiJsonl(deltaStream)).toBe('{"approved": true, "issues": []}');
   });
 });
 
@@ -788,11 +776,7 @@ describe("per-role thinking level pass-through", () => {
     const dir = makeTempDir("pato-pi-thinking-");
     const argvFile = join(dir, "argv.txt");
     const fakePi = join(dir, "fake-pi.sh");
-    writeFileSync(
-      fakePi,
-      `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvFile}"\n`,
-      "utf-8",
-    );
+    writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvFile}"\n`, "utf-8");
     chmodSync(fakePi, 0o755);
 
     const adapter = new PiAdapter({ executable: fakePi });
@@ -1074,7 +1058,7 @@ describe("per-role thinking level pass-through", () => {
       // `defaults.harness` routes every role to the mock adapter registered below.
       writeFileSync(
         globalConfigPath,
-        ["defaults:", "  harness: mock", plannerRoleYaml].join("\n") + "\n",
+        ["defaults:", "  harness: mock", plannerRoleYaml, ""].join("\n"),
         "utf-8",
       );
 
@@ -2673,7 +2657,8 @@ describe("runOrchestrator integration", () => {
             readFileSync(join(opts.cwd, "manual-commit.txt"), "utf-8") === "existing commit\n";
           sawUncommittedPatchFile =
             existsSync(join(opts.cwd, "uncommitted-patch.txt")) &&
-            readFileSync(join(opts.cwd, "uncommitted-patch.txt"), "utf-8") === "uncommitted patch\n";
+            readFileSync(join(opts.cwd, "uncommitted-patch.txt"), "utf-8") ===
+              "uncommitted patch\n";
           writeFileSync(join(opts.cwd, "builder.txt"), "builder change\n", "utf-8");
           return { rawOutput: "implemented", exitCode: 0, timedOut: false };
         }
@@ -2723,7 +2708,10 @@ describe("runOrchestrator integration", () => {
 
     // Worktree and temporary runner-owned merge ref are cleaned up
     expect(existsSync(wtPath)).toBe(false);
-    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/pato/${runId}/t1`], repoRoot);
+    const refCheck = await runGit(
+      ["show-ref", "--verify", "--quiet", `refs/pato/${runId}/t1`],
+      repoRoot,
+    );
     expect(refCheck.exitCode).not.toBe(0);
   });
 
@@ -2849,7 +2837,10 @@ describe("runOrchestrator integration", () => {
 
     // Worktree and temporary merge ref are cleaned up
     expect(existsSync(wtPath)).toBe(false);
-    const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/pato/${runId}/t1`], repoRoot);
+    const refCheck = await runGit(
+      ["show-ref", "--verify", "--quiet", `refs/pato/${runId}/t1`],
+      repoRoot,
+    );
     expect(refCheck.exitCode).not.toBe(0);
   });
 
@@ -3065,11 +3056,10 @@ describe("runOrchestrator integration", () => {
     writeRunFiles(runDir, tasksFile);
 
     let capturedReviewerPrompt = "";
-    const bigContent =
-      Array.from(
-        { length: 2_500 },
-        (_, i) => `export const entry_${i} = "${"v".repeat(50)}";`,
-      ).join("\n") + "\n";
+    const bigContent = Array.from(
+      { length: 2_500 },
+      (_, i) => `export const entry_${i} = "${"v".repeat(50)}";\n`,
+    ).join("");
     expect(bigContent.length).toBeGreaterThan(150_000);
 
     const adapters = new AdapterRegistry([

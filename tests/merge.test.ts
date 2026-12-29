@@ -47,7 +47,10 @@ function createIoCapture() {
   };
 }
 
-function git(repoRoot: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+function git(
+  repoRoot: string,
+  args: string[],
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return runGit(args, repoRoot);
 }
 
@@ -171,7 +174,9 @@ async function merge(
   return { code, out: io.getOut(), err: io.getErr() };
 }
 
-async function createConflictRepo(featureBranch: string): Promise<{ repoRoot: string; baseHead: string }> {
+async function createConflictRepo(
+  featureBranch: string,
+): Promise<{ repoRoot: string; baseHead: string }> {
   const repoRoot = await initRepo();
   writeFileSync(join(repoRoot, "shared.txt"), "base\n", "utf-8");
   await git(repoRoot, ["add", "-A"]);
@@ -319,7 +324,10 @@ describe("pato merge", () => {
         stderr: listJsonIo.stderr,
       }),
     ).toBe(0);
-    const listPayload = JSON.parse(listJsonIo.getOut()) as Array<{ run_id: string; status: string }>;
+    const listPayload = JSON.parse(listJsonIo.getOut()) as Array<{
+      run_id: string;
+      status: string;
+    }>;
     expect(listPayload.find((r) => r.run_id === runId)?.status).toBe("completed");
 
     const rawState = JSON.parse(readFileSync(statePath, "utf-8")) as {
@@ -334,7 +342,12 @@ describe("pato merge", () => {
     const repoRoot = await initRepo();
     const runId = "20261228-100100-merge-squash";
     const featureBranch = `feat/${runId}`;
-    await addFeatureCommits(repoRoot, featureBranch, { "one.txt": "one\n" }, "first feature commit");
+    await addFeatureCommits(
+      repoRoot,
+      featureBranch,
+      { "one.txt": "one\n" },
+      "first feature commit",
+    );
     // second commit on feature branch
     await git(repoRoot, ["checkout", featureBranch]);
     writeFileSync(join(repoRoot, "two.txt"), "two\n", "utf-8");
@@ -597,7 +610,9 @@ describe("pato merge", () => {
     expect(result.code).toBe(0);
     expect(result.out).toContain(`Merged run "${runId}"`);
     expect(await branchExists(repoRoot, featureBranch)).toBe(false);
-    expect((await git(repoRoot, ["log", "-1", "--pretty=%P"])).stdout.trim().split(/\s+/).length).toBe(2);
+    expect(
+      (await git(repoRoot, ["log", "-1", "--pretty=%P"])).stdout.trim().split(/\s+/).length,
+    ).toBe(2);
 
     const state = readStateFile(statePath);
     expect(state.merged_at).not.toBeNull();
@@ -619,9 +634,7 @@ describe("pato merge", () => {
 
     const mainHeadBefore = await getHeadSha(mainRepo);
     const releaseHeadBefore = await getHeadSha(linkedReal);
-    const featureHeadBefore = (
-      await git(mainRepo, ["rev-parse", featureBranch])
-    ).stdout.trim();
+    const featureHeadBefore = (await git(mainRepo, ["rev-parse", featureBranch])).stdout.trim();
 
     const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
@@ -696,9 +709,9 @@ describe("pato merge", () => {
     expect(await getHeadSha(mainRepo)).toBe(mainHeadBefore);
     expect(await getHeadSha(linkedReal)).toBe(releaseHeadBefore);
     expect(await branchExists(mainRepo, featureBranch)).toBe(true);
-    expect(
-      (await git(mainRepo, ["rev-parse", featureBranch])).stdout.trim(),
-    ).toBe(featureHeadBefore);
+    expect((await git(mainRepo, ["rev-parse", featureBranch])).stdout.trim()).toBe(
+      featureHeadBefore,
+    );
     expect((await git(mainRepo, ["status", "--porcelain"])).stdout.trim()).toBe("");
     expect((await git(linkedReal, ["status", "--porcelain"])).stdout.trim()).toBe("");
 

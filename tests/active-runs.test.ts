@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -97,13 +97,11 @@ describe("readRunGoal", () => {
   });
 
   test("uses the first non-empty line, stripping heading markers and collapsing whitespace", () => {
-    expect(readRunGoal(runDirWithSpec("\n\n##   Add   the   thing\n\nbody"))).toBe(
-      "Add the thing",
-    );
+    expect(readRunGoal(runDirWithSpec("\n\n##   Add   the   thing\n\nbody"))).toBe("Add the thing");
   });
 
   test("truncates to at most maxLength characters with '...'", () => {
-    const goal = readRunGoal(runDirWithSpec("# " + "word ".repeat(30)), 20);
+    const goal = readRunGoal(runDirWithSpec(`# ${"word ".repeat(30)}`), 20);
     expect(goal.length).toBeLessThanOrEqual(20);
     expect(goal.endsWith("...")).toBe(true);
   });
@@ -158,7 +156,10 @@ describe("formatActiveRunsDashboard", () => {
   test("uses the 7-char short IDs from shortIds, then entry.short_id", () => {
     const shortIds = new Map([[entries[0]!.run_id, "aaaaaaa"]]);
     const output = formatActiveRunsDashboard(
-      [{ ...entries[0]!, short_id: "zzzzzzz" }, { ...entries[1]!, short_id: "bbbbbbb" }],
+      [
+        { ...entries[0]!, short_id: "zzzzzzz" },
+        { ...entries[1]!, short_id: "bbbbbbb" },
+      ],
       { shortIds, timeZone: "UTC" },
     );
     expect(output).toContain("aaaaaaa");

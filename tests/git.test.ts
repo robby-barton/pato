@@ -15,8 +15,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  GitError,
-  MergeLock,
   branchExists,
   checkMergePreflight,
   cleanupRunRefs,
@@ -25,17 +23,19 @@ import {
   createWorktree,
   deleteTaskReviewRefs,
   ensureFeatureBranch,
+  GitError,
   getChangedFiles,
   getCommitDiffSummary,
+  getCurrentBranch,
   getDeltaDiff,
   getDiff,
+  getHeadSha,
+  getRepoRoot,
   getTaskMergeRefName,
   getTaskReviewRefName,
   isGitRefAvailable,
-  getCurrentBranch,
-  getHeadSha,
-  getRepoRoot,
   isWorkingTreeClean,
+  MergeLock,
   mergeFeatureBranch,
   mergeWorktree,
   removeWorktree,
@@ -91,10 +91,9 @@ describe("getCommitDiffSummary", () => {
 
   test("truncates a large patch while preserving the diffstat", async () => {
     const { repoRoot } = await initTempRepo();
-    const content = `${Array.from(
-      { length: 1000 },
-      (_, i) => `line ${i} ${"x".repeat(20)}`,
-    ).join("\n")}\n`;
+    const content = `${Array.from({ length: 1000 }, (_, i) => `line ${i} ${"x".repeat(20)}`).join(
+      "\n",
+    )}\n`;
     await commitFile(repoRoot, "big.txt", content, "add big file");
     const sha = await getHeadSha(repoRoot);
 
@@ -113,17 +112,13 @@ describe("getCommitDiffSummary", () => {
 
   test("reserves room for the complete truncation marker when little patch space remains", async () => {
     const { repoRoot } = await initTempRepo();
-    const content = `${Array.from(
-      { length: 400 },
-      (_, i) => `line ${i} ${"y".repeat(20)}`,
-    ).join("\n")}\n`;
+    const content = `${Array.from({ length: 400 }, (_, i) => `line ${i} ${"y".repeat(20)}`).join(
+      "\n",
+    )}\n`;
     await commitFile(repoRoot, "medium.txt", content, "add medium file");
     const sha = await getHeadSha(repoRoot);
 
-    const statRes = await runGit(
-      ["show", "--stat", "--format=", "--no-color", sha],
-      repoRoot,
-    );
+    const statRes = await runGit(["show", "--stat", "--format=", "--no-color", sha], repoRoot);
     const statLength = statRes.stdout.trimEnd().length;
     // Enough room for the full diffstat plus only a handful of patch characters.
     const maxChars = statLength + 1 + 5;
@@ -140,10 +135,9 @@ describe("getCommitDiffSummary", () => {
 
   test("bounds output without a partial marker when maxChars is smaller than the marker", async () => {
     const { repoRoot } = await initTempRepo();
-    const content = `${Array.from(
-      { length: 100 },
-      (_, i) => `line ${i} ${"z".repeat(20)}`,
-    ).join("\n")}\n`;
+    const content = `${Array.from({ length: 100 }, (_, i) => `line ${i} ${"z".repeat(20)}`).join(
+      "\n",
+    )}\n`;
     await commitFile(repoRoot, "tiny.txt", content, "add tiny file");
     const sha = await getHeadSha(repoRoot);
 
@@ -201,9 +195,7 @@ describe("ensureFeatureBranch", () => {
 
   test("throws BRANCH_NOT_FOUND when base branch does not exist", async () => {
     const { repoRoot } = await initTempRepo();
-    await expect(
-      ensureFeatureBranch(repoRoot, "feat/run-1", "nonexistent"),
-    ).rejects.toMatchObject({
+    await expect(ensureFeatureBranch(repoRoot, "feat/run-1", "nonexistent")).rejects.toMatchObject({
       name: "GitError",
       code: "BRANCH_NOT_FOUND",
     });
@@ -728,20 +720,12 @@ describe("cleanupRunRefs", () => {
     expect(await branchExists(repoRoot, "pato/other-run/t1")).toBe(true);
 
     const runRefs = await runGit(
-      [
-        "for-each-ref",
-        "--format=%(refname)",
-        `refs/pato/${runId}`,
-        `refs/heads/pato/${runId}`,
-      ],
+      ["for-each-ref", "--format=%(refname)", `refs/pato/${runId}`, `refs/heads/pato/${runId}`],
       repoRoot,
     );
     expect(runRefs.stdout.trim()).toBe("");
 
-    const otherRef = await runGit(
-      ["show-ref", "--verify", "refs/pato/other-run/t1"],
-      repoRoot,
-    );
+    const otherRef = await runGit(["show-ref", "--verify", "refs/pato/other-run/t1"], repoRoot);
     expect(otherRef.exitCode).toBe(0);
 
     const worktreeList = await runGit(["worktree", "list", "--porcelain"], repoRoot);
@@ -788,10 +772,7 @@ describe("cleanupRunRefs", () => {
       taskId: "t1",
       featureBranch,
     });
-    await runGit(
-      ["worktree", "lock", "--reason", "cleanup test", wt.path],
-      repoRoot,
-    );
+    await runGit(["worktree", "lock", "--reason", "cleanup test", wt.path], repoRoot);
     const canonicalWtPath = realpathSync(wt.path);
 
     const result = await cleanupRunRefs(repoRoot, runId);
@@ -830,10 +811,7 @@ describe("cleanupRunRefs", () => {
     expect(existsSync(repoRoot)).toBe(true);
     expect(await branchExists(repoRoot, wt1.branch)).toBe(false);
     expect(await branchExists(repoRoot, wt2.branch)).toBe(false);
-    const otherRef = await runGit(
-      ["show-ref", "--verify", `refs/pato/${runId}/t1`],
-      repoRoot,
-    );
+    const otherRef = await runGit(["show-ref", "--verify", `refs/pato/${runId}/t1`], repoRoot);
     expect(otherRef.exitCode).not.toBe(0);
   });
 
@@ -849,10 +827,7 @@ describe("cleanupRunRefs", () => {
     const result = await cleanupRunRefs(repoRoot, runId);
     expect(result).toEqual({ removedWorktrees: 0, deletedRefs: 1 });
     expect(await branchExists(repoRoot, "unrelated-target")).toBe(true);
-    const symRes = await runGit(
-      ["symbolic-ref", "-q", `refs/pato/${runId}/sym`],
-      repoRoot,
-    );
+    const symRes = await runGit(["symbolic-ref", "-q", `refs/pato/${runId}/sym`], repoRoot);
     expect(symRes.exitCode).not.toBe(0);
   });
 });
@@ -1215,11 +1190,7 @@ describe("mergeFeatureBranch", () => {
     const hooksDir = join(repoRoot, ".git", "hooks");
     mkdirSync(hooksDir, { recursive: true });
     const hookPath = join(hooksDir, "pre-commit");
-    writeFileSync(
-      hookPath,
-      "#!/bin/sh\necho hook-output > hook-output.tmp\nexit 1\n",
-      "utf-8",
-    );
+    writeFileSync(hookPath, "#!/bin/sh\necho hook-output > hook-output.tmp\nexit 1\n", "utf-8");
     chmodSync(hookPath, 0o755);
 
     let caught: unknown;
@@ -1503,9 +1474,7 @@ describe("createReviewSnapshot", () => {
     await runGit(["init", "nested"], repoRoot);
     const indexesBefore = listTempIndexes();
 
-    await expect(createReviewSnapshot({ worktreePath: repoRoot })).rejects.toBeInstanceOf(
-      GitError,
-    );
+    await expect(createReviewSnapshot({ worktreePath: repoRoot })).rejects.toBeInstanceOf(GitError);
     expect(listTempIndexes()).toEqual(indexesBefore);
   });
 });

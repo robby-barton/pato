@@ -1,5 +1,5 @@
 import type { E2eGatesState, RepoTarget, StateFile, TasksFile } from "../schemas.ts";
-import { runGit, type CommandResult } from "./git.ts";
+import { type CommandResult, runGit } from "./git.ts";
 import { writeStateAtomic } from "./runner.ts";
 
 // ============================================================================
@@ -35,7 +35,7 @@ async function runGhCommand(args: string[], cwd: string): Promise<CommandResult>
     return { exitCode: GH_NOT_FOUND_EXIT_CODE, stdout: "", stderr: GH_NOT_FOUND_MESSAGE };
   }
 
-  let proc;
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     // Pass env explicitly: without it Bun resolves "gh" against the PATH captured at startup,
     // not the live PATH that findGhBinary() just checked.
@@ -256,9 +256,7 @@ export function buildPrBody(options: BuildPrBodyOptions): string {
 
   lines.push("", "## Goal", "", goal);
 
-  const repoTasks = (tasksFile?.tasks ?? []).filter(
-    (task) => (task.repo ?? "default") === alias,
-  );
+  const repoTasks = (tasksFile?.tasks ?? []).filter((task) => (task.repo ?? "default") === alias);
   lines.push("", "## Tasks", "");
   if (repoTasks.length === 0) {
     lines.push("No tasks target this repository.");
@@ -381,11 +379,7 @@ export function appendRelatedPrsSection(
 
   const markers = findRelatedPrsMarkers(lines);
   if (markers !== null) {
-    return [
-      ...lines.slice(0, markers.start),
-      ...block,
-      ...lines.slice(markers.end + 1),
-    ].join("\n");
+    return [...lines.slice(0, markers.start), ...block, ...lines.slice(markers.end + 1)].join("\n");
   }
 
   const heading = lines.findIndex((line) => RELATED_PRS_HEADING_LINE.test(line));
@@ -466,7 +460,10 @@ export function parseGitHubRepoSlug(remoteUrl: string): string | null {
     return null;
   }
 
-  const segments = path.replace(/\/+$/, "").replace(/\.git$/, "").split("/");
+  const segments = path
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "")
+    .split("/");
   if (segments.length !== 2 || segments.some((segment) => segment.length === 0)) {
     return null;
   }
@@ -696,10 +693,7 @@ async function openPrForRepo(
     };
   }
 
-  const pushRes = await runner.runGit(
-    ["push", "-u", plan.remote, plan.featureBranch],
-    plan.path,
-  );
+  const pushRes = await runner.runGit(["push", "-u", plan.remote, plan.featureBranch], plan.path);
   if (pushRes.exitCode !== 0) {
     return {
       ...outcome,
@@ -838,7 +832,7 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
   const succeeded = outcomes.filter((outcome) => outcome.url !== null);
 
   const prUrls = { ...recordedUrls, ...newUrls };
-  const prUrl = prUrls["default"] ?? succeeded[0]?.url ?? state.pr_url ?? null;
+  const prUrl = prUrls.default ?? succeeded[0]?.url ?? state.pr_url ?? null;
   let prCreatedAt = state.pr_created_at ?? null;
 
   if (succeeded.length > 0) {
@@ -851,9 +845,7 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
         pr_created_at: prCreatedAt,
       });
     } catch (error) {
-      const recorded = succeeded
-        .map((outcome) => `${outcome.alias} (${outcome.url})`)
-        .join(", ");
+      const recorded = succeeded.map((outcome) => `${outcome.alias} (${outcome.url})`).join(", ");
       throw new Error(
         `Pull requests were opened for run "${runId}": ${recorded}, but state.json could not be updated at ${statePath}: ${errorMessage(error)}. Record these URLs manually.`,
       );

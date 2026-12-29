@@ -66,10 +66,7 @@ export function validateDag(tasks: Task[]): void {
         );
       }
       if (depId === task.id) {
-        throw new DagError(
-          "CYCLE_DETECTED",
-          `Cycle detected: task "${task.id}" depends on itself`,
-        );
+        throw new DagError("CYCLE_DETECTED", `Cycle detected: task "${task.id}" depends on itself`);
       }
     }
   }
@@ -112,9 +109,7 @@ export function validateDag(tasks: Task[]): void {
   }
 
   if (visited !== tasks.length) {
-    const cyclicIds = tasks
-      .filter((t) => (inDegree.get(t.id) ?? 0) > 0)
-      .map((t) => t.id);
+    const cyclicIds = tasks.filter((t) => (inDegree.get(t.id) ?? 0) > 0).map((t) => t.id);
     throw new DagError(
       "CYCLE_DETECTED",
       `Cycle detected in task dependencies involving: ${cyclicIds.join(", ")}`,
@@ -311,10 +306,7 @@ export function getDownstreamTaskIds(tasks: Task[], taskId: string): string[] {
 /**
  * Renders a human-readable `plan.md` summary from a validated `TasksFile` and prepared DAG.
  */
-export function renderPlanMarkdown(
-  tasksFile: TasksFile,
-  prepared: PreparedDag,
-): string {
+export function renderPlanMarkdown(tasksFile: TasksFile, prepared: PreparedDag): string {
   const repoEntries = Object.entries(tasksFile.repos ?? {});
   const isMultiRepo = repoEntries.length > 1;
   const lines: string[] = [
@@ -354,13 +346,8 @@ export function renderPlanMarkdown(
     lines.push(`## Wave ${i + 1}`, "");
     for (const task of wave) {
       const deps =
-        task.depends_on.length > 0
-          ? task.depends_on.map((d) => `\`${d}\``).join(", ")
-          : "none";
-      const files =
-        task.files.length > 0
-          ? task.files.map((f) => `\`${f}\``).join(", ")
-          : "none";
+        task.depends_on.length > 0 ? task.depends_on.map((d) => `\`${d}\``).join(", ") : "none";
+      const files = task.files.length > 0 ? task.files.map((f) => `\`${f}\``).join(", ") : "none";
       lines.push(`### ${task.id}: ${task.title}`);
       lines.push(`- **Depends on:** ${deps}`);
       if (isMultiRepo) {
@@ -377,5 +364,5 @@ export function renderPlanMarkdown(
     }
   }
 
-  return lines.join("\n").trimEnd() + "\n";
+  return `${lines.join("\n").trimEnd()}\n`;
 }

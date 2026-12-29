@@ -179,12 +179,13 @@ export const TasksFileBaseSchema = z.object({
 });
 
 export const TasksFileSchema = TasksFileBaseSchema.superRefine((data, ctx) => {
-  if (data.repos === undefined) {
+  const { repos } = data;
+  if (repos === undefined) {
     return;
   }
   data.tasks.forEach((task, index) => {
-    if (!Object.prototype.hasOwnProperty.call(data.repos, task.repo)) {
-      const available = Object.keys(data.repos ?? {}).join(", ");
+    if (!Object.hasOwn(repos, task.repo)) {
+      const available = Object.keys(repos).join(", ");
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["tasks", index, "repo"],
@@ -222,13 +223,7 @@ export const RunStageSchema = z.enum([
   "done",
 ]);
 
-export const E2eGateStatusSchema = z.enum([
-  "pending",
-  "running",
-  "passed",
-  "failed",
-  "skipped",
-]);
+export const E2eGateStatusSchema = z.enum(["pending", "running", "passed", "failed", "skipped"]);
 
 export const E2eGateResultSchema = z.object({
   repo: z.string().min(1).optional(),

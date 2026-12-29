@@ -513,7 +513,12 @@ describe("pato logs: <run-id> short-hash matching", () => {
     freshRunsRoot();
     const [runA, runB] = findFourCharCollision();
     writeRun({ runId: runA, status: "completed", logs: { "daemon.log": "A\n" } });
-    writeRun({ runId: runB, status: "running", tasks: { t1: "running" }, logs: { "daemon.log": "B\n" } });
+    writeRun({
+      runId: runB,
+      status: "running",
+      tasks: { t1: "running" },
+      logs: { "daemon.log": "B\n" },
+    });
     const prefix = computeRunHash(runA).slice(0, 4);
 
     const result = await runLogs([prefix]);
@@ -901,7 +906,12 @@ describe("pato logs: JSONL pretty-printing, --verbose, and --raw", () => {
     freshRunsRoot();
     const runId = "20261228-120504-agent-raw";
     const content = jsonl(...AGENT_EVENTS);
-    writeRun({ runId, status: "completed", tasks: { t1: "merged" }, logs: { "t1.builder.1.jsonl": content } });
+    writeRun({
+      runId,
+      status: "completed",
+      tasks: { t1: "merged" },
+      logs: { "t1.builder.1.jsonl": content },
+    });
 
     const result = await runLogs([runId, "--raw", "-r", "builder"], { isTTY: true, env: {} });
 
@@ -947,7 +957,10 @@ describe("pato logs: JSONL pretty-printing, --verbose, and --raw", () => {
       runId,
       status: "completed",
       tasks: { t1: "merged" },
-      logs: { "planner.jsonl": jsonl(assistantEnd("PLANNER_MARK", T0)), "t1.builder.1.jsonl": builder },
+      logs: {
+        "planner.jsonl": jsonl(assistantEnd("PLANNER_MARK", T0)),
+        "t1.builder.1.jsonl": builder,
+      },
     });
 
     const result = await runLogs([runId, "--raw", "-r", "builder"]);
@@ -964,7 +977,8 @@ describe("pato logs: plain-text .log passthrough", () => {
   test("daemon.log is printed verbatim under its header", async () => {
     freshRunsRoot();
     const runId = "20261228-120600-daemon-text";
-    const content = "2026-12-28 12:00:00 starting run {not: json}\nDaemon finished with status: completed\n";
+    const content =
+      "2026-12-28 12:00:00 starting run {not: json}\nDaemon finished with status: completed\n";
     writeRun({ runId, status: "completed", logs: { "daemon.log": content } });
 
     const result = await runLogs([runId, "--daemon"]);
@@ -1029,7 +1043,12 @@ describe("pato logs: resilience to empty, missing, and malformed logs", () => {
   test("an empty log prints its header with no body and exits 0", async () => {
     freshRunsRoot();
     const runId = "20261228-120700-empty-builder";
-    writeRun({ runId, status: "running", tasks: { t1: "running" }, logs: { "t1.builder.1.jsonl": "" } });
+    writeRun({
+      runId,
+      status: "running",
+      tasks: { t1: "running" },
+      logs: { "t1.builder.1.jsonl": "" },
+    });
 
     const result = await runLogs([runId]);
 
@@ -1062,7 +1081,10 @@ describe("pato logs: resilience to empty, missing, and malformed logs", () => {
 
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
-    expect(headersIn(result.out)).toEqual(["=== planner [no model response] ===", "=== daemon ==="]);
+    expect(headersIn(result.out)).toEqual([
+      "=== planner [no model response] ===",
+      "=== daemon ===",
+    ]);
   });
 
   test("a run with no logs/ directory exits 0 with a clear message", async () => {
@@ -1109,14 +1131,21 @@ describe("pato logs: resilience to empty, missing, and malformed logs", () => {
       JSON.stringify(assistantEnd("GOOD_AFTER", T0)),
       "",
     ].join("\n");
-    writeRun({ runId, status: "completed", tasks: { t1: "merged" }, logs: { "t1.builder.1.jsonl": content } });
+    writeRun({
+      runId,
+      status: "completed",
+      tasks: { t1: "merged" },
+      logs: { "t1.builder.1.jsonl": content },
+    });
 
     const result = await runLogs([runId, "-r", "builder"]);
 
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
     expect(result.out).toContain("assistant: GOOD_BEFORE");
-    expect(result.out).toContain('{"type":"message_end","message":{"role":"assistant","content":[{"type":"te');
+    expect(result.out).toContain(
+      '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te',
+    );
     expect(result.out).toContain("not json at all");
     expect(result.out).toContain("[1,2,3]");
     expect(result.out).toContain("assistant: GOOD_AFTER");
@@ -1126,7 +1155,8 @@ describe("pato logs: resilience to empty, missing, and malformed logs", () => {
     freshRunsRoot();
     const runId = "20261228-120706-partial-tail";
     const complete = JSON.stringify(assistantEnd("COMPLETE_LINE", T0));
-    const partial = '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"PART';
+    const partial =
+      '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"PART';
     writeRun({
       runId,
       status: "running",
@@ -1200,7 +1230,9 @@ describe("pato logs: --list and -l", () => {
     expect(lines[0]).toMatch(/^ROLE\s+TASK\s+FORMAT\s+SIZE\s+MODIFIED\s+PATH$/);
     expect(lines).toHaveLength(4);
 
-    const builderLine = lines.find((line) => line.includes(logPath(LIST_RUN, "t1.builder.1.jsonl")));
+    const builderLine = lines.find((line) =>
+      line.includes(logPath(LIST_RUN, "t1.builder.1.jsonl")),
+    );
     expect(builderLine).toBeDefined();
     expect(builderLine).toMatch(/^builder\s+t1\s+jsonl\s+2\.0 KB\s+/);
     expect(builderLine).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
@@ -1444,7 +1476,12 @@ describe("pato logs: --tail / -n", () => {
     freshRunsRoot();
     const runId = "20261228-121004-tail-raw";
     const lines = ['{"type":"a"}', '{"type":"b"}', '{"type":"c"}', '{"type":"d"}'];
-    writeRun({ runId, status: "completed", tasks: { t1: "merged" }, logs: { "t1.builder.1.jsonl": `${lines.join("\n")}\n` } });
+    writeRun({
+      runId,
+      status: "completed",
+      tasks: { t1: "merged" },
+      logs: { "t1.builder.1.jsonl": `${lines.join("\n")}\n` },
+    });
 
     const result = await runLogs([runId, "--raw", "-n", "2"]);
 
@@ -1568,7 +1605,10 @@ describe("pato logs: --follow", () => {
     writeRun({ runId, status: "running", tasks: { t1: "running" }, logs: { [logFile]: "" } });
 
     const follow = startFollow([runId, "-f"]);
-    appendFileSync(logPath(runId, logFile), '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"SPLIT_');
+    appendFileSync(
+      logPath(runId, logFile),
+      '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"SPLIT_',
+    );
     await sleep(80);
     expect(follow.output()).not.toContain("SPLIT_");
 
@@ -1796,7 +1836,9 @@ describe("pato logs: --follow", () => {
       },
     });
 
-    const result = await runLogs([runId, "-f", "-n", "1"], { followPollIntervalMs: FOLLOW_POLL_MS });
+    const result = await runLogs([runId, "-f", "-n", "1"], {
+      followPollIntervalMs: FOLLOW_POLL_MS,
+    });
 
     expect(result.out).toContain("assistant: NEWEST");
     expect(result.out).not.toContain("OLD_TWO");
@@ -2150,7 +2192,12 @@ describe("pato logs: argument and error handling", () => {
     freshRunsRoot();
     const runId = "20261228-121302-read-only";
     const content = jsonl(assistantEnd("UNCHANGED", T0));
-    writeRun({ runId, status: "completed", tasks: { t1: "merged" }, logs: { "t1.builder.1.jsonl": content } });
+    writeRun({
+      runId,
+      status: "completed",
+      tasks: { t1: "merged" },
+      logs: { "t1.builder.1.jsonl": content },
+    });
 
     await runLogs([runId]);
     await runLogs([runId, "--raw"]);

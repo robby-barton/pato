@@ -132,10 +132,7 @@ function splitLogFilename(filename: string): SplitFilename | null {
 
 const PLANNER_ATTEMPT_RE = /^planner\.(\d+)$/i;
 const GATE_ATTEMPT_RE = /^gate\.(\d+)$/i;
-const TASK_ROLE_ATTEMPT_RE = new RegExp(
-  `^(.+)\\.(${TASK_STAGE_ROLES.join("|")})\\.(\\d+)$`,
-  "i",
-);
+const TASK_ROLE_ATTEMPT_RE = new RegExp(`^(.+)\\.(${TASK_STAGE_ROLES.join("|")})\\.(\\d+)$`, "i");
 const TASK_ROLE_RE = new RegExp(`^(.+)\\.(${TASK_STAGE_ROLES.join("|")})$`, "i");
 
 const PLANNER_NAMES: ReadonlySet<string> = new Set(["plan", "planner"]);

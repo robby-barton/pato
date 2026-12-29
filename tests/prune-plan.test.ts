@@ -22,13 +22,13 @@ import {
   classifyRunForPrune,
   makeBranchKey,
   measureDirectoryBytes,
-  parseDurationMs,
-  parseKeepCount,
   type PruneOptions,
   type PrunePlan,
+  parseDurationMs,
+  parseKeepCount,
 } from "../src/engine/prune-plan.ts";
 import { formatShortIds } from "../src/engine/run-id.ts";
-import { StateFileSchema, type RunStatus, type StateFile } from "../src/schemas.ts";
+import { type RunStatus, type StateFile, StateFileSchema } from "../src/schemas.ts";
 
 const NOW = new Date("2026-06-30T12:00:00.000Z");
 const DAY = 86_400_000;
@@ -188,12 +188,21 @@ describe("parseDurationMs", () => {
     expect(parseDurationMs("4W")).toBe(28 * DAY);
   });
 
-  test.each(["0d", "-1h", "1.5d", "7", "7x", "", "d", "7 d", "1h30m", "99999999999999999999s", "9999999999999w"])(
-    "rejects %p",
-    (raw) => {
-      expect(() => parseDurationMs(raw)).toThrow(/Invalid duration/);
-    },
-  );
+  test.each([
+    "0d",
+    "-1h",
+    "1.5d",
+    "7",
+    "7x",
+    "",
+    "d",
+    "7 d",
+    "1h30m",
+    "99999999999999999999s",
+    "9999999999999w",
+  ])("rejects %p", (raw) => {
+    expect(() => parseDurationMs(raw)).toThrow(/Invalid duration/);
+  });
 });
 
 describe("parseKeepCount", () => {
@@ -218,9 +227,7 @@ describe("path and size helpers", () => {
     symlinkSync(join(base, "real"), join(base, "link"));
     expect(canonicalizePath(join(base, "link"))).toBe(join(base, "real"));
     expect(canonicalizePath(join(base, "missing"))).toBe(join(base, "missing"));
-    expect(makeBranchKey(join(base, "link"), "pato/r/t1")).toBe(
-      `${join(base, "real")}\0pato/r/t1`,
-    );
+    expect(makeBranchKey(join(base, "link"), "pato/r/t1")).toBe(`${join(base, "real")}\0pato/r/t1`);
   });
 
   test("measureDirectoryBytes sums recursively without following symlinks", () => {
@@ -365,9 +372,11 @@ describe("buildPrunePlan --older-than and --keep", () => {
 
     const result = await plan({ olderThanMs: 7 * DAY });
 
-    expect(
-      Object.fromEntries(result.runs.map((run) => [run.runId, run.referenceTimeMs])),
-    ).toEqual({ "merged-old": at(10), "updated-old": at(12), "started-old": at(14) });
+    expect(Object.fromEntries(result.runs.map((run) => [run.runId, run.referenceTimeMs]))).toEqual({
+      "merged-old": at(10),
+      "updated-old": at(12),
+      "started-old": at(14),
+    });
   });
 
   test("falls back to the run directory mtime without a parseable timestamp", async () => {
@@ -464,7 +473,9 @@ describe("buildPrunePlan git resources", () => {
       { repoRoot: repo, ref: "refs/pato/r1/t1", runId: "r1", isOrphan: false },
     ]);
     expect(result.plannedWorktreePaths).toEqual(new Set([byBranch, byRecord]));
-    expect(result.plannedBranchKeys.has(makeBranchKey(join(repo, ".git"), "pato/r1/t1"))).toBe(true);
+    expect(result.plannedBranchKeys.has(makeBranchKey(join(repo, ".git"), "pato/r1/t1"))).toBe(
+      true,
+    );
 
     expect(run?.bytes).toBe(measureDirectoryBytes(runDir));
     const worktreeBytes = measureDirectoryBytes(byBranch) + measureDirectoryBytes(byRecord);
@@ -646,13 +657,18 @@ describe("buildPrunePlan git resources", () => {
       const failing = await addWorktree(repo, join(parent, "nested"), "pato/b/t1");
       const other = await addWorktree(repo, join(worktrees, "c-t1"), "pato/c/t1");
       // The ancestor is planned first, so it must be re-checked after the failure.
-      for (const [id, ageDays] of [["a", 1], ["b", 2], ["c", 3]] as const) {
+      for (const [id, ageDays] of [
+        ["a", 1],
+        ["b", 2],
+        ["c", 3],
+      ] as const) {
         writeRun(id, { status: "aborted", repoRoot: repo, ageDays });
       }
 
       // Let the read made while walking `parent` succeed, then fail measuring `failing`.
       const target = join(failing, suffix);
-      const original = fs[method] as (...args: unknown[]) => unknown;
+      const originals = { readdirSync: fs.readdirSync, lstatSync: fs.lstatSync };
+      const original = originals[method] as (...args: unknown[]) => unknown;
       let reads = 0;
       const spy = spyOn(fs, method).mockImplementation(((...args: unknown[]) => {
         if (args[0] === target && ++reads === 2) {
@@ -676,9 +692,7 @@ describe("buildPrunePlan git resources", () => {
       expect(branchNames(result)).toEqual(["pato/c/t1"]);
       expect(result.warnings).toHaveLength(2);
       expect(result.warnings.some((w) => w.includes(failing) && w.includes(code))).toBe(true);
-      expect(
-        result.warnings.some((w) => w.includes(`"${parent}" because it contains`)),
-      ).toBe(true);
+      expect(result.warnings.some((w) => w.includes(`"${parent}" because it contains`))).toBe(true);
     },
   );
 

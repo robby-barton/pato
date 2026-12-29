@@ -60,9 +60,7 @@ export function matchGates(
   changedFiles: string[],
   gates: Record<string, string[]>,
 ): MatchGatesResult {
-  const normalizedFiles = [
-    ...new Set(changedFiles.map(normalizePath).filter((p) => p.length > 0)),
-  ];
+  const normalizedFiles = [...new Set(changedFiles.map(normalizePath).filter((p) => p.length > 0))];
 
   const matchedGroups: MatchedGateGroup[] = [];
   const commands: string[] = [];

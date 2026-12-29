@@ -11,8 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, join, relative, resolve } from "node:path";
-import { isPidAlive, runCli, type RunSummary } from "../src/cli.ts";
+import { basename, delimiter, join, relative } from "node:path";
+import { isPidAlive, type RunSummary, runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
   type AgentAdapter,
@@ -23,11 +23,7 @@ import { runGit } from "../src/engine/git.ts";
 import { computeRunHash } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { formatLocalTimestamp } from "../src/engine/time.ts";
-import type {
-  ReposMap,
-  StateFileInput,
-  TasksFile,
-} from "../src/schemas.ts";
+import type { ReposMap, StateFileInput, TasksFile } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
@@ -95,10 +91,7 @@ interface MockTaskSpec {
   acceptance_criteria?: string[];
 }
 
-function plannerResult(
-  tasks: MockTaskSpec[],
-  extra: Record<string, unknown> = {},
-): AgentRunResult {
+function plannerResult(tasks: MockTaskSpec[], extra: Record<string, unknown> = {}): AgentRunResult {
   return {
     rawOutput: JSON.stringify({
       run_id: "planner-ignored",
@@ -136,17 +129,13 @@ function writeWorkspaceConfig(
 
 function extractRunId(output: string): string {
   // Supports both `Run ID: <short-id> (<full-run-id>)` and `Run ID: <full-run-id>`.
-  const match = output.match(
-    /Run ID:\s+(?:[0-9a-f]{7,}\s+\((\S+)\)|(\S+))/,
-  );
+  const match = output.match(/Run ID:\s+(?:[0-9a-f]{7,}\s+\((\S+)\)|(\S+))/);
   expect(match).not.toBeNull();
   return (match![1] ?? match![2])!;
 }
 
 function readTasksFile(runId: string): TasksFile {
-  return JSON.parse(
-    readFileSync(join(runsDir, runId, "tasks.json"), "utf-8"),
-  ) as TasksFile;
+  return JSON.parse(readFileSync(join(runsDir, runId, "tasks.json"), "utf-8")) as TasksFile;
 }
 
 function splitTableRow(line: string): string[] {
@@ -212,16 +201,13 @@ describe("workspace resolution in pato plan", () => {
     });
 
     const io = createIoCapture();
-    const code = await runCli(
-      ["plan", "Workspace plan", "--workspace", "mixed", "--foreground"],
-      {
-        cwd: elsewhere,
-        globalConfigPath: configPath,
-        adapters,
-        stdout: io.stdout,
-        stderr: io.stderr,
-      },
-    );
+    const code = await runCli(["plan", "Workspace plan", "--workspace", "mixed", "--foreground"], {
+      cwd: elsewhere,
+      globalConfigPath: configPath,
+      adapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
     expect(code).toBe(0);
 
     const runId = extractRunId(io.getOut());
@@ -271,16 +257,13 @@ describe("workspace resolution in pato plan", () => {
       return plannerResult([{ id: "t1", title: "Should not run" }]);
     });
     const io = createIoCapture();
-    const code = await runCli(
-      ["plan", "Unknown workspace plan", "--workspace", "missing"],
-      {
-        cwd: elsewhere,
-        globalConfigPath: configPath,
-        adapters,
-        stdout: io.stdout,
-        stderr: io.stderr,
-      },
-    );
+    const code = await runCli(["plan", "Unknown workspace plan", "--workspace", "missing"], {
+      cwd: elsewhere,
+      globalConfigPath: configPath,
+      adapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
 
     expect(code).toBe(1);
     expect(io.getErr()).toMatch(/Unknown workspace "missing"/);
@@ -483,14 +466,7 @@ describe("repo flag parsing and merging", () => {
     });
     const io = createIoCapture();
     const code = await runCli(
-      [
-        "plan",
-        "Non-git plan",
-        "--repo",
-        `good=${validRepo}`,
-        "--repo",
-        `bad=${nonGitDir}`,
-      ],
+      ["plan", "Non-git plan", "--repo", `good=${validRepo}`, "--repo", `bad=${nonGitDir}`],
       {
         cwd: elsewhere,
         adapters,
@@ -732,9 +708,7 @@ describe("multi-repo plan end-to-end", () => {
       plannerCalls++;
       // Omit `repos` from the planner output so the only available aliases are the
       // configured targets resolved from --repo flags.
-      return plannerResult([
-        { id: "t1", title: "Mobile task", repo: "mobile" },
-      ]);
+      return plannerResult([{ id: "t1", title: "Mobile task", repo: "mobile" }]);
     });
 
     const io = createIoCapture();
@@ -801,14 +775,11 @@ describe("multi-repo plan end-to-end", () => {
     let workerPid: number | null = null;
     try {
       const io = createIoCapture();
-      const code = await runCli(
-        ["plan", "Background abort plan", "--repo", `default=${repo}`],
-        {
-          cwd: elsewhere,
-          stdout: io.stdout,
-          stderr: io.stderr,
-        },
-      );
+      const code = await runCli(["plan", "Background abort plan", "--repo", `default=${repo}`], {
+        cwd: elsewhere,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
       expect(code).toBe(0);
       const runId = extractRunId(io.getOut());
       const runDir = join(runsDir, runId);
@@ -823,9 +794,7 @@ describe("multi-repo plan end-to-end", () => {
       expect(existsSync(piPidPath)).toBe(true);
       expect(existsSync(grandchildPidPath)).toBe(true);
       const piPid = Number(readFileSync(piPidPath, "utf-8").trim());
-      const grandchildPid = Number(
-        readFileSync(grandchildPidPath, "utf-8").trim(),
-      );
+      const grandchildPid = Number(readFileSync(grandchildPidPath, "utf-8").trim());
       expect(isPidAlive(piPid)).toBe(true);
       expect(isPidAlive(grandchildPid)).toBe(true);
 
@@ -847,9 +816,7 @@ describe("multi-repo plan end-to-end", () => {
 
       const deadDeadline = Date.now() + 5_000;
       while (
-        (isPidAlive(piPid) ||
-          isPidAlive(grandchildPid) ||
-          isPidAlive(workerPid)) &&
+        (isPidAlive(piPid) || isPidAlive(grandchildPid) || isPidAlive(workerPid)) &&
         Date.now() < deadDeadline
       ) {
         await Bun.sleep(25);
@@ -924,9 +891,7 @@ describe("single-repo backwards compatibility", () => {
     const tasksFile = readTasksFile(runId);
     expect(tasksFile.repo_root).toBe(repoRoot);
     expect(tasksFile.repos).toEqual(expectedRepos);
-    expect(tasksFile.tasks.map((task) => [task.id, task.repo])).toEqual([
-      ["t1", "default"],
-    ]);
+    expect(tasksFile.tasks.map((task) => [task.id, task.repo])).toEqual([["t1", "default"]]);
 
     const state = readStateFile(join(runsDir, runId, "state.json"));
     expect(state.repo_root).toBe(repoRoot);
@@ -946,13 +911,7 @@ describe("single-repo backwards compatibility", () => {
     });
     expect(listCode).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
-    expect(splitTableRow(listLines[0]!)).toEqual([
-      "ID",
-      "RUN ID",
-      "REPO",
-      "STATUS",
-      "STARTED",
-    ]);
+    expect(splitTableRow(listLines[0]!)).toEqual(["ID", "RUN ID", "REPO", "STATUS", "STARTED"]);
     expect(splitTableRow(listLines[2]!)).toEqual([
       computeRunHash(runId).slice(0, 7),
       runId,
@@ -991,9 +950,7 @@ describe("single-repo backwards compatibility", () => {
     const statusOut = statusIo.getOut();
     expect(statusOut).toContain(`Repo:      ${repoRoot}`);
     expect(statusOut).not.toMatch(/^Repos:/m);
-    expect(statusOut).toMatch(
-      /^TASK\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/m,
-    );
+    expect(statusOut).toMatch(/^TASK\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/m);
     expect(statusOut).not.toMatch(/^TASK\s+REPO\s/m);
     expect(statusOut).toContain("Single task");
 
@@ -1073,13 +1030,7 @@ describe("single-repo backwards compatibility", () => {
       }),
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
-    expect(splitTableRow(listLines[0]!)).toEqual([
-      "ID",
-      "RUN ID",
-      "REPO",
-      "STATUS",
-      "STARTED",
-    ]);
+    expect(splitTableRow(listLines[0]!)).toEqual(["ID", "RUN ID", "REPO", "STATUS", "STARTED"]);
     expect(splitTableRow(listLines[2]!)).toEqual([
       computeRunHash(runId).slice(0, 7),
       runId,
@@ -1139,9 +1090,7 @@ describe("single-repo backwards compatibility", () => {
     const statusOut = statusIo.getOut();
     expect(statusOut).toContain(`Repo:      ${repoCurrent}`);
     expect(statusOut).not.toMatch(/^Repos:/m);
-    expect(statusOut).toMatch(
-      /^TASK\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/m,
-    );
+    expect(statusOut).toMatch(/^TASK\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/m);
     expect(statusOut).toContain("Legacy task");
 
     const statusJsonIo = createIoCapture();
@@ -1220,8 +1169,7 @@ describe("multi-repo pato list and pato status", () => {
   }
 
   test("pato list shows repo aliases, --json includes repos, and --here matches any repo in repos", async () => {
-    const { runId, startedAt, apiRepo, webRepo, expectedRepos } =
-      await planMultiRepoRun();
+    const { runId, startedAt, apiRepo, webRepo, expectedRepos } = await planMultiRepoRun();
     const unrelatedRepo = await createTempGitRepo("main");
     const outside = createTempDir("pato-multi-outside-");
 
@@ -1234,13 +1182,7 @@ describe("multi-repo pato list and pato status", () => {
       }),
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
-    expect(splitTableRow(listLines[0]!)).toEqual([
-      "ID",
-      "RUN ID",
-      "REPO",
-      "STATUS",
-      "STARTED",
-    ]);
+    expect(splitTableRow(listLines[0]!)).toEqual(["ID", "RUN ID", "REPO", "STATUS", "STARTED"]);
     expect(splitTableRow(listLines[2]!)).toEqual([
       computeRunHash(runId).slice(0, 7),
       runId,
@@ -1307,30 +1249,17 @@ describe("multi-repo pato list and pato status", () => {
     const statusOut = statusIo.getOut();
 
     expect(statusOut).toContain("Repos:");
-    expect(statusOut).toContain(
-      `  api: ${apiRepo} (main -> feat/${runId})`,
-    );
-    expect(statusOut).toContain(
-      `  web: ${webRepo} (develop -> feat/${runId})`,
-    );
+    expect(statusOut).toContain(`  api: ${apiRepo} (main -> feat/${runId})`);
+    expect(statusOut).toContain(`  web: ${webRepo} (develop -> feat/${runId})`);
     expect(statusOut).not.toMatch(/^Repo:/m);
 
     const lines = statusOut.trimEnd().split("\n");
     const headerIndex = lines.findIndex((line) => /^TASK\s/.test(line));
     expect(headerIndex).toBeGreaterThanOrEqual(0);
     const header = lines[headerIndex]!;
-    expect(header).toMatch(
-      /^TASK\s+REPO\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/,
-    );
+    expect(header).toMatch(/^TASK\s+REPO\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/);
 
-    const columnHeaders = [
-      "TASK",
-      "REPO",
-      "STATUS",
-      "ATTEMPTS",
-      "COMMIT",
-      "TITLE / ERROR",
-    ];
+    const columnHeaders = ["TASK", "REPO", "STATUS", "ATTEMPTS", "COMMIT", "TITLE / ERROR"];
     const columnStarts = columnHeaders.map((column) => header.indexOf(column));
     expect(columnStarts.every((start) => start >= 0)).toBe(true);
     for (let i = 1; i < columnStarts.length; i++) {
@@ -1339,8 +1268,7 @@ describe("multi-repo pato list and pato status", () => {
 
     const rowCells = (line: string): string[] =>
       columnStarts.map((start, i) => {
-        const end =
-          i + 1 < columnStarts.length ? columnStarts[i + 1] : undefined;
+        const end = i + 1 < columnStarts.length ? columnStarts[i + 1] : undefined;
         return line.slice(start, end).trim();
       });
 
@@ -1352,22 +1280,8 @@ describe("multi-repo pato list and pato status", () => {
     const repoColumnStart = columnStarts[1]!;
     expect(t1Line!.slice(repoColumnStart, repoColumnStart + 3)).toBe("api");
     expect(t2Line!.slice(repoColumnStart, repoColumnStart + 3)).toBe("web");
-    expect(rowCells(t1Line!)).toEqual([
-      "t1",
-      "api",
-      "pending",
-      "0",
-      "-",
-      "API task",
-    ]);
-    expect(rowCells(t2Line!)).toEqual([
-      "t2",
-      "web",
-      "pending",
-      "0",
-      "-",
-      "Web task",
-    ]);
+    expect(rowCells(t1Line!)).toEqual(["t1", "api", "pending", "0", "-", "API task"]);
+    expect(rowCells(t2Line!)).toEqual(["t2", "web", "pending", "0", "-", "Web task"]);
 
     const statusJsonIo = createIoCapture();
     expect(

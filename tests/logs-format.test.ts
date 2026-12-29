@@ -16,7 +16,10 @@ function jsonl(...events: unknown[]): string {
 }
 
 /** Feeds every line through a formatter and returns the flattened entries, flushing at EOF. */
-function formatAll(content: string, options: Parameters<typeof createJsonlFormatter>[0] = {}): string[] {
+function formatAll(
+  content: string,
+  options: Parameters<typeof createJsonlFormatter>[0] = {},
+): string[] {
   const formatter = createJsonlFormatter(options);
   const out: string[] = [];
   for (const line of content.split("\n")) {
@@ -34,7 +37,11 @@ const piReadTurn = (): unknown[] => [
   { type: "turn_start" },
   {
     type: "message_start",
-    message: { role: "user", content: [{ type: "text", text: "Review the change" }], timestamp: SAMPLE_EPOCH_MS },
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "Review the change" }],
+      timestamp: SAMPLE_EPOCH_MS,
+    },
   },
   {
     type: "message_update",
@@ -63,12 +70,24 @@ const piReadTurn = (): unknown[] => [
       timestamp: SAMPLE_EPOCH_MS,
       provider: "anthropic",
       model: "claude-sonnet",
-      usage: { input: 1200, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 1280, cost: { total: 0.0042 } },
+      usage: {
+        input: 1200,
+        output: 80,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 1280,
+        cost: { total: 0.0042 },
+      },
       stopReason: "toolUse",
       content: [
         { type: "thinking", thinking: "Need the source before judging." },
         { type: "text", text: "I'll read the file." },
-        { type: "toolCall", id: "toolu_1", name: "read", arguments: { path: "src/engine/planner.ts", offset: 10, limit: 40 } },
+        {
+          type: "toolCall",
+          id: "toolu_1",
+          name: "read",
+          arguments: { path: "src/engine/planner.ts", offset: 10, limit: 40 },
+        },
       ],
     },
   },
@@ -103,14 +122,20 @@ const piReadTurn = (): unknown[] => [
   },
   {
     type: "turn_end",
-    message: { role: "assistant", content: [{ type: "text", text: "The plan function is empty. Looks fine." }] },
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "The plan function is empty. Looks fine." }],
+    },
     toolResults: [],
   },
   {
     type: "agent_end",
     messages: [
       { role: "user", content: [{ type: "text", text: "Review the change" }] },
-      { role: "assistant", content: [{ type: "text", text: "The plan function is empty. Looks fine." }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "The plan function is empty. Looks fine." }],
+      },
     ],
   },
 ];
@@ -185,9 +210,15 @@ describe("createJsonlFormatter: real Pi event timeline", () => {
       jsonl(
         { type: "agent_start" },
         { type: "turn_start" },
-        { type: "message_start", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+        {
+          type: "message_start",
+          message: { role: "user", content: [{ type: "text", text: "hi" }] },
+        },
         { type: "message_end", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
-        { type: "message_end", message: { role: "system", content: [{ type: "text", text: "system prompt" }] } },
+        {
+          type: "message_end",
+          message: { role: "system", content: [{ type: "text", text: "system prompt" }] },
+        },
       ),
     );
     expect(lines).toEqual([]);
@@ -217,13 +248,10 @@ describe("streaming delta suppression", () => {
       assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: `tok${i} ` },
     }));
     const lines = formatAll(
-      jsonl(
-        ...deltas,
-        {
-          type: "message_end",
-          message: { role: "assistant", content: [{ type: "text", text: "final answer" }] },
-        },
-      ),
+      jsonl(...deltas, {
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: "final answer" }] },
+      }),
     );
     expect(lines).toEqual(["assistant: final answer"]);
   });
@@ -241,7 +269,10 @@ describe("streaming delta suppression", () => {
     const lines = formatAll(
       jsonl(
         { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "stale" } },
-        { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "fresh" }] } },
+        {
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "fresh" }] },
+        },
       ),
     );
     expect(lines).toEqual(["assistant: fresh"]);
@@ -250,7 +281,10 @@ describe("streaming delta suppression", () => {
   test("agent_end renders final assistant text when no message_end was ever seen", () => {
     const lines = formatAll(
       jsonl(
-        { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "streamed" } },
+        {
+          type: "message_update",
+          assistantMessageEvent: { type: "text_delta", delta: "streamed" },
+        },
         {
           type: "agent_end",
           messages: [
@@ -341,10 +375,17 @@ describe("tool call summaries", () => {
           type: "message_end",
           message: {
             role: "assistant",
-            content: [{ type: "toolCall", id: "call_9", name: "bash", arguments: { command: "ls" } }],
+            content: [
+              { type: "toolCall", id: "call_9", name: "bash", arguments: { command: "ls" } },
+            ],
           },
         },
-        { type: "tool_execution_start", toolCallId: "call_9", toolName: "bash", args: { command: "ls" } },
+        {
+          type: "tool_execution_start",
+          toolCallId: "call_9",
+          toolName: "bash",
+          args: { command: "ls" },
+        },
         { type: "turn_end", message: { role: "assistant", content: [] } },
       ),
     );
@@ -358,11 +399,16 @@ describe("tool call summaries", () => {
           type: "message_end",
           message: {
             role: "assistant",
-            content: [{ type: "toolCall", id: "orphan", name: "read", arguments: { path: "z.md" } }],
+            content: [
+              { type: "toolCall", id: "orphan", name: "read", arguments: { path: "z.md" } },
+            ],
           },
         },
         { type: "turn_start" },
-        { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "next" }] } },
+        {
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "next" }] },
+        },
       ),
     );
     expect(lines).toEqual(["tool read z.md", "assistant: next"]);
@@ -374,7 +420,14 @@ describe("tool call summaries", () => {
         type: "message_end",
         message: {
           role: "assistant",
-          content: [{ type: "toolCall", id: "orphan2", name: "grep", arguments: { pattern: "foo", path: "src" } }],
+          content: [
+            {
+              type: "toolCall",
+              id: "orphan2",
+              name: "grep",
+              arguments: { pattern: "foo", path: "src" },
+            },
+          ],
         },
       }),
     );
@@ -404,7 +457,9 @@ describe("tool results", () => {
         result: { content: [{ type: "text", text: longError }] },
         isError: true,
       }),
-    ).join("\n").split("\n");
+    )
+      .join("\n")
+      .split("\n");
     expect(header).toBe("error: tool read failed");
     expect(body).toBeDefined();
     expect(body!.trim().length).toBeLessThanOrEqual(300);
@@ -447,7 +502,9 @@ describe("agent_end and error events", () => {
   });
 
   test("generic type=error events render clear error lines", () => {
-    expect(formatAll(jsonl({ type: "error", message: "bad things" }))).toEqual(["error: bad things"]);
+    expect(formatAll(jsonl({ type: "error", message: "bad things" }))).toEqual([
+      "error: bad things",
+    ]);
   });
 });
 
@@ -463,9 +520,11 @@ describe("Pato synthetic events", () => {
   });
 
   test("pato_idle_timeout renders the timeout", () => {
-    expect(formatAll(jsonl({ type: "pato_idle_timeout", idleTimeoutSec: 120, timestamp: SAMPLE_ISO }), { timeZone: "UTC" })).toEqual([
-      "[18:23:09] pato: idle timeout after 120s; agent terminated",
-    ]);
+    expect(
+      formatAll(jsonl({ type: "pato_idle_timeout", idleTimeoutSec: 120, timestamp: SAMPLE_ISO }), {
+        timeZone: "UTC",
+      }),
+    ).toEqual(["[18:23:09] pato: idle timeout after 120s; agent terminated"]);
   });
 
   test("pato_max_turns_exceeded renders turns against the limit", () => {
@@ -475,7 +534,9 @@ describe("Pato synthetic events", () => {
   });
 
   test("pato_aborted renders an abort line", () => {
-    expect(formatAll(jsonl({ type: "pato_aborted" }))).toEqual(["pato: run aborted; agent terminated"]);
+    expect(formatAll(jsonl({ type: "pato_aborted" }))).toEqual([
+      "pato: run aborted; agent terminated",
+    ]);
   });
 });
 
@@ -494,7 +555,12 @@ describe("--verbose", () => {
           content: [
             { type: "thinking", thinking: "reasoning here" },
             { type: "text", text: "doing it" },
-            { type: "toolCall", id: "v1", name: "write", arguments: { path: "out.txt", content: "payload" } },
+            {
+              type: "toolCall",
+              id: "v1",
+              name: "write",
+              arguments: { path: "out.txt", content: "payload" },
+            },
           ],
         },
       },
@@ -561,7 +627,10 @@ describe("--verbose", () => {
         },
         {
           type: "message_end",
-          message: { role: "user", content: [{ type: "text", text: "Please   review\nthe change" }] },
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "Please   review\nthe change" }],
+          },
         },
       ),
       { verbose: true },
@@ -593,7 +662,10 @@ describe("--verbose", () => {
           role: "assistant",
           model: "m",
           usage: { input: 1, output: 2, totalTokens: 3 },
-          content: [{ type: "thinking", thinking: "secret thoughts" }, { type: "text", text: "visible" }],
+          content: [
+            { type: "thinking", thinking: "secret thoughts" },
+            { type: "text", text: "visible" },
+          ],
         },
       }),
     ).join("\n");
@@ -614,7 +686,11 @@ describe("timestamps", () => {
   test("epoch-millisecond message timestamps render as [HH:MM:SS]", () => {
     const content = jsonl({
       type: "message_end",
-      message: { role: "assistant", timestamp: SAMPLE_EPOCH_MS, content: [{ type: "text", text: "hi" }] },
+      message: {
+        role: "assistant",
+        timestamp: SAMPLE_EPOCH_MS,
+        content: [{ type: "text", text: "hi" }],
+      },
     });
     expect(formatAll(content, { timeZone: "UTC" })).toEqual(["[18:23:09] assistant: hi"]);
   });
@@ -667,7 +743,7 @@ describe("resilience", () => {
   });
 
   test("plain text lines inside a jsonl file are passed through", () => {
-    const lines = formatAll("some daemon text\n{\"type\":\"pato_aborted\"}\n");
+    const lines = formatAll('some daemon text\n{"type":"pato_aborted"}\n');
     expect(lines).toEqual(["some daemon text", "pato: run aborted; agent terminated"]);
   });
 
@@ -691,7 +767,12 @@ describe("resilience", () => {
 
   test("plain string assistant content is rendered", () => {
     expect(
-      formatAll(jsonl({ type: "message_end", message: { role: "assistant", content: "plain string content" } })),
+      formatAll(
+        jsonl({
+          type: "message_end",
+          message: { role: "assistant", content: "plain string content" },
+        }),
+      ),
     ).toEqual(["assistant: plain string content"]);
   });
 });
@@ -730,7 +811,9 @@ describe("renderLogContent: --raw", () => {
 
   test("raw ignores verbose and timeZone options", () => {
     const content = jsonl(...piReadTurn());
-    expect(renderLogContent(content, { format: "jsonl", raw: true, verbose: true, timeZone: "UTC" })).toBe(content);
+    expect(
+      renderLogContent(content, { format: "jsonl", raw: true, verbose: true, timeZone: "UTC" }),
+    ).toBe(content);
   });
 
   test("empty raw content stays empty", () => {
@@ -767,7 +850,10 @@ describe("renderLogContent: --tail", () => {
       });
     }
     for (let i = 0; i < 500; i++) {
-      events.push({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `d${i}` } });
+      events.push({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: `d${i}` },
+      });
     }
     events.push({
       type: "message_end",
@@ -779,10 +865,16 @@ describe("renderLogContent: --tail", () => {
 
   test("jsonl tail of an unterminated stream ends with the single collapsed partial entry", () => {
     const events: unknown[] = [
-      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "answer 1" }] } },
+      {
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: "answer 1" }] },
+      },
     ];
     for (let i = 0; i < 500; i++) {
-      events.push({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
+      events.push({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "x" },
+      });
     }
     const output = renderLogContent(jsonl(...events), { format: "jsonl", tail: 5 });
     expect(output).toBe(`assistant: answer 1\nassistant (partial): ${"x".repeat(500)}\n`);
@@ -805,7 +897,9 @@ describe("renderLogContent: --tail", () => {
   });
 
   test("jsonl tail of 0 returns empty output", () => {
-    expect(renderLogContent(jsonl({ type: "pato_aborted" }), { format: "jsonl", tail: 0 })).toBe("");
+    expect(renderLogContent(jsonl({ type: "pato_aborted" }), { format: "jsonl", tail: 0 })).toBe(
+      "",
+    );
   });
 
   test("jsonl tail larger than the entry count returns everything", () => {
@@ -815,8 +909,10 @@ describe("renderLogContent: --tail", () => {
   });
 
   test("raw tail keeps the last N raw lines with original content", () => {
-    const content = "one\ntwo\n{\"type\":\"x\"}\nfour\n";
-    expect(renderLogContent(content, { format: "jsonl", raw: true, tail: 2 })).toBe("{\"type\":\"x\"}\nfour\n");
+    const content = 'one\ntwo\n{"type":"x"}\nfour\n';
+    expect(renderLogContent(content, { format: "jsonl", raw: true, tail: 2 })).toBe(
+      '{"type":"x"}\nfour\n',
+    );
   });
 
   test("raw tail of 0 returns an empty string", () => {
@@ -848,8 +944,7 @@ describe("renderLogContent: JSONL pretty mode", () => {
   });
 
   test("renders real-looking Pi output including malformed and partial lines", () => {
-    const content =
-      jsonl(...piReadTurn()) + "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_del";
+    const content = `${jsonl(...piReadTurn())}{"type":"message_update","assistantMessageEvent":{"type":"text_del`;
     const output = renderLogContent(content, { format: "jsonl", timeZone: "UTC" });
     expect(output).toContain("[18:23:09] session started");
     expect(output).toContain("tool read src/engine/planner.ts offset=10 limit=40");
@@ -928,7 +1023,10 @@ describe("review fix: final assistant answer is deduplicated, not suppressed", (
   test("turn_end without message_end does not hide a different agent_end final answer", () => {
     const lines = formatAll(
       jsonl(
-        { type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "A" }] } },
+        {
+          type: "turn_end",
+          message: { role: "assistant", content: [{ type: "text", text: "A" }] },
+        },
         {
           type: "agent_end",
           messages: [{ role: "assistant", content: [{ type: "text", text: "B final" }] }],
@@ -941,7 +1039,10 @@ describe("review fix: final assistant answer is deduplicated, not suppressed", (
   test("agent_end repeating the answer already rendered by turn_end shows it once", () => {
     const lines = formatAll(
       jsonl(
-        { type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "same" }] } },
+        {
+          type: "turn_end",
+          message: { role: "assistant", content: [{ type: "text", text: "same" }] },
+        },
         {
           type: "agent_end",
           messages: [{ role: "assistant", content: [{ type: "text", text: "same" }] }],
@@ -954,10 +1055,22 @@ describe("review fix: final assistant answer is deduplicated, not suppressed", (
   test("multi-turn runs show each distinct answer once across message_end, turn_end, and agent_end", () => {
     const lines = formatAll(
       jsonl(
-        { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "first" }] } },
-        { type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "first" }] } },
-        { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "second" }] } },
-        { type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "second" }] } },
+        {
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "first" }] },
+        },
+        {
+          type: "turn_end",
+          message: { role: "assistant", content: [{ type: "text", text: "first" }] },
+        },
+        {
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "second" }] },
+        },
+        {
+          type: "turn_end",
+          message: { role: "assistant", content: [{ type: "text", text: "second" }] },
+        },
         {
           type: "agent_end",
           messages: [
@@ -1005,10 +1118,7 @@ describe("review fix: final assistant answer is deduplicated, not suppressed", (
       content: [],
     };
     const lines = formatAll(
-      jsonl(
-        { type: "turn_end", message: errored },
-        { type: "agent_end", messages: [errored] },
-      ),
+      jsonl({ type: "turn_end", message: errored }, { type: "agent_end", messages: [errored] }),
     );
     expect(lines.filter((line) => line.includes("upstream 503"))).toHaveLength(1);
   });
@@ -1020,7 +1130,10 @@ describe("review fix: terminal control sequences in pretty mode are escaped", ()
   test("ESC, OSC, and BEL in assistant text are shown as visible escapes", () => {
     const content = jsonl({
       type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text: `${ESC}[2J${ESC}]0;pwned\u0007hi` }] },
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: `${ESC}[2J${ESC}]0;pwned\u0007hi` }],
+      },
     });
     const output = formatAll(content).join("\n");
     expect(output).not.toContain(ESC);
@@ -1041,7 +1154,9 @@ describe("review fix: terminal control sequences in pretty mode are escaped", ()
   });
 
   test("C1 control characters and carriage returns in stderr cannot manipulate the terminal", () => {
-    const output = formatAll(jsonl({ type: "stderr", text: "progress 1\rprogress 2\u009b2K\n" })).join("\n");
+    const output = formatAll(
+      jsonl({ type: "stderr", text: "progress 1\rprogress 2\u009b2K\n" }),
+    ).join("\n");
     expect(output).not.toContain("\r");
     expect(output).not.toContain("\u009b");
     expect(output).toContain("\\x9b2K");
@@ -1060,7 +1175,11 @@ describe("review fix: terminal control sequences in pretty mode are escaped", ()
     expect(errored).toContain("\\x1b]52;c;ZGV2\\x07boom");
 
     const started = formatAll(
-      jsonl({ type: "tool_execution_start", toolName: "bash", args: { command: `echo ${ESC}[2J` } }),
+      jsonl({
+        type: "tool_execution_start",
+        toolName: "bash",
+        args: { command: `echo ${ESC}[2J` },
+      }),
     ).join("\n");
     expect(started).not.toContain(ESC);
     expect(started).toBe("tool bash echo \\x1b[2J");
@@ -1076,7 +1195,9 @@ describe("review fix: terminal control sequences in pretty mode are escaped", ()
       type: "message_end",
       message: { role: "assistant", content: [{ type: "text", text: "line one\nline two" }] },
     });
-    expect(renderLogContent(content, { format: "jsonl" })).toBe("assistant: line one\n  line two\n");
+    expect(renderLogContent(content, { format: "jsonl" })).toBe(
+      "assistant: line one\n  line two\n",
+    );
   });
 
   test("raw and plain-text passthrough leave control sequences unchanged", () => {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  DagError,
   calculateWaves,
+  DagError,
   getDownstreamTaskIds,
   prepareDag,
   renderPlanMarkdown,
@@ -10,10 +10,7 @@ import {
 } from "../src/engine/dag.ts";
 import type { Task, TasksFile } from "../src/schemas.ts";
 
-function makeTask(
-  id: string,
-  opts: Partial<Omit<Task, "id">> = {},
-): Task {
+function makeTask(id: string, opts: Partial<Omit<Task, "id">> = {}): Task {
   return {
     id,
     title: opts.title ?? `Task ${id}`,
@@ -47,10 +44,7 @@ describe("validateDag", () => {
   });
 
   test("rejects missing dependency IDs", () => {
-    const tasks = [
-      makeTask("t1"),
-      makeTask("t2", { depends_on: ["t99"] }),
-    ];
+    const tasks = [makeTask("t1"), makeTask("t2", { depends_on: ["t99"] })];
     expect(() => validateDag(tasks)).toThrow(DagError);
     try {
       validateDag(tasks);
@@ -113,9 +107,7 @@ describe("serializeFileOverlaps", () => {
     expect(serialized[0]!.depends_on).toEqual([]);
     expect(serialized[1]!.depends_on).toEqual([]);
     expect(serialized[2]!.depends_on).toEqual(["t1"]);
-    expect(autoSerialized).toEqual([
-      { from: "t1", to: "t3", sharedFiles: ["src/auth.ts"] },
-    ]);
+    expect(autoSerialized).toEqual([{ from: "t1", to: "t3", sharedFiles: ["src/auth.ts"] }]);
   });
 
   test("does not inject redundant edge when one task is already an ancestor", () => {
@@ -154,9 +146,7 @@ describe("serializeFileOverlaps", () => {
     ];
 
     const { tasks: serialized, autoSerialized } = serializeFileOverlaps(tasks);
-    expect(autoSerialized).toEqual([
-      { from: "t1", to: "t2", sharedFiles: ["src/x.ts"] },
-    ]);
+    expect(autoSerialized).toEqual([{ from: "t1", to: "t2", sharedFiles: ["src/x.ts"] }]);
     expect(() => validateDag(serialized)).not.toThrow();
   });
 
@@ -168,11 +158,7 @@ describe("serializeFileOverlaps", () => {
     ];
 
     const prepared = prepareDag(tasks);
-    expect(prepared.waves.map((w) => w.map((t) => t.id))).toEqual([
-      ["t1"],
-      ["t2"],
-      ["t3"],
-    ]);
+    expect(prepared.waves.map((w) => w.map((t) => t.id))).toEqual([["t1"], ["t2"], ["t3"]]);
   });
 });
 
@@ -187,11 +173,7 @@ describe("calculateWaves & prepareDag", () => {
     ];
 
     const waves = calculateWaves(tasks);
-    expect(waves.map((w) => w.map((t) => t.id))).toEqual([
-      ["t1", "t5"],
-      ["t2", "t3"],
-      ["t4"],
-    ]);
+    expect(waves.map((w) => w.map((t) => t.id))).toEqual([["t1", "t5"], ["t2", "t3"], ["t4"]]);
   });
 
   test("getDownstreamTaskIds finds all transitive dependents", () => {

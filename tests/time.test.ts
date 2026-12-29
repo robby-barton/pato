@@ -9,9 +9,7 @@ describe("formatLocalTimestamp", () => {
   });
 
   test("renders UTC ISO input in America/New_York (standard time, EST)", () => {
-    expect(formatLocalTimestamp(SAMPLE_UTC, "America/New_York")).toBe(
-      "2026-12-28 13:23:09 EST",
-    );
+    expect(formatLocalTimestamp(SAMPLE_UTC, "America/New_York")).toBe("2026-12-28 13:23:09 EST");
   });
 
   test("renders daylight-saving time in America/New_York (EDT)", () => {
@@ -21,24 +19,18 @@ describe("formatLocalTimestamp", () => {
   });
 
   test("renders America/Los_Angeles standard (PST) and daylight (PDT) time", () => {
-    expect(formatLocalTimestamp(SAMPLE_UTC, "America/Los_Angeles")).toBe(
-      "2026-12-28 10:23:09 PST",
-    );
+    expect(formatLocalTimestamp(SAMPLE_UTC, "America/Los_Angeles")).toBe("2026-12-28 10:23:09 PST");
     expect(formatLocalTimestamp("2026-07-04T16:00:00.000Z", "America/Los_Angeles")).toBe(
       "2026-07-04 09:00:00 PDT",
     );
   });
 
   test("renders Asia/Tokyo (no DST)", () => {
-    expect(formatLocalTimestamp(SAMPLE_UTC, "Asia/Tokyo")).toBe(
-      "2026-12-29 03:23:09 GMT+9",
-    );
+    expect(formatLocalTimestamp(SAMPLE_UTC, "Asia/Tokyo")).toBe("2026-12-29 03:23:09 GMT+9");
   });
 
   test("renders midnight as 00:00:00 (not 24:00:00)", () => {
-    expect(formatLocalTimestamp("2026-12-28T00:00:00.000Z", "UTC")).toBe(
-      "2026-12-28 00:00:00 UTC",
-    );
+    expect(formatLocalTimestamp("2026-12-28T00:00:00.000Z", "UTC")).toBe("2026-12-28 00:00:00 UTC");
     expect(formatLocalTimestamp("2026-12-28T05:00:00.000Z", "America/New_York")).toBe(
       "2026-12-28 00:00:00 EST",
     );
@@ -57,8 +49,7 @@ describe("formatLocalTimestamp", () => {
       hourCycle: "h23",
       timeZoneName: "short",
     }).formatToParts(date);
-    const get = (type: string) =>
-      expectedParts.find((p) => p.type === type)?.value ?? "";
+    const get = (type: string) => expectedParts.find((p) => p.type === type)?.value ?? "";
     const hour = get("hour") === "24" ? "00" : get("hour");
     const expected = `${get("year")}-${get("month")}-${get("day")} ${hour}:${get("minute")}:${get("second")} ${get("timeZoneName")}`;
 
@@ -86,13 +77,7 @@ describe("formatLocalTimestamp", () => {
       "2026-12-28T00:00:00.000Z",
       "1970-01-01T00:00:00.000Z",
     ];
-    const zones = [
-      undefined,
-      "UTC",
-      "America/New_York",
-      "America/Los_Angeles",
-      "Asia/Tokyo",
-    ];
+    const zones = [undefined, "UTC", "America/New_York", "America/Los_Angeles", "Asia/Tokyo"];
     for (const iso of inputs) {
       for (const zone of zones) {
         expect(formatLocalTimestamp(iso, zone)).not.toMatch(/ {2,}/);

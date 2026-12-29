@@ -6,20 +6,16 @@
  * target task/run reaches a finished state, or immediately when the abort signal fires (SIGINT).
  */
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { StateFileSchema, type StateFile } from "../schemas.ts";
+import { type StateFile, StateFileSchema } from "../schemas.ts";
 import {
   discoverRunLogs,
+  type FilterableLogRole,
   filterRunLogs,
   formatLogHeader,
-  selectFollowLogs,
-  type FilterableLogRole,
   type LogFileEntry,
+  selectFollowLogs,
 } from "./logs-discovery.ts";
-import {
-  createJsonlFormatter,
-  styleLogHeader,
-  type JsonlFormatter,
-} from "./logs-format.ts";
+import { createJsonlFormatter, type JsonlFormatter, styleLogHeader } from "./logs-format.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 150;
 
@@ -398,7 +394,11 @@ export async function followRunLogs(options: FollowLogsOptions): Promise<void> {
           break;
         }
         cursor.byteOffset += read;
-        consumeText(cursor, cursor.decoder.decode(buffer.subarray(0, read), { stream: true }), sink);
+        consumeText(
+          cursor,
+          cursor.decoder.decode(buffer.subarray(0, read), { stream: true }),
+          sink,
+        );
       }
     } catch (error) {
       if (!isTransientFsError(error)) {

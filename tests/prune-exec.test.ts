@@ -31,7 +31,7 @@ import {
   type PruneOptions,
   type PrunePlan,
 } from "../src/engine/prune-plan.ts";
-import { StateFileSchema, type RunStatus } from "../src/schemas.ts";
+import { type RunStatus, StateFileSchema } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 let runsRoot = "";
@@ -433,7 +433,7 @@ describe("executePrunePlan", () => {
       writeRun("r1", "aborted", { repoRoot: repo });
       const nested = join(parent, "nested");
       const owner = kind === "of another repository" ? (await initRepo()).repo : repo;
-      let built = await plan();
+      const built = await plan();
       await addWorktree(owner, nested, "feature/nested");
       writeFileSync(join(nested, "work.txt"), "unsaved");
       if (kind === "whose removal fails") {
@@ -607,9 +607,7 @@ describe("executePrunePlan", () => {
           plannedBranch(repo, "pato/absent/t1"),
           plannedBranch(repo, "pato/good/t1"),
         ],
-        orphanRefs: [
-          { repoRoot: missingRepo, ref: "refs/pato/x/t1", runId: null, isOrphan: true },
-        ],
+        orphanRefs: [{ repoRoot: missingRepo, ref: "refs/pato/x/t1", runId: null, isOrphan: true }],
         orphanDirs: [orphanDir(join(runsRoot, "vanished")), orphan],
       }),
       notAlive,

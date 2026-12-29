@@ -14,26 +14,26 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import patoExtension, {
-  PATO_SUBCOMMANDS,
   executePatoCommand,
-  splitShellArgs,
+  PATO_SUBCOMMANDS,
   type PiCommandContext,
   type PiExtensionAPI,
+  splitShellArgs,
 } from "../extensions/pi/index.ts";
 import {
-  formatStatusTable,
-  getUsageText,
-  isPidAlive,
   computeShortIdForRun,
   computeShortIdsForRunsDir,
   findMostRecentRunId,
+  formatStatusTable,
+  getUsageText,
+  isPidAlive,
   parseCliArgs,
   persistMergeMetadata,
   resolveRunIdInDir,
   runCli,
-  slugify,
   type SpawnDaemonOptions,
   type SpawnPlannerOptions,
+  slugify,
 } from "../src/cli.ts";
 import {
   AdapterRegistry,
@@ -41,26 +41,18 @@ import {
   type AgentRunOptions,
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
-import {
-  defaultPrCommandRunner,
-  type PrCommandRunner,
-} from "../src/engine/pr.ts";
-import {
-  branchExists,
-  createWorktree,
-  ensureFeatureBranch,
-  runGit,
-} from "../src/engine/git.ts";
+import { branchExists, createWorktree, ensureFeatureBranch, runGit } from "../src/engine/git.ts";
+import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
+import { computeRunHash, formatShortIds } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import {
-  StateFileSchema,
   type RunStatus,
   type StateFile,
   type StateFileInput,
+  StateFileSchema,
   type TasksFile,
   type ThinkingLevel,
 } from "../src/schemas.ts";
-import { computeRunHash, formatShortIds } from "../src/engine/run-id.ts";
 
 const tempDirs: string[] = [];
 const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
@@ -171,12 +163,8 @@ describe("CLI helpers", () => {
   });
 
   test("parseCliArgs rejects invalid numeric flag values", () => {
-    expect(() => parseCliArgs(["approve", "r1", "--max-agents", "0"])).toThrow(
-      /--max-agents/,
-    );
-    expect(() => parseCliArgs(["approve", "r1", "--max-gates", "abc"])).toThrow(
-      /--max-gates/,
-    );
+    expect(() => parseCliArgs(["approve", "r1", "--max-agents", "0"])).toThrow(/--max-agents/);
+    expect(() => parseCliArgs(["approve", "r1", "--max-gates", "abc"])).toThrow(/--max-gates/);
   });
 
   test("slugify creates clean URL-safe slugs", () => {
@@ -198,9 +186,7 @@ describe("CLI helpers", () => {
   test("parseCliArgs accepts every supported --thinking level", () => {
     const levels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     for (const level of levels) {
-      expect(parseCliArgs(["replan", "r1", "--thinking", level]).cliOverrides.thinking).toBe(
-        level,
-      );
+      expect(parseCliArgs(["replan", "r1", "--thinking", level]).cliOverrides.thinking).toBe(level);
     }
   });
 
@@ -277,16 +263,13 @@ describe("CLI --thinking role propagation", () => {
     const adapters = createThinkingRecorder([]);
 
     const planIo = createIoCapture();
-    const planCode = await runCli(
-      ["plan", "Short id plan", "--base", "main", "--foreground"],
-      {
-        cwd: repoRoot,
-        globalConfigPath,
-        adapters,
-        stdout: planIo.stdout,
-        stderr: planIo.stderr,
-      },
-    );
+    const planCode = await runCli(["plan", "Short id plan", "--base", "main", "--foreground"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      adapters,
+      stdout: planIo.stdout,
+      stderr: planIo.stderr,
+    });
     expect(planCode).toBe(0);
 
     const runId = extractPlanRunId(planIo.getOut());
@@ -309,25 +292,18 @@ describe("CLI --thinking role propagation", () => {
 
   test("plan --foreground and replan pass the configured planner thinking level", async () => {
     const repoRoot = await createTempGitRepo();
-    const globalConfigPath = writeGlobalConfig([
-      "roles:",
-      "  planner:",
-      "    thinking: medium",
-    ]);
+    const globalConfigPath = writeGlobalConfig(["roles:", "  planner:", "    thinking: medium"]);
     const seen: Array<ThinkingLevel | undefined> = [];
     const adapters = createThinkingRecorder(seen);
 
     const planIo = createIoCapture();
-    const planCode = await runCli(
-      ["plan", "Thinking plan", "--base", "main", "--foreground"],
-      {
-        cwd: repoRoot,
-        globalConfigPath,
-        adapters,
-        stdout: planIo.stdout,
-        stderr: planIo.stderr,
-      },
-    );
+    const planCode = await runCli(["plan", "Thinking plan", "--base", "main", "--foreground"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      adapters,
+      stdout: planIo.stdout,
+      stderr: planIo.stderr,
+    });
     expect(planCode).toBe(0);
     expect(seen).toEqual(["medium"]);
     const runId = extractPlanRunId(planIo.getOut());
@@ -377,11 +353,7 @@ describe("CLI --thinking role propagation", () => {
 
   test("--thinking overrides the configured planner level for plan --foreground and replan", async () => {
     const repoRoot = await createTempGitRepo();
-    const globalConfigPath = writeGlobalConfig([
-      "roles:",
-      "  planner:",
-      "    thinking: medium",
-    ]);
+    const globalConfigPath = writeGlobalConfig(["roles:", "  planner:", "    thinking: medium"]);
     const seen: Array<ThinkingLevel | undefined> = [];
     const adapters = createThinkingRecorder(seen);
 
@@ -616,16 +588,13 @@ describe("CLI plan, replan, status, resume, abort", () => {
 
     // 2. replan
     const replanIo = createIoCapture();
-    const replanCode = await runCli(
-      ["replan", runId, "Merge t1 and t2 into a single task"],
-      {
-        cwd: repoRoot,
-        globalConfigPath,
-        adapters,
-        stdout: replanIo.stdout,
-        stderr: replanIo.stderr,
-      },
-    );
+    const replanCode = await runCli(["replan", runId, "Merge t1 and t2 into a single task"], {
+      cwd: repoRoot,
+      globalConfigPath,
+      adapters,
+      stdout: replanIo.stdout,
+      stderr: replanIo.stderr,
+    });
     expect(replanCode).toBe(0);
     const replannedTasks = JSON.parse(
       readFileSync(join(runDir, "tasks.json"), "utf-8"),
@@ -929,9 +898,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
       stdio: "ignore",
     });
-    const sleeperExited = new Promise<void>((resolve) =>
-      sleeper.once("exit", () => resolve()),
-    );
+    const sleeperExited = new Promise<void>((resolve) => sleeper.once("exit", () => resolve()));
     const livePid = sleeper.pid!;
 
     try {
@@ -1046,9 +1013,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     expect(plannerPrompt).toContain("Spec from nested cwd");
     expect(plannerCwd).toBe(repoRoot);
 
-    const plannedTasks = JSON.parse(
-      readFileSync(join(runDir, "tasks.json"), "utf-8"),
-    ) as TasksFile;
+    const plannedTasks = JSON.parse(readFileSync(join(runDir, "tasks.json"), "utf-8")) as TasksFile;
     expect(plannedTasks.repo_root).toBe(repoRoot);
     expect(readStateFile(join(runDir, "state.json")).repo_root).toBe(repoRoot);
 
@@ -1378,8 +1343,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
       expect(existsSync(join(runsDir, secondRunId, "tasks.json"))).toBe(true);
       expect(readFileSync(join(firstRunDir, "spec.md"), "utf-8")).toBe(firstSpec);
       expect(
-        (JSON.parse(readFileSync(join(firstRunDir, "tasks.json"), "utf-8")) as TasksFile)
-          .run_id,
+        (JSON.parse(readFileSync(join(firstRunDir, "tasks.json"), "utf-8")) as TasksFile).run_id,
       ).toBe(firstRunId);
     } finally {
       setSystemTime();
@@ -1525,9 +1489,7 @@ describe("CLI plan, replan, status, resume, abort", () => {
     const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
       stdio: "ignore",
     });
-    const sleeperExited = new Promise<void>((resolve) =>
-      sleeper.once("exit", () => resolve()),
-    );
+    const sleeperExited = new Promise<void>((resolve) => sleeper.once("exit", () => resolve()));
     const livePid = sleeper.pid!;
 
     try {
@@ -2202,9 +2164,7 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
     expect(() => parseCliArgs(["pr", "r1", "--title", "--draft"])).toThrow(
       /Missing value for flag --title/,
     );
-    expect(() => parseCliArgs(["pr", "r1", "--remote"])).toThrow(
-      /Missing value for flag --remote/,
-    );
+    expect(() => parseCliArgs(["pr", "r1", "--remote"])).toThrow(/Missing value for flag --remote/);
     expect(() => parseCliArgs(["pr", "r1", "--remote", "--dry-run"])).toThrow(
       /Missing value for flag --remote/,
     );
@@ -2212,7 +2172,9 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
 
   test("getUsageText documents pato pr and all of its flags", () => {
     const usage = getUsageText();
-    expect(usage).toContain("pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]");
+    expect(usage).toContain(
+      "pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
+    );
     expect(usage).toContain("--draft");
     expect(usage).toContain("--title <title>");
     expect(usage).toContain("--remote <name>");
@@ -2272,9 +2234,9 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
     writeStatusRun("20261228-170003-no-pr", {});
 
     const singleIo = createIoCapture();
-    expect(
-      await runCli(["status", "20261228-170001-single-pr"], { stdout: singleIo.stdout }),
-    ).toBe(0);
+    expect(await runCli(["status", "20261228-170001-single-pr"], { stdout: singleIo.stdout })).toBe(
+      0,
+    );
     expect(singleIo.getOut()).toContain(`PR:        ${apiPr}`);
 
     const multiIo = createIoCapture();
@@ -2339,7 +2301,12 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
     const io = createIoCapture();
     const code = await runCli(
       ["pr", runId, "--dry-run", "--draft", "--title", "Ship pato pr", "--remote", "origin"],
-      { cwd: repoRoot, stdout: io.stdout, stderr: io.stderr, prCommandRunner: recordingRunner(calls) },
+      {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        prCommandRunner: recordingRunner(calls),
+      },
     );
 
     expect(io.getErr()).toBe("");
@@ -2355,7 +2322,10 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
 
     expect(calls.gh).toEqual([]);
     expect(calls.git.some((args) => args[0] === "push")).toBe(false);
-    expect((await runGit(["show-ref", "--verify", "--quiet", "refs/heads/feat/pr-run"], remoteDir)).exitCode).not.toBe(0);
+    expect(
+      (await runGit(["show-ref", "--verify", "--quiet", "refs/heads/feat/pr-run"], remoteDir))
+        .exitCode,
+    ).not.toBe(0);
     expect(readStateFile(statePath).pr_url).toBeUndefined();
   });
 
@@ -2578,15 +2548,12 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
 
     const io = createIoCapture();
     expect(
-      await runCli(
-        ["pr", runId, "--draft", "--title", "Ship it now", "--remote", "upstream"],
-        {
-          cwd: repoRoot,
-          stdout: io.stdout,
-          stderr: io.stderr,
-          prCommandRunner: fakeRunner,
-        },
-      ),
+      await runCli(["pr", runId, "--draft", "--title", "Ship it now", "--remote", "upstream"], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        prCommandRunner: fakeRunner,
+      }),
     ).toBe(1);
     expect(io.getOut()).toContain(
       `pato pr ${computeRunHash(runId).slice(0, 7)} --draft --title 'Ship it now' --remote upstream`,
@@ -2646,9 +2613,7 @@ describe("Thin Pi extension (extensions/pi/index.ts)", () => {
 
   test("registers /pato command with completions and forwards valid subcommands", async () => {
     let registeredName = "";
-    let registeredOpts:
-      | Parameters<PiExtensionAPI["registerCommand"]>[1]
-      | undefined;
+    let registeredOpts: Parameters<PiExtensionAPI["registerCommand"]>[1] | undefined;
     const sentMessages: Array<{ customType: string; content: string }> = [];
 
     const mockPi: PiExtensionAPI = {

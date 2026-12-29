@@ -19,17 +19,8 @@ import {
   type AgentRunOptions,
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
-import {
-  branchExists,
-  getCurrentBranch,
-  getHeadSha,
-  runGit,
-} from "../src/engine/git.ts";
-import {
-  readStateFile,
-  runOrchestrator,
-  writeStateAtomic,
-} from "../src/engine/runner.ts";
+import { branchExists, getCurrentBranch, getHeadSha, runGit } from "../src/engine/git.ts";
+import { readStateFile, runOrchestrator, writeStateAtomic } from "../src/engine/runner.ts";
 import type {
   ReposMap,
   RunStatus,
@@ -243,9 +234,7 @@ function plannerResult(tasks: MockTaskSpec[]): AgentRunResult {
 
 function extractRunId(output: string): string {
   // Supports both `Run ID: <short-id> (<full-run-id>)` and `Run ID: <full-run-id>`.
-  const match = output.match(
-    /Run ID:\s+(?:[0-9a-f]{7,}\s+\((\S+)\)|(\S+))/,
-  );
+  const match = output.match(/Run ID:\s+(?:[0-9a-f]{7,}\s+\((\S+)\)|(\S+))/);
   expect(match).not.toBeNull();
   return (match![1] ?? match![2])!;
 }
@@ -359,11 +348,10 @@ function writeMultiRepoRunFixture(options: {
     "# Multi-repo merge\n\nMerge both repositories.\n",
     "utf-8",
   );
-  const tasks: Task[] =
-    options.tasks ?? [
-      makeTask("t1", "API work", "api", ["api-feature.txt"]),
-      makeTask("t2", "Web work", "web", ["web-feature.txt"]),
-    ];
+  const tasks: Task[] = options.tasks ?? [
+    makeTask("t1", "API work", "api", ["api-feature.txt"]),
+    makeTask("t2", "Web work", "web", ["web-feature.txt"]),
+  ];
   const tasksFile: TasksFile = {
     run_id: options.runId,
     base_branch: "main",
@@ -371,11 +359,7 @@ function writeMultiRepoRunFixture(options: {
     repos,
     tasks,
   };
-  writeFileSync(
-    join(runDir, "tasks.json"),
-    `${JSON.stringify(tasksFile, null, 2)}\n`,
-    "utf-8",
-  );
+  writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
   const statePath = join(runDir, "state.json");
   const startedAt = "2026-12-28T00:00:00.000Z";
   const state: StateFileInput = {
@@ -448,10 +432,7 @@ async function listFeatureCommitSubjects(
   baseRef: string,
   featureBranch: string,
 ): Promise<string[]> {
-  const res = await runGit(
-    ["log", "--format=%s", `${baseRef}..${featureBranch}`],
-    repoRoot,
-  );
+  const res = await runGit(["log", "--format=%s", `${baseRef}..${featureBranch}`], repoRoot);
   expect(res.exitCode).toBe(0);
   return res.stdout
     .split(/\r?\n/)
@@ -636,14 +617,10 @@ describe("multi-repo DAG execution and cross-repo diffs", () => {
     expect(await getCurrentBranch(webRepo)).toBe("develop");
 
     // Each repo receives only its own tasks' commits and files.
-    expect(
-      await listFeatureCommitSubjects(apiRepo, apiBaseBefore, featureBranch),
-    ).toEqual(["feat(t1): Add API contract"]);
-    const webSubjects = await listFeatureCommitSubjects(
-      webRepo,
-      webBaseBefore,
-      featureBranch,
-    );
+    expect(await listFeatureCommitSubjects(apiRepo, apiBaseBefore, featureBranch)).toEqual([
+      "feat(t1): Add API contract",
+    ]);
+    const webSubjects = await listFeatureCommitSubjects(webRepo, webBaseBefore, featureBranch);
     expect(webSubjects.sort()).toEqual(
       ["feat(t2): Consume API in web", "feat(t3): Add web theme"].sort(),
     );
@@ -658,28 +635,22 @@ describe("multi-repo DAG execution and cross-repo diffs", () => {
     expect(webFiles).toContain("web-theme.css");
     expect(webFiles).not.toContain("api-contract.ts");
 
-    expect(
-      (await runGit(["show", `${featureBranch}:api-contract.ts`], apiRepo)).stdout,
-    ).toBe(apiContractSource);
-    expect(
-      (await runGit(["show", `${featureBranch}:web-usage.ts`], webRepo)).stdout,
-    ).toContain("API_CONTRACT_VERSION");
+    expect((await runGit(["show", `${featureBranch}:api-contract.ts`], apiRepo)).stdout).toBe(
+      apiContractSource,
+    );
+    expect((await runGit(["show", `${featureBranch}:web-usage.ts`], webRepo)).stdout).toContain(
+      "API_CONTRACT_VERSION",
+    );
 
     // Downstream t2 prompt includes the exact upstream api commit diff inside the
     // Cross-Repo Upstream Changes section, labeled with the upstream task and repo.
     const t1Sha = state.tasks.t1?.commit_sha;
     expect(t1Sha).toBeTruthy();
     const t1Stat = (
-      await runGit(
-        ["show", "--stat", "--format=", "--no-color", t1Sha!],
-        apiRepo,
-      )
+      await runGit(["show", "--stat", "--format=", "--no-color", t1Sha!], apiRepo)
     ).stdout.trimEnd();
     const t1Patch = (
-      await runGit(
-        ["show", "--patch", "--format=", "--no-color", t1Sha!],
-        apiRepo,
-      )
+      await runGit(["show", "--patch", "--format=", "--no-color", t1Sha!], apiRepo)
     ).stdout.trimEnd();
     expect(t1Patch).toContain("diff --git a/api-contract.ts b/api-contract.ts");
     expect(t1Patch).toContain("+export const API_CONTRACT_VERSION = 2;");
@@ -696,10 +667,7 @@ describe("multi-repo DAG execution and cross-repo diffs", () => {
     const crossRepoHeading = "## Cross-Repo Upstream Changes";
     const crossRepoStart = t2Prompt.indexOf(crossRepoHeading);
     expect(crossRepoStart).toBeGreaterThanOrEqual(0);
-    const nextSectionStart = t2Prompt.indexOf(
-      "\n## ",
-      crossRepoStart + crossRepoHeading.length,
-    );
+    const nextSectionStart = t2Prompt.indexOf("\n## ", crossRepoStart + crossRepoHeading.length);
     const crossRepoSection =
       nextSectionStart === -1
         ? t2Prompt.slice(crossRepoStart)
@@ -813,9 +781,9 @@ exit 0
       // A user-level core.hooksPath would bypass the fixture hook, so pin the
       // repository-local hooks path to this repo's own hooks directory.
       expect((await runGit(["config", "core.hooksPath", hooksDir], repo)).exitCode).toBe(0);
-      expect(
-        (await runGit(["config", "--get", "core.hooksPath"], repo)).stdout.trim(),
-      ).toBe(hooksDir);
+      expect((await runGit(["config", "--get", "core.hooksPath"], repo)).stdout.trim()).toBe(
+        hooksDir,
+      );
     }
 
     let startedBuilders = 0;
@@ -875,9 +843,7 @@ exit 0
     expect(apiFiles).toContain("a2.txt");
     expect(apiFiles).not.toContain("w1.txt");
     const apiLog = await listFeatureCommitSubjects(apiRepo, "main", featureBranch);
-    expect(apiLog.sort()).toEqual(
-      ["feat(a1): API task one", "feat(a2): API task two"].sort(),
-    );
+    expect(apiLog.sort()).toEqual(["feat(a1): API task one", "feat(a2): API task two"].sort());
     expect(
       (await runGit(["rev-list", "--merges", `main..${featureBranch}`], apiRepo)).stdout.trim(),
     ).toBe("");
@@ -999,12 +965,12 @@ describe("per-repo gates and E2E gates", () => {
     expect(t1Prompts[1]).toContain("## Previous Attempt Failure Output");
     expect(t1Prompts[1]).toContain(apiGateCommand);
 
-    expect(
-      (await runGit(["show", `${featureBranch}:api-contract.ts`], apiRepo)).stdout,
-    ).toBe("v2\n");
-    expect(
-      (await runGit(["show", `${featureBranch}:web-usage.ts`], webRepo)).stdout,
-    ).toContain("API_CONTRACT_VERSION");
+    expect((await runGit(["show", `${featureBranch}:api-contract.ts`], apiRepo)).stdout).toBe(
+      "v2\n",
+    );
+    expect((await runGit(["show", `${featureBranch}:web-usage.ts`], webRepo)).stdout).toContain(
+      "API_CONTRACT_VERSION",
+    );
 
     const t1ShaValue = state.tasks.t1?.commit_sha;
     const t2ShaValue = state.tasks.t2?.commit_sha;
@@ -1054,9 +1020,7 @@ describe("per-repo gates and E2E gates", () => {
         output: "",
       },
     ]);
-    expect(
-      state.e2e_gates.results.map((result) => result.repo).sort(),
-    ).toEqual(["api", "web"]);
+    expect(state.e2e_gates.results.map((result) => result.repo).sort()).toEqual(["api", "web"]);
     expect(readFileSync(apiE2eMarker, "utf-8")).toBe("api-e2e");
     expect(readFileSync(webE2eMarker, "utf-8")).toBe("web-e2e");
 
@@ -1178,11 +1142,7 @@ describe("multi-repo pato merge", () => {
         flags.push("--keep-branch");
       }
 
-      const result = await merge(
-        runId,
-        flags,
-        createTempDir("pato-multi-exec-merge-cwd-"),
-      );
+      const result = await merge(runId, flags, createTempDir("pato-multi-exec-merge-cwd-"));
       expect(result.code).toBe(0);
       expect(result.out).toContain("across 2 repositories");
       expect(result.out).toContain("no-ff merge");
@@ -1208,9 +1168,7 @@ describe("multi-repo pato merge", () => {
         expect((await runGit(["log", "-1", "--pretty=%B"], repo)).stdout.trim()).toBe(
           customMessage,
         );
-        expect(
-          readFileSync(join(repo, featureFile), "utf-8"),
-        ).toContain(`feature for ${runId}`);
+        expect(readFileSync(join(repo, featureFile), "utf-8")).toContain(`feature for ${runId}`);
         expect(await branchExists(repo, fixture.featureBranch)).toBe(keepBranch);
       }
 
@@ -1246,11 +1204,7 @@ describe("multi-repo pato merge", () => {
     const apiBaseBefore = await getHeadSha(apiRepo);
     const webBaseBefore = await getHeadSha(webRepo);
 
-    const result = await merge(
-      runId,
-      ["--squash"],
-      createTempDir("pato-multi-exec-squash-cwd-"),
-    );
+    const result = await merge(runId, ["--squash"], createTempDir("pato-multi-exec-squash-cwd-"));
     expect(result.code).toBe(0);
     expect(result.out).toContain("squash merge");
     expect(result.out).toContain("across 2 repositories");
@@ -1297,18 +1251,10 @@ describe("multi-repo pato merge", () => {
       "# develop repo\n\ndirty local change\n",
       "utf-8",
     );
-    expect(
-      (await runGit(["status", "--porcelain"], fixture.apiRepo)).stdout.trim(),
-    ).toBe("");
-    expect(
-      (await runGit(["status", "--porcelain"], fixture.webRepo)).stdout.trim(),
-    ).not.toBe("");
+    expect((await runGit(["status", "--porcelain"], fixture.apiRepo)).stdout.trim()).toBe("");
+    expect((await runGit(["status", "--porcelain"], fixture.webRepo)).stdout.trim()).not.toBe("");
 
-    const result = await merge(
-      runId,
-      [],
-      createTempDir("pato-multi-exec-dirty-cwd-"),
-    );
+    const result = await merge(runId, [], createTempDir("pato-multi-exec-dirty-cwd-"));
     expect(result.code).toBe(1);
     expect(result.err).toContain('repository "web" failed pre-flight checks');
     expect(result.err).toContain("not clean");
@@ -1320,12 +1266,8 @@ describe("multi-repo pato merge", () => {
     expect(
       (await runGit(["rev-parse", fixture.featureBranch], fixture.apiRepo)).stdout.trim(),
     ).toBe(apiFeatureHeadBefore);
-    expect(
-      (await runGit(["status", "--porcelain"], fixture.apiRepo)).stdout.trim(),
-    ).toBe("");
-    expect(
-      (await runGit(["show", `main:api-feature.txt`], fixture.apiRepo)).exitCode,
-    ).not.toBe(0);
+    expect((await runGit(["status", "--porcelain"], fixture.apiRepo)).stdout.trim()).toBe("");
+    expect((await runGit(["show", `main:api-feature.txt`], fixture.apiRepo)).exitCode).not.toBe(0);
 
     // web was not merged either, and the user's dirty change was preserved.
     expect(await getHeadSha(fixture.webRepo)).toBe(webHeadBefore);
@@ -1361,7 +1303,9 @@ describe("multi-repo pato merge", () => {
     expect((await runGit(["checkout", "develop"], webRepo)).exitCode).toBe(0);
     writeFileSync(join(webRepo, "shared.txt"), "develop change\n", "utf-8");
     expect((await runGit(["add", "-A"], webRepo)).exitCode).toBe(0);
-    expect((await runGit(["commit", "-m", "develop conflicting change"], webRepo)).exitCode).toBe(0);
+    expect((await runGit(["commit", "-m", "develop conflicting change"], webRepo)).exitCode).toBe(
+      0,
+    );
 
     const fixture = writeMultiRepoRunFixture({
       runId,
@@ -1373,17 +1317,11 @@ describe("multi-repo pato merge", () => {
     const webHeadBefore = await getHeadSha(webRepo);
     const mergeHeadPath = resolve(
       webRepo,
-      (
-        await runGit(["rev-parse", "--git-path", "MERGE_HEAD"], webRepo)
-      ).stdout.trim(),
+      (await runGit(["rev-parse", "--git-path", "MERGE_HEAD"], webRepo)).stdout.trim(),
     );
     expect(existsSync(mergeHeadPath)).toBe(false);
 
-    const result = await merge(
-      runId,
-      [],
-      createTempDir("pato-multi-exec-conflict-cwd-"),
-    );
+    const result = await merge(runId, [], createTempDir("pato-multi-exec-conflict-cwd-"));
     expect(result.code).toBe(1);
     expect(result.err).toContain("Failed to merge run");
     expect(result.err).toContain('repository "web"');
@@ -1407,15 +1345,13 @@ describe("multi-repo pato merge", () => {
     // web was rolled back to its exact pre-merge state with no in-progress merge artifacts.
     expect(await getHeadSha(webRepo)).toBe(webHeadBefore);
     expect(await getCurrentBranch(webRepo)).toBe("develop");
-    expect(
-      (await runGit(["status", "--porcelain"], webRepo)).stdout.trim(),
-    ).toBe("");
+    expect((await runGit(["status", "--porcelain"], webRepo)).stdout.trim()).toBe("");
     expect(existsSync(mergeHeadPath)).toBe(false);
     expect(readFileSync(join(webRepo, "shared.txt"), "utf-8")).toBe("develop change\n");
     expect(await branchExists(webRepo, featureBranch)).toBe(true);
-    expect(
-      (await runGit(["show", `${featureBranch}:shared.txt`], webRepo)).stdout,
-    ).toBe("feature change\n");
+    expect((await runGit(["show", `${featureBranch}:shared.txt`], webRepo)).stdout).toBe(
+      "feature change\n",
+    );
 
     const state = readStateFile(fixture.statePath);
     expect(state.merged_at).toBeNull();
@@ -1472,22 +1408,13 @@ describe("multi-repo pato abort", () => {
         ).exitCode,
       ).toBe(0);
       expect(
-        (
-          await runGit(["update-ref", `refs/pato/${runId}/extra-${alias}`, "HEAD"], repo)
-        ).exitCode,
+        (await runGit(["update-ref", `refs/pato/${runId}/extra-${alias}`, "HEAD"], repo)).exitCode,
       ).toBe(0);
-      expect(
-        (await runGit(["branch", `keep-${alias}`, featureBranch], repo)).exitCode,
-      ).toBe(0);
+      expect((await runGit(["branch", `keep-${alias}`, featureBranch], repo)).exitCode).toBe(0);
 
       const refsBefore = (
         await runGit(
-          [
-            "for-each-ref",
-            "--format=%(refname)",
-            `refs/heads/pato/${runId}`,
-            `refs/pato/${runId}`,
-          ],
+          ["for-each-ref", "--format=%(refname)", `refs/heads/pato/${runId}`, `refs/pato/${runId}`],
           repo,
         )
       ).stdout;
@@ -1516,16 +1443,9 @@ describe("multi-repo pato abort", () => {
       repos,
       tasks,
     };
-    writeFileSync(
-      join(runDir, "tasks.json"),
-      `${JSON.stringify(tasksFile, null, 2)}\n`,
-      "utf-8",
-    );
+    writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
     const now = new Date().toISOString();
-    const taskState = (
-      repo: string,
-      worktree: string,
-    ): TaskState => ({
+    const taskState = (repo: string, worktree: string): TaskState => ({
       repo,
       status: "running",
       attempts: 1,
@@ -1579,16 +1499,16 @@ describe("multi-repo pato abort", () => {
       const worktreeList = (await runGit(["worktree", "list", "--porcelain"], repo)).stdout;
       expect(worktreeList).not.toContain(paths.taskWorktreePath);
       expect(worktreeList).not.toContain(paths.orphanWorktreePath);
-      expect(worktreeList.trim().split("\n").filter((line) => line.startsWith("worktree "))).toHaveLength(1);
+      expect(
+        worktreeList
+          .trim()
+          .split("\n")
+          .filter((line) => line.startsWith("worktree ")),
+      ).toHaveLength(1);
 
       const remainingRefs = (
         await runGit(
-          [
-            "for-each-ref",
-            "--format=%(refname)",
-            `refs/heads/pato/${runId}`,
-            `refs/pato/${runId}`,
-          ],
+          ["for-each-ref", "--format=%(refname)", `refs/heads/pato/${runId}`, `refs/pato/${runId}`],
           repo,
         )
       ).stdout.trim();

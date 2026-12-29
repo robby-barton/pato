@@ -50,9 +50,7 @@ function getAppendSystemPromptFilePath(logPath: string, index: number): string {
   );
 }
 
-function normalizeAppendSystemPrompts(
-  value: string | string[] | undefined,
-): string[] {
+function normalizeAppendSystemPrompts(value: string | string[] | undefined): string[] {
   if (value === undefined) {
     return [];
   }
@@ -91,10 +89,7 @@ function writePromptFiles(opts: AgentRunOptions): PiPromptFiles {
  * - User prompts are delivered via `stdin`.
  * - System prompts and appended system prompts are passed as file paths.
  */
-export function buildPiArgs(
-  opts: AgentRunOptions,
-  promptFiles?: PiPromptFiles,
-): string[] {
+export function buildPiArgs(opts: AgentRunOptions, promptFiles?: PiPromptFiles): string[] {
   const args: string[] = [
     "-p",
     "--mode",
@@ -124,8 +119,7 @@ export function buildPiArgs(
   }
 
   if (opts.systemPrompt.trim().length > 0) {
-    const systemPromptPath =
-      promptFiles?.systemPromptPath ?? getSystemPromptFilePath(opts.logPath);
+    const systemPromptPath = promptFiles?.systemPromptPath ?? getSystemPromptFilePath(opts.logPath);
     args.push("--system-prompt", systemPromptPath);
   }
 
@@ -226,9 +220,7 @@ export function extractAssistantTextFromPiJsonl(stdout: string): string | null {
       }
     } else if (type === "message_update") {
       sawPiEvent = true;
-      const sub = event.assistantMessageEvent as
-        | { type?: unknown; delta?: unknown }
-        | undefined;
+      const sub = event.assistantMessageEvent as { type?: unknown; delta?: unknown } | undefined;
       if (sub && sub.type === "text_delta" && typeof sub.delta === "string") {
         textDeltas.push(sub.delta);
       }
@@ -248,10 +240,7 @@ export class PiAdapter implements AgentAdapter {
   readonly name = "pi";
   private readonly executable: string;
   private readonly hardKillGraceMs: number;
-  private readonly buildArgsFn: (
-    opts: AgentRunOptions,
-    promptFiles?: PiPromptFiles,
-  ) => string[];
+  private readonly buildArgsFn: (opts: AgentRunOptions, promptFiles?: PiPromptFiles) => string[];
   private readonly env?: Record<string, string | undefined>;
 
   constructor(options: PiAdapterOptions = {}) {
@@ -434,13 +423,14 @@ export class PiAdapter implements AgentAdapter {
         logStream.write(chunk);
 
         stdoutLineBuffer += chunk.toString("utf-8");
-        let newlineIdx: number;
-        while ((newlineIdx = stdoutLineBuffer.indexOf("\n")) !== -1) {
+        let newlineIdx = stdoutLineBuffer.indexOf("\n");
+        while (newlineIdx !== -1) {
           const line = stdoutLineBuffer.slice(0, newlineIdx).trim();
           stdoutLineBuffer = stdoutLineBuffer.slice(newlineIdx + 1);
           if (line.length > 0) {
             processJsonlLine(line);
           }
+          newlineIdx = stdoutLineBuffer.indexOf("\n");
         }
       });
 
@@ -469,11 +459,15 @@ export class PiAdapter implements AgentAdapter {
         const extracted = extractAssistantTextFromPiJsonl(stdout);
         const rawOutput = extracted ?? (stdout.length > 0 ? stdout : stderr);
         const exitCode = aborted
-          ? (code && code !== 0 ? code : 143)
+          ? code && code !== 0
+            ? code
+            : 143
           : timedOut
             ? (code ?? 124)
             : maxTurnsReached
-              ? (code && code !== 0 ? code : 1)
+              ? code && code !== 0
+                ? code
+                : 1
               : (code ?? 1);
 
         closeLogAnd(() => {

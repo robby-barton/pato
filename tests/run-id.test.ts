@@ -5,9 +5,9 @@ import {
   formatShortIds,
   MIN_PREFIX_LENGTH,
   MIN_SHORT_ID_LENGTH,
+  type RunIdCandidateInfo,
   RunIdError,
   resolveRunId,
-  type RunIdCandidateInfo,
 } from "../src/engine/run-id.ts";
 
 /** Pads a hash prefix to a full 64-char lowercase hex string. */

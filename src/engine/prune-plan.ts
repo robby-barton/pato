@@ -7,7 +7,7 @@
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { TasksFileBaseSchema, type ReposMap, type StateFile } from "../schemas.ts";
+import { type ReposMap, type StateFile, TasksFileBaseSchema } from "../schemas.ts";
 import {
   getGitCommonDir,
   isBranchMerged,
@@ -801,7 +801,10 @@ export async function buildPrunePlan(options: PruneOptions): Promise<PrunePlan> 
     // A surviving copy of the same run ID still owns the git resources, and a run ID that
     // is not a single ref component could reach into another run's namespace.
     if (plan.survivingRunIds.has(runId)) {
-      warnForRun(entry, "a surviving run has the same run ID; only the state directory will be removed");
+      warnForRun(
+        entry,
+        "a surviving run has the same run ID; only the state directory will be removed",
+      );
       continue;
     }
     if (/[/\\]|\.\./.test(runId)) {

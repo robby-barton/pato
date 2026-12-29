@@ -158,9 +158,7 @@ function resultText(result: unknown): string {
   if (typeof result === "string") {
     return sanitizeText(result);
   }
-  const blocks = isRecord(result)
-    ? contentBlocks(result.content)
-    : contentBlocks(result);
+  const blocks = isRecord(result) ? contentBlocks(result.content) : contentBlocks(result);
   return blocks
     .filter((block) => block.type === "text")
     .map((block) => asString(block.text) ?? "")
@@ -354,8 +352,7 @@ export function createJsonlFormatter(options: JsonlFormatterOptions = {}): Jsonl
   const clock = createClock(options.timeZone);
   const c = (text: string, style: string): string => paint(text, style, color);
 
-  const stamp = (date: Date | null): string =>
-    date ? `${c(`[${clock(date)}]`, ANSI.dim)} ` : "";
+  const stamp = (date: Date | null): string => (date ? `${c(`[${clock(date)}]`, ANSI.dim)} ` : "");
 
   const indentLines = (text: string, style = ""): string[] =>
     text.split("\n").map((line) => `  ${c(line, style)}`);
@@ -824,8 +821,7 @@ export function renderLogContent(content: string, options: RenderLogContentOptio
   }
   entries.push(...formatter.flush());
 
-  const selected =
-    tail === undefined ? entries : tail === 0 ? [] : entries.slice(-tail);
+  const selected = tail === undefined ? entries : tail === 0 ? [] : entries.slice(-tail);
   return selected.length > 0 ? `${selected.join("\n")}\n` : "";
 }
 
@@ -865,7 +861,10 @@ function modelCandidate(event: JsonObject): ModelCandidate | undefined {
  * Qualifies `candidate` as `provider/model`, keeping `previous` when the candidate merely repeats
  * its full model identifier without naming the provider.
  */
-function mergeModel(previous: ModelCandidate | undefined, candidate: ModelCandidate): ModelCandidate {
+function mergeModel(
+  previous: ModelCandidate | undefined,
+  candidate: ModelCandidate,
+): ModelCandidate {
   const { model, provider } = candidate;
   if (provider !== undefined) {
     const qualified = model.startsWith(`${provider}/`) ? model : `${provider}/${model}`;

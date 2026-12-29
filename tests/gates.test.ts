@@ -2,12 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  formatGateFailures,
-  matchGates,
-  runCommands,
-  runGates,
-} from "../src/engine/gates.ts";
+import { formatGateFailures, matchGates, runCommands, runGates } from "../src/engine/gates.ts";
 
 const tempDirs: string[] = [];
 
@@ -32,7 +27,10 @@ describe("matchGates", () => {
   };
 
   test("matches only glob patterns covering changed files", () => {
-    const matched = matchGates(["backend/auth/oauth.go", "backend/auth/oauth_test.go"], sampleGates);
+    const matched = matchGates(
+      ["backend/auth/oauth.go", "backend/auth/oauth_test.go"],
+      sampleGates,
+    );
     expect(matched.matchedGroups).toHaveLength(1);
     expect(matched.matchedGroups[0]?.pattern).toBe("backend/**");
     expect(matched.matchedGroups[0]?.matchedFiles).toEqual([
@@ -43,19 +41,9 @@ describe("matchGates", () => {
   });
 
   test("deduplicates shared commands across multiple matched patterns while preserving order", () => {
-    const matched = matchGates(
-      ["frontend/src/App.tsx", "shared/utils/date.ts"],
-      sampleGates,
-    );
-    expect(matched.matchedGroups.map((g) => g.pattern)).toEqual([
-      "frontend/**",
-      "shared/**/*.ts",
-    ]);
-    expect(matched.commands).toEqual([
-      "npm run typecheck",
-      "npm test -- --run",
-      "bun test shared",
-    ]);
+    const matched = matchGates(["frontend/src/App.tsx", "shared/utils/date.ts"], sampleGates);
+    expect(matched.matchedGroups.map((g) => g.pattern)).toEqual(["frontend/**", "shared/**/*.ts"]);
+    expect(matched.commands).toEqual(["npm run typecheck", "npm test -- --run", "bun test shared"]);
   });
 
   test("normalizes backslashes and leading ./ and matches dotfiles", () => {
@@ -63,10 +51,7 @@ describe("matchGates", () => {
       ["./backend\\api\\handler.go", "frontend/.eslintrc.json"],
       sampleGates,
     );
-    expect(matched.matchedGroups.map((g) => g.pattern)).toEqual([
-      "backend/**",
-      "frontend/**",
-    ]);
+    expect(matched.matchedGroups.map((g) => g.pattern)).toEqual(["backend/**", "frontend/**"]);
   });
 
   test("returns empty matches when no files match or changedFiles is empty", () => {
@@ -85,12 +70,8 @@ describe("runGates & runCommands", () => {
   test("executes only matching commands and does not run unmatched gates", async () => {
     const cwd = makeTempDir("pato-gates-test-");
     const gates: Record<string, string[]> = {
-      "backend/**": [
-        "echo 'backend-ok' && touch backend.ran",
-      ],
-      "frontend/**": [
-        "echo 'frontend-should-not-run' && touch frontend.ran",
-      ],
+      "backend/**": ["echo 'backend-ok' && touch backend.ran"],
+      "frontend/**": ["echo 'frontend-should-not-run' && touch frontend.ran"],
     };
 
     const result = await runGates({
@@ -113,10 +94,7 @@ describe("runGates & runCommands", () => {
   test("captures stdout, stderr, and non-zero exit codes on failing gates", async () => {
     const cwd = makeTempDir("pato-gates-fail-");
     const gates: Record<string, string[]> = {
-      "src/**": [
-        "echo 'out-1' && echo 'err-1' >&2 && exit 2",
-        "echo 'out-2' && exit 0",
-      ],
+      "src/**": ["echo 'out-1' && echo 'err-1' >&2 && exit 2", "echo 'out-2' && exit 0"],
     };
 
     const result = await runGates({
@@ -138,10 +116,7 @@ describe("runGates & runCommands", () => {
   test("supports failFast to stop after the first failing gate", async () => {
     const cwd = makeTempDir("pato-gates-fast-");
     const gates: Record<string, string[]> = {
-      "src/**": [
-        "echo 'first-fail' >&2 && exit 1",
-        "touch second.ran",
-      ],
+      "src/**": ["echo 'first-fail' >&2 && exit 1", "touch second.ran"],
     };
 
     const result = await runGates({
@@ -171,10 +146,9 @@ describe("runGates & runCommands", () => {
 
   test("runCommands executes sequential e2e_gates commands in cwd", async () => {
     const cwd = makeTempDir("pato-gates-e2e-");
-    const result = await runCommands(
-      ["echo 'step1' > log.txt", "echo 'step2' >> log.txt"],
-      { cwd },
-    );
+    const result = await runCommands(["echo 'step1' > log.txt", "echo 'step2' >> log.txt"], {
+      cwd,
+    });
 
     expect(result.passed).toBe(true);
     expect(result.results).toHaveLength(2);

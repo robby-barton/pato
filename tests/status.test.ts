@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -231,7 +231,9 @@ describe("bare pato status: no active runs in scope", () => {
       });
 
       const bare = await stdoutOf(["status"], repo);
-      expect(bare).toBe(`No active runs — showing most recent\n\n${await stdoutOf(["status", newestId], repo)}`);
+      expect(bare).toBe(
+        `No active runs — showing most recent\n\n${await stdoutOf(["status", newestId], repo)}`,
+      );
       expect(bare).toContain(`Run:       ${newestId}`);
       expect(bare).toContain(`Status:    ${kind.display}`);
       expect(bare).not.toContain("elsewhere-running");
@@ -256,7 +258,12 @@ describe("bare pato status: no runs in scope", () => {
   test("prints 'No runs found.' when runs exist but none belong to the current repo", async () => {
     const repo = await initTempRepo("empty-scope-app");
     const other = await initTempRepo("empty-scope-other");
-    writeRun({ runId: "only-elsewhere", status: "running", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: other });
+    writeRun({
+      runId: "only-elsewhere",
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: other,
+    });
 
     expect(await stdoutOf(["status"], repo)).toBe("No runs found.\n");
     expect(await stdoutOf(["status", "--json"], repo)).toBe("[]\n");
@@ -275,7 +282,12 @@ describe("bare pato status: exactly one active run in scope", () => {
         repoRoot: repo,
         tasks: status === "planning" ? [] : ["merged", "running"],
       });
-      writeRun({ runId: "newer-completed", status: "completed", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repo });
+      writeRun({
+        runId: "newer-completed",
+        status: "completed",
+        startedAt: "2026-12-27T10:00:00.000Z",
+        repoRoot: repo,
+      });
       writeRun({
         runId: "newest-merged",
         status: "completed",
@@ -287,7 +299,7 @@ describe("bare pato status: exactly one active run in scope", () => {
       const bare = await stdoutOf(["status"], repo);
       expect(bare).toBe(await stdoutOf(["status", runId], repo));
       expect(bare).not.toContain("No active runs");
-      expect(bare).not.toContain("Run \"pato status <id>\" for details.");
+      expect(bare).not.toContain('Run "pato status <id>" for details.');
       expect(bare).toContain(`Run:       ${runId}`);
       expect(bare).toContain(`Status:    ${status}`);
 
@@ -304,8 +316,18 @@ describe("bare pato status: two or more active runs in scope", () => {
   const truncatedGoal = `${longPrompt.slice(0, 47).trimEnd()}...`;
 
   function writeDashboardFixtures(repo: string, other: string): void {
-    writeRun({ runId: "dash-planning", status: "planning", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repo });
-    writeRun({ runId: "dash-awaiting", status: "awaiting_approval", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repo });
+    writeRun({
+      runId: "dash-planning",
+      status: "planning",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repo,
+    });
+    writeRun({
+      runId: "dash-awaiting",
+      status: "awaiting_approval",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repo,
+    });
     writeRun({
       runId: "dash-running",
       status: "running",
@@ -323,7 +345,12 @@ describe("bare pato status: two or more active runs in scope", () => {
       spec: "Short goal\n",
     });
     // Inactive runs in the same repo are excluded from the dashboard.
-    writeRun({ runId: "dash-completed", status: "completed", startedAt: "2026-12-28T11:00:00.000Z", repoRoot: repo });
+    writeRun({
+      runId: "dash-completed",
+      status: "completed",
+      startedAt: "2026-12-28T11:00:00.000Z",
+      repoRoot: repo,
+    });
     writeRun({
       runId: "dash-merged",
       status: "completed",
@@ -332,7 +359,12 @@ describe("bare pato status: two or more active runs in scope", () => {
       repoRoot: repo,
     });
     // An active run in another repo is excluded from this repo's dashboard.
-    writeRun({ runId: "dash-other-repo", status: "running", startedAt: "2026-12-28T13:00:00.000Z", repoRoot: other });
+    writeRun({
+      runId: "dash-other-repo",
+      status: "running",
+      startedAt: "2026-12-28T13:00:00.000Z",
+      repoRoot: other,
+    });
   }
 
   test("renders a compact dashboard with 7-char short IDs, statuses, progress, local timestamps, and a footer", async () => {
@@ -448,15 +480,40 @@ describe("bare pato status: two or more active runs in scope", () => {
       api: { path: api, base_branch: "main", feature_branch: "feat/multi" },
       web: { path: web, base_branch: "main", feature_branch: "feat/multi" },
     };
-    writeRun({ runId: "multi-run", status: "running", startedAt: "2026-12-27T10:00:00.000Z", repos, tasks: ["pending"] });
-    writeRun({ runId: "api-only", status: "planning", startedAt: "2026-12-28T10:00:00.000Z", repoRoot: api });
+    writeRun({
+      runId: "multi-run",
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repos,
+      tasks: ["pending"],
+    });
+    writeRun({
+      runId: "api-only",
+      status: "planning",
+      startedAt: "2026-12-28T10:00:00.000Z",
+      repoRoot: api,
+    });
 
     const ids = shortIdsForStoredRuns();
     const fromApi = await stdoutOf(["status"], api);
     const rows = dashboardRows(fromApi);
     expect(rows).toEqual([
-      [ids.get("api-only")!, "planning", "planning", formatLocalTimestamp("2026-12-28T10:00:00.000Z"), "svc-api", "-"],
-      [ids.get("multi-run")!, "running", "0/1 merged", formatLocalTimestamp("2026-12-27T10:00:00.000Z"), "api,web", "-"],
+      [
+        ids.get("api-only")!,
+        "planning",
+        "planning",
+        formatLocalTimestamp("2026-12-28T10:00:00.000Z"),
+        "svc-api",
+        "-",
+      ],
+      [
+        ids.get("multi-run")!,
+        "running",
+        "0/1 merged",
+        formatLocalTimestamp("2026-12-27T10:00:00.000Z"),
+        "api,web",
+        "-",
+      ],
     ]);
 
     // From the web repo only the multi-repo run is in scope, so it renders as a single full view.
@@ -470,9 +527,24 @@ describe("bare pato status: repo scoping", () => {
   test("ignores active runs from other repos when run inside a git repo", async () => {
     const repoA = await initTempRepo("scope-a");
     const repoB = await initTempRepo("scope-b");
-    writeRun({ runId: "a-running", status: "running", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "b-planning", status: "planning", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoB });
-    writeRun({ runId: "b-running", status: "running", startedAt: "2026-12-28T10:00:00.000Z", repoRoot: repoB });
+    writeRun({
+      runId: "a-running",
+      status: "running",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "b-planning",
+      status: "planning",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repoB,
+    });
+    writeRun({
+      runId: "b-running",
+      status: "running",
+      startedAt: "2026-12-28T10:00:00.000Z",
+      repoRoot: repoB,
+    });
 
     // Repo A has one active run; repo B's two active runs must not turn this into a dashboard.
     const fromA = await stdoutOf(["status"], repoA);
@@ -483,74 +555,146 @@ describe("bare pato status: repo scoping", () => {
     // Repo B sees its own two active runs as a dashboard and nothing from A.
     const ids = shortIdsForStoredRuns();
     const fromB = await stdoutOf(["status"], repoB);
-    expect(dashboardRows(fromB).map((row) => row[0])).toEqual([ids.get("b-running"), ids.get("b-planning")]);
+    expect(dashboardRows(fromB).map((row) => row[0])).toEqual([
+      ids.get("b-running"),
+      ids.get("b-planning"),
+    ]);
     expect(fromB).not.toContain(ids.get("a-running")!);
   });
 
   test("falls back to the most recent run in the current repo rather than another repo's active run", async () => {
     const repoA = await initTempRepo("fallback-scope-a");
     const repoB = await initTempRepo("fallback-scope-b");
-    writeRun({ runId: "a-completed", status: "completed", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "b-running", status: "running", startedAt: "2026-12-28T10:00:00.000Z", repoRoot: repoB });
+    writeRun({
+      runId: "a-completed",
+      status: "completed",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "b-running",
+      status: "running",
+      startedAt: "2026-12-28T10:00:00.000Z",
+      repoRoot: repoB,
+    });
 
     const bare = await stdoutOf(["status"], repoA);
-    expect(bare).toBe(`No active runs — showing most recent\n\n${await stdoutOf(["status", "a-completed"], repoA)}`);
+    expect(bare).toBe(
+      `No active runs — showing most recent\n\n${await stdoutOf(["status", "a-completed"], repoA)}`,
+    );
     expect(bare).not.toContain("b-running");
   });
 
   test("--all includes active runs from other repos when the current repo has none", async () => {
     const repoA = await initTempRepo("all-single-a");
     const repoB = await initTempRepo("all-single-b");
-    writeRun({ runId: "a-completed", status: "completed", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "b-running", status: "running", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoB });
+    writeRun({
+      runId: "a-completed",
+      status: "completed",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "b-running",
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repoB,
+    });
 
     const withAll = await stdoutOf(["status", "--all"], repoA);
     expect(withAll).toBe(await stdoutOf(["status", "b-running"], repoA));
     expect(withAll).not.toContain("No active runs");
 
-    expect(JSON.parse(await stdoutOf(["status", "--all", "--json"], repoA)).run_id).toBe("b-running");
+    expect(JSON.parse(await stdoutOf(["status", "--all", "--json"], repoA)).run_id).toBe(
+      "b-running",
+    );
   });
 
   test("--all combines active runs from every repo into the dashboard", async () => {
     const repoA = await initTempRepo("all-dash-a");
     const repoB = await initTempRepo("all-dash-b");
-    writeRun({ runId: "a-running", status: "running", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "b-awaiting", status: "awaiting_approval", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoB });
+    writeRun({
+      runId: "a-running",
+      status: "running",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "b-awaiting",
+      status: "awaiting_approval",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repoB,
+    });
 
     // Without --all the single repo-A run is shown in full.
     expect(await stdoutOf(["status"], repoA)).toBe(await stdoutOf(["status", "a-running"], repoA));
 
     const ids = shortIdsForStoredRuns();
     const withAll = await stdoutOf(["status", "--all"], repoA);
-    expect(dashboardRows(withAll).map((row) => row[0])).toEqual([ids.get("b-awaiting"), ids.get("a-running")]);
+    expect(dashboardRows(withAll).map((row) => row[0])).toEqual([
+      ids.get("b-awaiting"),
+      ids.get("a-running"),
+    ]);
     expect(withAll.endsWith('\nRun "pato status <id>" for details.\n')).toBe(true);
 
-    const json = JSON.parse(await stdoutOf(["status", "--all", "--json"], repoA)) as Array<{ run_id: string }>;
+    const json = JSON.parse(await stdoutOf(["status", "--all", "--json"], repoA)) as Array<{
+      run_id: string;
+    }>;
     expect(json.map((run) => run.run_id)).toEqual(["b-awaiting", "a-running"]);
   });
 
   test("outside any git repo, bare status includes active runs from every repo", async () => {
     const repoA = await initTempRepo("nongit-a");
     const repoB = await initTempRepo("nongit-b");
-    writeRun({ runId: "a-running", status: "running", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "b-partial", status: "partial_failure", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoB });
+    writeRun({
+      runId: "a-running",
+      status: "running",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "b-partial",
+      status: "partial_failure",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repoB,
+    });
     const nonGit = createTempDir("pato-status-nongit-");
 
     const human = await stdoutOf(["status"], nonGit);
     expect(human).toBe(await stdoutOf(["status", "--all"], nonGit));
     const ids = shortIdsForStoredRuns();
-    expect(dashboardRows(human).map((row) => row[0])).toEqual([ids.get("b-partial"), ids.get("a-running")]);
+    expect(dashboardRows(human).map((row) => row[0])).toEqual([
+      ids.get("b-partial"),
+      ids.get("a-running"),
+    ]);
 
-    const json = JSON.parse(await stdoutOf(["status", "--json"], nonGit)) as Array<{ run_id: string }>;
+    const json = JSON.parse(await stdoutOf(["status", "--json"], nonGit)) as Array<{
+      run_id: string;
+    }>;
     expect(json.map((run) => run.run_id)).toEqual(["b-partial", "a-running"]);
   });
 
   test("explicit <run-id> resolves any run regardless of current repo or other active runs", async () => {
     const repoA = await initTempRepo("explicit-a");
     const repoB = await initTempRepo("explicit-b");
-    writeRun({ runId: "a-planning", status: "planning", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "a-running", status: "running", startedAt: "2026-12-27T10:00:00.000Z", repoRoot: repoA });
-    writeRun({ runId: "b-completed", status: "completed", startedAt: "2026-12-25T10:00:00.000Z", repoRoot: repoB });
+    writeRun({
+      runId: "a-planning",
+      status: "planning",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "a-running",
+      status: "running",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      repoRoot: repoA,
+    });
+    writeRun({
+      runId: "b-completed",
+      status: "completed",
+      startedAt: "2026-12-25T10:00:00.000Z",
+      repoRoot: repoB,
+    });
     const nonGit = createTempDir("pato-status-nongit-");
 
     const fromB = await stdoutOf(["status", "b-completed"], repoB);
@@ -571,9 +715,19 @@ describe("bare pato status: repo scoping", () => {
     symlinkSync(repoA, linkToA);
 
     // Recorded through the symlink path.
-    writeRun({ runId: "via-link", status: "running", startedAt: "2026-12-26T10:00:00.000Z", repoRoot: linkToA });
+    writeRun({
+      runId: "via-link",
+      status: "running",
+      startedAt: "2026-12-26T10:00:00.000Z",
+      repoRoot: linkToA,
+    });
     // No repo_root in state.json; only tasks.json knows which repo it belongs to.
-    writeRun({ runId: "via-tasks", status: "planning", startedAt: "2026-12-27T10:00:00.000Z", tasksRepoRoot: repoA });
+    writeRun({
+      runId: "via-tasks",
+      status: "planning",
+      startedAt: "2026-12-27T10:00:00.000Z",
+      tasksRepoRoot: repoA,
+    });
     // Spans repo A (through a symlink) and repo B.
     writeRun({
       runId: "multi-link",
@@ -593,7 +747,9 @@ describe("bare pato status: repo scoping", () => {
         ids.get("via-tasks"),
         ids.get("via-link"),
       ]);
-      const json = JSON.parse(await stdoutOf(["status", "--json"], cwd)) as Array<{ run_id: string }>;
+      const json = JSON.parse(await stdoutOf(["status", "--json"], cwd)) as Array<{
+        run_id: string;
+      }>;
       expect(json.map((run) => run.run_id)).toEqual(["multi-link", "via-tasks", "via-link"]);
     }
 

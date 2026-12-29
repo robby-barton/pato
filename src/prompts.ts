@@ -83,9 +83,7 @@ function formatContextFilesSection(contextFiles: LoadedContextFile[]): string {
   if (contextFiles.length === 0) {
     return "";
   }
-  const parts = contextFiles.map(
-    (file) => `### ${file.path}\n\n${file.content}`,
-  );
+  const parts = contextFiles.map((file) => `### ${file.path}\n\n${file.content}`);
   return `## Repository Context Files\n\n${parts.join("\n\n")}`;
 }
 
@@ -256,8 +254,7 @@ export function truncatePromptContext(
   const kept = text.slice(0, splitAt);
   const omitted = text.slice(splitAt);
   const omittedBytes = Buffer.byteLength(omitted, "utf-8");
-  const omittedLines =
-    omitted.length === 0 ? 0 : omitted.replace(/^\n/, "").split("\n").length;
+  const omittedLines = omitted.length === 0 ? 0 : omitted.replace(/^\n/, "").split("\n").length;
   const marker = buildMarker(omittedBytes, omittedLines);
 
   if (kept.length + marker.length <= maxChars) {
@@ -303,9 +300,7 @@ function createDiffFence(diff: string): string {
   return "`".repeat(Math.max(3, maxBacktickRun + 1));
 }
 
-function formatCrossRepoChangesSection(
-  changes: CrossRepoUpstreamChange[],
-): string {
+function formatCrossRepoChangesSection(changes: CrossRepoUpstreamChange[]): string {
   const rendered = changes
     .filter((change) => change.diff.trim().length > 0)
     .map((change) => {
@@ -332,9 +327,7 @@ export function buildBuilderPrompt(options: BuildBuilderPromptOptions): string {
   ];
 
   if (task.files.length > 0) {
-    sections.push(
-      `## Target Files\n\n${task.files.map((f) => `- \`${f}\``).join("\n")}`,
-    );
+    sections.push(`## Target Files\n\n${task.files.map((f) => `- \`${f}\``).join("\n")}`);
   }
 
   if (task.acceptance_criteria.length > 0) {
@@ -425,20 +418,14 @@ export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions)
   const trimmedDiff = diff.trim();
   const renderedDiff =
     trimmedDiff.length > 0
-      ? truncatePromptContext(
-          trimmedDiff,
-          options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS,
-          {
-            label: "git diff",
-            ref: options.diffBaseRef ? options.diffBaseRef.slice(0, 12) : undefined,
-            path: options.fullDiffPath,
-          },
-        ).text
+      ? truncatePromptContext(trimmedDiff, options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS, {
+          label: "git diff",
+          ref: options.diffBaseRef ? options.diffBaseRef.slice(0, 12) : undefined,
+          path: options.fullDiffPath,
+        }).text
       : "(no changes)";
   const diffFence = createDiffFence(renderedDiff);
-  sections.push(
-    `## Current Git Diff\n\n${diffFence}diff\n${renderedDiff}\n${diffFence}`,
-  );
+  sections.push(`## Current Git Diff\n\n${diffFence}diff\n${renderedDiff}\n${diffFence}`);
 
   const trimmedFailure = failureOutput.trim();
   const renderedFailure =
@@ -452,9 +439,7 @@ export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions)
           },
         ).text
       : "(no output)";
-  sections.push(
-    `## Failing Verification / Review Output\n\n\`\`\`\n${renderedFailure}\n\`\`\``,
-  );
+  sections.push(`## Failing Verification / Review Output\n\n\`\`\`\n${renderedFailure}\n\`\`\``);
 
   sections.push(
     'Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`.',
@@ -513,11 +498,7 @@ function formatReviewDiffSection(
   if (trimmed.length > 0) {
     const result = truncatePromptContext(trimmed, maxChars, truncation);
     rendered = result.text;
-    const notice = formatTruncationNotice(
-      result.omittedBytes,
-      result.omittedLines,
-      truncation,
-    );
+    const notice = formatTruncationNotice(result.omittedBytes, result.omittedLines, truncation);
     if (result.truncated && !result.text.endsWith(notice)) {
       rendered = trimmed.slice(0, maxChars);
       const omitted = trimmed.slice(maxChars);
@@ -602,9 +583,7 @@ export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string
     );
   }
 
-  sections.push(
-    'Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.',
-  );
+  sections.push('Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.');
 
   return sections.join("\n\n");
 }

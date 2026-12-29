@@ -9,51 +9,44 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { type CliConfigOverrides, resolveRepoConfig } from "../config.ts";
 import {
-  DEFAULT_MAX_DIFF_CHARS,
   buildBuilderPrompt,
   buildInvestigatorPrompt,
   buildReviewerPrompt,
+  type CrossRepoUpstreamChange,
+  DEFAULT_MAX_DIFF_CHARS,
   getSystemPrompt,
   loadContextFiles,
-  type CrossRepoUpstreamChange,
 } from "../prompts.ts";
 import {
-  resolveRepoConfig,
-  type CliConfigOverrides,
-} from "../config.ts";
-import {
-  InvestigatorOutputSchema,
-  ReviewerOutputSchema,
-  StateFileSchema,
-  TasksFileSchema,
   type E2eGateResult,
   type E2eGateStatus,
+  type InvestigatorOutput,
+  InvestigatorOutputSchema,
   type PatoConfig,
   type ReposMap,
   type ReviewAttemptRecord,
+  type ReviewerOutput,
+  ReviewerOutputSchema,
   type RunStage,
   type RunStatus,
   type StateFile,
   type StateFileInput,
+  StateFileSchema,
   type Task,
   type TaskState,
   type TasksFile,
+  TasksFileSchema,
 } from "../schemas.ts";
 import {
-  AdapterRegistry,
+  type AdapterRegistry,
   createDefaultAdapterRegistry,
   parseStructuredOutput,
 } from "./adapters/index.ts";
 import { getDownstreamTaskIds, validateDag } from "./dag.ts";
+import { formatGateFailures, type GateRunResult, runCommands, runGates } from "./gates.ts";
 import {
-  formatGateFailures,
-  runCommands,
-  runGates,
-  type GateRunResult,
-} from "./gates.ts";
-import {
-  MergeLock,
   commitWorktreeChanges,
   createReviewSnapshot,
   createWorktree,
@@ -70,6 +63,7 @@ import {
   getTaskMergeRefName,
   getTaskReviewRefName,
   getWorktreePath,
+  MergeLock,
   mergeWorktree,
   removeWorktree,
   runGit,
@@ -254,8 +248,9 @@ function sanitizeRepoAliasForWorktree(alias: string): string {
   // This is injective: distinct aliases such as "api/v2" and "api-v2" map to
   // distinct ("api%2Fv2" vs "api-v2") suffixes and can never share a worktree path.
   const encoded = alias.replace(/[^A-Za-z0-9._-]/gu, (char) =>
-    Array.from(Buffer.from(char, "utf8"), (byte) =>
-      `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
+    Array.from(
+      Buffer.from(char, "utf8"),
+      (byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
     ).join(""),
   );
   const base = encoded.length > 0 ? encoded : "repo";
@@ -323,9 +318,7 @@ async function isRegisteredLinkedWorktree(
   if (!gitdirMatch?.[1]) {
     return false;
   }
-  const linkedGitDir = canonicalizePath(
-    resolve(resolvedPath, gitdirMatch[1].trim()),
-  );
+  const linkedGitDir = canonicalizePath(resolve(resolvedPath, gitdirMatch[1].trim()));
   try {
     if (!statSync(linkedGitDir).isDirectory()) {
       return false;
@@ -364,10 +357,7 @@ async function isRegisteredLinkedWorktree(
   if (backlinkContent.length === 0) {
     return false;
   }
-  if (
-    canonicalizePath(resolve(linkedGitDir, backlinkContent)) !==
-    canonicalizePath(dotGitPath)
-  ) {
+  if (canonicalizePath(resolve(linkedGitDir, backlinkContent)) !== canonicalizePath(dotGitPath)) {
     return false;
   }
 
@@ -470,10 +460,7 @@ function fitCrossRepoDiffToBudget(
   return plain;
 }
 
-function createE2eInfrastructureFailure(
-  command: string,
-  error: unknown,
-): GateRunResult {
+function createE2eInfrastructureFailure(command: string, error: unknown): GateRunResult {
   const message = error instanceof Error ? error.message : String(error);
   return {
     passed: false,
@@ -530,9 +517,7 @@ export async function runOrchestrator(
   }
 
   const stateRepos =
-    state.repos !== undefined && Object.keys(state.repos).length > 0
-      ? state.repos
-      : undefined;
+    state.repos !== undefined && Object.keys(state.repos).length > 0 ? state.repos : undefined;
   const tasksRepos =
     tasksFile.repos !== undefined && Object.keys(tasksFile.repos).length > 0
       ? tasksFile.repos
@@ -565,7 +550,7 @@ export async function runOrchestrator(
 
   for (const task of tasksFile.tasks) {
     const alias = task.repo ?? "default";
-    if (!Object.prototype.hasOwnProperty.call(resolvedRepos, alias)) {
+    if (!Object.hasOwn(resolvedRepos, alias)) {
       const available = Object.keys(resolvedRepos).join(", ");
       throw new Error(
         `Task "${task.id}" references repo alias "${alias}" which is not defined in repos. Available aliases: ${available}`,
@@ -573,12 +558,8 @@ export async function runOrchestrator(
     }
   }
 
-  const usedRepoAliases = new Set(
-    tasksFile.tasks.map((task) => task.repo ?? "default"),
-  );
-  let touchedRepoAliases = Object.keys(resolvedRepos).filter((alias) =>
-    usedRepoAliases.has(alias),
-  );
+  const usedRepoAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
+  let touchedRepoAliases = Object.keys(resolvedRepos).filter((alias) => usedRepoAliases.has(alias));
   if (touchedRepoAliases.length === 0) {
     touchedRepoAliases = Object.keys(resolvedRepos);
   }
@@ -633,8 +614,7 @@ export async function runOrchestrator(
   if (explicitRepos !== undefined) {
     state.repos = resolvedRepos;
   } else {
-    state.repo_root =
-      state.repo_root ?? tasksFile.repo_root ?? resolve(legacyRepoRoot!);
+    state.repo_root = state.repo_root ?? tasksFile.repo_root ?? resolve(legacyRepoRoot!);
   }
   state.status = "running";
   state.stage = "executing";
@@ -703,10 +683,7 @@ export async function runOrchestrator(
     const taskConfig = repoConfigs.get(taskRepoAlias) ?? config;
     // Git interprets relative worktree paths against the target repo, while filesystem
     // and agent operations use them relative to the process cwd. Normalize per repo.
-    const taskWorktreeRoot = resolve(
-      taskRepo.path,
-      taskConfig.engine.worktree_root,
-    );
+    const taskWorktreeRoot = resolve(taskRepo.path, taskConfig.engine.worktree_root);
     const builderAdapter = adapters.get(taskConfig.roles.builder.harness);
     const investigatorAdapter = adapters.get(taskConfig.roles.investigator.harness);
     const reviewerAdapter = adapters.get(taskConfig.roles.reviewer.harness);
@@ -767,11 +744,7 @@ export async function runOrchestrator(
       updateTaskState(task.id, { worktree: worktree.path });
       log(`[${task.id}] Reusing existing worktree at ${worktree.path}`);
     } else {
-      const targetWorktreePath = getWorktreePath(
-        taskWorktreeRoot,
-        tasksFile.run_id,
-        task.id,
-      );
+      const targetWorktreePath = getWorktreePath(taskWorktreeRoot, tasksFile.run_id, task.id);
       if (
         existsSync(targetWorktreePath) &&
         !(await isRegisteredLinkedWorktree(taskRepo.path, targetWorktreePath))
@@ -813,19 +786,14 @@ export async function runOrchestrator(
       return res.exitCode === 0 && ref.length > 0 ? ref : "HEAD";
     };
 
-    const contextFiles = loadContextFiles(
-      worktree.path,
-      taskConfig.defaults.context_files,
-    );
+    const contextFiles = loadContextFiles(worktree.path, taskConfig.defaults.context_files);
     const maxNormalAttempts = 1 + taskConfig.roles.builder.max_retries;
     let normalAttemptsUsed = 0;
     let steeredAttemptsRemaining = 0;
     let investigated = state.tasks[task.id]?.investigated ?? false;
     let builderCallCount = state.tasks[task.id]?.attempts ?? 0;
     let investigatorCallCount = 0;
-    const reviewHistory: ReviewAttemptRecord[] = [
-      ...(state.tasks[task.id]?.review_history ?? []),
-    ];
+    const reviewHistory: ReviewAttemptRecord[] = [...(state.tasks[task.id]?.review_history ?? [])];
     const lastReview = reviewHistory.at(-1);
     // Failed reviewer calls are not recorded, so the last attempt number can exceed
     // the history length; never reuse an attempt number on resume.
@@ -851,10 +819,7 @@ export async function runOrchestrator(
       return diffPath;
     };
 
-    const writeFullDiffIfLarge = (
-      filename: string,
-      diff: string,
-    ): string | undefined => {
+    const writeFullDiffIfLarge = (filename: string, diff: string): string | undefined => {
       if (diff.trim().length <= DEFAULT_MAX_DIFF_CHARS) {
         return undefined;
       }
@@ -913,10 +878,7 @@ export async function runOrchestrator(
           fullDiffPath,
           failureLogPath: logPath,
         });
-        const invLogPath = join(
-          logsDir,
-          `${task.id}.investigator.${investigatorCallCount}.jsonl`,
-        );
+        const invLogPath = join(logsDir, `${task.id}.investigator.${investigatorCallCount}.jsonl`);
 
         const invResult = await agentSem.runExclusive(() =>
           investigatorAdapter.run({
@@ -944,7 +906,7 @@ export async function runOrchestrator(
           return "block";
         }
 
-        let parsedInv;
+        let parsedInv: InvestigatorOutput;
         try {
           parsedInv = parseStructuredOutput(invResult.rawOutput, InvestigatorOutputSchema);
         } catch (err) {
@@ -1040,8 +1002,7 @@ export async function runOrchestrator(
         }
         const change: CrossRepoUpstreamChange = { ...changeBase, diff };
         crossRepoChanges.push(change);
-        remainingCrossRepoBudget -=
-          separatorChars + formatCrossRepoEntry(change).length;
+        remainingCrossRepoBudget -= separatorChars + formatCrossRepoEntry(change).length;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         log(
@@ -1147,9 +1108,7 @@ export async function runOrchestrator(
       }
 
       // --- Adversarial Review ---
-      const passedGates = gateResult.results
-        .filter((r) => r.passed)
-        .map((r) => r.command);
+      const passedGates = gateResult.results.filter((r) => r.passed).map((r) => r.command);
       reviewerCallCount++;
       updateTaskState(task.id, { status: "reviewing" });
       const reviewBaseRef = await resolveDiffBaseRef();
@@ -1274,7 +1233,7 @@ export async function runOrchestrator(
         continue;
       }
 
-      let parsedReview;
+      let parsedReview: ReviewerOutput;
       try {
         parsedReview = parseStructuredOutput(reviewResult.rawOutput, ReviewerOutputSchema);
       } catch (err) {
@@ -1374,13 +1333,11 @@ export async function runOrchestrator(
   const launchReadyTasks = () => {
     for (const task of tasksFile.tasks) {
       const taskState = state.tasks[task.id];
-      if (!taskState || taskState.status !== "pending" || inFlight.has(task.id)) {
+      if (taskState?.status !== "pending" || inFlight.has(task.id)) {
         continue;
       }
 
-      const depsReady = task.depends_on.every(
-        (depId) => state.tasks[depId]?.status === "merged",
-      );
+      const depsReady = task.depends_on.every((depId) => state.tasks[depId]?.status === "merged");
       if (!depsReady) {
         continue;
       }
@@ -1414,14 +1371,10 @@ export async function runOrchestrator(
   }
 
   // --- Post-merge E2E Gates & Final Status ---
-  const allMerged = tasksFile.tasks.every(
-    (task) => state.tasks[task.id]?.status === "merged",
-  );
+  const allMerged = tasksFile.tasks.every((task) => state.tasks[task.id]?.status === "merged");
 
   let e2eResult: GateRunResult | undefined;
-  let e2eResultsByRepo: Record<string, GateRunResult> | undefined = isMultiRepo
-    ? {}
-    : undefined;
+  let e2eResultsByRepo: Record<string, GateRunResult> | undefined = isMultiRepo ? {} : undefined;
   let finalStatus: RunStatus = allMerged ? "completed" : "partial_failure";
 
   const recordE2eResults = (
@@ -1432,9 +1385,7 @@ export async function runOrchestrator(
         .filter((part) => part.length > 0)
         .join("\n");
       const output = r.timedOut
-        ? truncateText(
-            combinedOutput ? `${combinedOutput}\n[timed out]` : "[timed out]",
-          )
+        ? truncateText(combinedOutput ? `${combinedOutput}\n[timed out]` : "[timed out]")
         : truncateText(combinedOutput);
       return {
         command: r.command,
@@ -1445,14 +1396,10 @@ export async function runOrchestrator(
 
   if (allMerged) {
     if (!isMultiRepo) {
-      const singleAlias =
-        touchedRepoAliases[0] ?? Object.keys(resolvedRepos)[0];
-      const singleRepo =
-        singleAlias !== undefined ? resolvedRepos[singleAlias] : undefined;
+      const singleAlias = touchedRepoAliases[0] ?? Object.keys(resolvedRepos)[0];
+      const singleRepo = singleAlias !== undefined ? resolvedRepos[singleAlias] : undefined;
       const singleConfig =
-        singleAlias !== undefined
-          ? (repoConfigs.get(singleAlias) ?? config)
-          : config;
+        singleAlias !== undefined ? (repoConfigs.get(singleAlias) ?? config) : config;
 
       if (singleRepo && singleConfig.e2e_gates.length > 0) {
         state.stage = "e2e_gates";
@@ -1462,18 +1409,13 @@ export async function runOrchestrator(
         };
         persistState();
 
-        log(
-          `Running ${singleConfig.e2e_gates.length} e2e gate(s) on ${singleRepo.feature_branch}`,
-        );
+        log(`Running ${singleConfig.e2e_gates.length} e2e gate(s) on ${singleRepo.feature_branch}`);
         const singleAliasLabel = singleAlias ?? "default";
         let singleE2eResult: GateRunResult;
         try {
           singleE2eResult = await runE2eGates({
             repoRoot: singleRepo.path,
-            worktreeRoot: resolve(
-              singleRepo.path,
-              singleConfig.engine.worktree_root,
-            ),
+            worktreeRoot: resolve(singleRepo.path, singleConfig.engine.worktree_root),
             runId: tasksFile.run_id,
             featureBranch: singleRepo.feature_branch,
             worktreeSetup: singleConfig.worktree_setup,
@@ -1482,9 +1424,7 @@ export async function runOrchestrator(
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          log(
-            `[warn] E2E gates for repo "${singleAliasLabel}" failed to run: ${msg}`,
-          );
+          log(`[warn] E2E gates for repo "${singleAliasLabel}" failed to run: ${msg}`);
           singleE2eResult = createE2eInfrastructureFailure(
             `run E2E gates for repo "${singleAliasLabel}"`,
             err,
@@ -1524,10 +1464,7 @@ export async function runOrchestrator(
         };
       }
     } else {
-      const repoStates: Record<
-        string,
-        { status: E2eGateStatus; results: E2eGateResult[] }
-      > = {};
+      const repoStates: Record<string, { status: E2eGateStatus; results: E2eGateResult[] }> = {};
       const aggregatedResults: E2eGateResult[] = [];
       const failureDetails: string[] = [];
 
@@ -1556,9 +1493,7 @@ export async function runOrchestrator(
           continue;
         }
 
-        log(
-          `Running ${gates.length} e2e gate(s) for repo "${alias}" on ${repo.feature_branch}`,
-        );
+        log(`Running ${gates.length} e2e gate(s) for repo "${alias}" on ${repo.feature_branch}`);
         let repoE2eResult: GateRunResult;
         try {
           repoE2eResult = await runE2eGates({
@@ -1573,13 +1508,8 @@ export async function runOrchestrator(
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          log(
-            `[warn] E2E gates for repo "${alias}" failed to run: ${msg}`,
-          );
-          repoE2eResult = createE2eInfrastructureFailure(
-            `run E2E gates for repo "${alias}"`,
-            err,
-          );
+          log(`[warn] E2E gates for repo "${alias}" failed to run: ${msg}`);
+          repoE2eResult = createE2eInfrastructureFailure(`run E2E gates for repo "${alias}"`, err);
         }
         if (!e2eResultsByRepo) {
           e2eResultsByRepo = {};
@@ -1606,9 +1536,7 @@ export async function runOrchestrator(
               )
               .join("\n\n") ||
             "E2E gates failed";
-          failureDetails.push(
-            `Repo "${alias}" E2E gates failed:\n${failedSummary}`,
-          );
+          failureDetails.push(`Repo "${alias}" E2E gates failed:\n${failedSummary}`);
         }
       }
 
@@ -1689,11 +1617,7 @@ async function runE2eGates(options: {
     }
   }
 
-  const e2eWorktreePath = getWorktreePath(
-    resolve(repoRoot, worktreeRoot),
-    runId,
-    worktreeSuffix,
-  );
+  const e2eWorktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, worktreeSuffix);
   if (
     existsSync(e2eWorktreePath) &&
     !(await isRegisteredLinkedWorktree(repoRoot, e2eWorktreePath))

@@ -2,21 +2,21 @@ import { PiAdapter } from "./pi.ts";
 import type { AgentAdapter } from "./types.ts";
 
 export {
-  PiAdapter,
   buildPiArgs,
   extractAssistantTextFromPiJsonl,
   getSystemPromptFilePath,
-  resolvePromptDir,
+  PiAdapter,
   type PiAdapterOptions,
   type PiPromptFiles,
+  resolvePromptDir,
 } from "./pi.ts";
 export {
-  StructuredOutputError,
-  extractJsonCandidates,
-  parseStructuredOutput,
   type AgentAdapter,
   type AgentRunOptions,
   type AgentRunResult,
+  extractJsonCandidates,
+  parseStructuredOutput,
+  StructuredOutputError,
 } from "./types.ts";
 
 export class AdapterRegistry {
@@ -41,9 +41,7 @@ export class AdapterRegistry {
     const adapter = this.adapters.get(name);
     if (!adapter) {
       const available = [...this.adapters.keys()].sort().join(", ") || "(none)";
-      throw new Error(
-        `Unknown agent adapter harness "${name}". Registered adapters: ${available}`,
-      );
+      throw new Error(`Unknown agent adapter harness "${name}". Registered adapters: ${available}`);
     }
     return adapter;
   }

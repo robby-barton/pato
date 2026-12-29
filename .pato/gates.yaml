@@ -1,0 +1,19 @@
+worktree_setup:
+  - "bun install --frozen-lockfile"
+
+gates:
+  "src/**":
+    - "bun run lint"
+    - "bunx tsc --noEmit"
+    - "bun test"
+  "tests/**":
+    - "bun run lint"
+    - "bun test"
+  "extensions/**":
+    - "bun run lint"
+    - "bunx tsc --noEmit"
+
+e2e_gates:
+  - "bun run lint"
+  - "bunx tsc --noEmit"
+  - "bun test"

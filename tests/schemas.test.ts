@@ -1,24 +1,24 @@
 import { describe, expect, test } from "bun:test";
+import { createInitialState } from "../src/engine/runner.ts";
 import {
   BaseRoleConfigSchema,
+  E2eGateResultSchema,
   E2eGatesStateSchema,
   GlobalConfigInputSchema,
   PartialBaseRoleConfigSchema,
+  type RepoE2eGatesState,
+  RepoE2eGatesStateSchema,
   RepoGatesConfigSchema,
   ResolvedConfigSchema,
   ReviewAttemptRecordSchema,
-  TaskStateSchema,
-  ThinkingLevelSchema,
-  E2eGateResultSchema,
-  RepoE2eGatesStateSchema,
   RunStateSchema,
   RunStatusSchema,
   StateFileSchema,
-  type RepoE2eGatesState,
+  TaskStateSchema,
   type TasksFile,
   type ThinkingLevel,
+  ThinkingLevelSchema,
 } from "../src/schemas.ts";
-import { createInitialState } from "../src/engine/runner.ts";
 
 const baseState = {
   run_id: "run-1",

@@ -15,19 +15,19 @@ import {
   formatRunsTable,
   formatStatusTable,
   listRuns,
-  runCli,
   type RunSummary,
+  runCli,
 } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import { computeRunHash } from "../src/engine/run-id.ts";
 import { writeStateAtomic } from "../src/engine/runner.ts";
 import { formatLocalTimestamp } from "../src/engine/time.ts";
 import {
-  RunStatusSchema,
-  StateFileSchema,
   type RunStatus,
+  RunStatusSchema,
   type StateFile,
   type StateFileInput,
+  StateFileSchema,
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
@@ -81,11 +81,7 @@ interface WriteRunOptions {
   mergedAt?: string | null;
 }
 
-function writeRunState(
-  targetRunsRoot: string,
-  dirName: string,
-  opts: WriteRunOptions,
-): string {
+function writeRunState(targetRunsRoot: string, dirName: string, opts: WriteRunOptions): string {
   const runDir = join(targetRunsRoot, dirName);
   mkdirSync(runDir, { recursive: true });
   const state: StateFileInput = {
@@ -242,27 +238,9 @@ describe("listRuns", () => {
 
     const repoName = basename(repo);
     expect(listRuns(runsDir)).toEqual([
-      expectedSummary(
-        "bbbb-newest",
-        repoName,
-        "completed",
-        "2026-01-03T00:00:00.000Z",
-        repo,
-      ),
-      expectedSummary(
-        "dddd-middle",
-        repoName,
-        "running",
-        "2026-01-02T00:00:00.000Z",
-        repo,
-      ),
-      expectedSummary(
-        "aaaa-oldest",
-        repoName,
-        "aborted",
-        "2026-01-01T00:00:00.000Z",
-        repo,
-      ),
+      expectedSummary("bbbb-newest", repoName, "completed", "2026-01-03T00:00:00.000Z", repo),
+      expectedSummary("dddd-middle", repoName, "running", "2026-01-02T00:00:00.000Z", repo),
+      expectedSummary("aaaa-oldest", repoName, "aborted", "2026-01-01T00:00:00.000Z", repo),
     ]);
   });
 
@@ -288,11 +266,7 @@ describe("listRuns", () => {
     });
 
     const runs = listRuns(runsDir);
-    expect(runs.map((r) => r.run_id)).toEqual([
-      "run-gamma",
-      "run-beta",
-      "run-alpha",
-    ]);
+    expect(runs.map((r) => r.run_id)).toEqual(["run-gamma", "run-beta", "run-alpha"]);
     const repoName = basename(repo);
     expect(runs).toEqual([
       expectedSummary("run-gamma", repoName, "aborted", sameStartedAt, repo),
@@ -313,11 +287,7 @@ describe("listRuns", () => {
 
     // Directory with invalid JSON state.json
     mkdirSync(join(runsDir, "corrupt-json"), { recursive: true });
-    writeFileSync(
-      join(runsDir, "corrupt-json", "state.json"),
-      "{not valid json",
-      "utf-8",
-    );
+    writeFileSync(join(runsDir, "corrupt-json", "state.json"), "{not valid json", "utf-8");
 
     // Directory with valid JSON that does not satisfy the state schema
     mkdirSync(join(runsDir, "invalid-schema"), { recursive: true });
@@ -345,20 +315,8 @@ describe("listRuns", () => {
 
     const repoName = basename(repo);
     expect(listRuns(runsDir)).toEqual([
-      expectedSummary(
-        "valid-newer",
-        repoName,
-        "completed",
-        "2026-02-02T00:00:00.000Z",
-        repo,
-      ),
-      expectedSummary(
-        "valid-older",
-        repoName,
-        "running",
-        "2026-02-01T00:00:00.000Z",
-        repo,
-      ),
+      expectedSummary("valid-newer", repoName, "completed", "2026-02-02T00:00:00.000Z", repo),
+      expectedSummary("valid-older", repoName, "running", "2026-02-01T00:00:00.000Z", repo),
     ]);
   });
 
@@ -452,10 +410,7 @@ describe("listRuns", () => {
     });
 
     const matching = listRuns(runsDir, { repoRoot: realRepo });
-    expect(matching.map((r) => r.run_id)).toEqual([
-      "matching-real",
-      "matching-symlink",
-    ]);
+    expect(matching.map((r) => r.run_id)).toEqual(["matching-real", "matching-symlink"]);
     const byId = new Map(matching.map((r) => [r.run_id, r]));
     expect(byId.get("matching-real")?.repo).toBe(basename(realRepo));
     expect(byId.get("matching-symlink")?.repo).toBe(basename(symlinkRepo));
@@ -491,7 +446,10 @@ describe("pato status without a run ID", () => {
 });
 
 describe("pato status bare invocation: active runs and repo scoping", () => {
-  function runStatus(args: string[], cwd: string): { code: Promise<number>; io: ReturnType<typeof createIoCapture> } {
+  function runStatus(
+    args: string[],
+    cwd: string,
+  ): { code: Promise<number>; io: ReturnType<typeof createIoCapture> } {
     const io = createIoCapture();
     return { code: runCli(args, { cwd, stdout: io.stdout, stderr: io.stderr }), io };
   }
@@ -930,19 +888,8 @@ describe("pato list CLI command", () => {
     const parsed = JSON.parse(io.getOut()) as RunSummary[];
     expect(Array.isArray(parsed)).toBe(true);
     expect(parsed).toEqual([
-      expectedSummary(
-        "run-new",
-        "-",
-        "completed",
-        "2026-12-27T09:00:00.000Z",
-      ),
-      expectedSummary(
-        "run-old",
-        basename(repo),
-        "aborted",
-        "2026-12-27T08:00:00.000Z",
-        repo,
-      ),
+      expectedSummary("run-new", "-", "completed", "2026-12-27T09:00:00.000Z"),
+      expectedSummary("run-old", basename(repo), "aborted", "2026-12-27T08:00:00.000Z", repo),
     ]);
   });
 
@@ -1164,11 +1111,14 @@ describe("formatRunStatus", () => {
 
   const NON_COMPLETED_STATUSES = RunStatusSchema.options.filter((s) => s !== "completed");
 
-  test.each(NON_COMPLETED_STATUSES)("returns '%s' unchanged even when merged_at is set", (status) => {
-    expect(formatRunStatus({ status, merged_at: MERGED_AT })).toBe(status);
-    expect(formatRunStatus({ status, merged_at: null })).toBe(status);
-    expect(formatRunStatus({ status })).toBe(status);
-  });
+  test.each(NON_COMPLETED_STATUSES)(
+    "returns '%s' unchanged even when merged_at is set",
+    (status) => {
+      expect(formatRunStatus({ status, merged_at: MERGED_AT })).toBe(status);
+      expect(formatRunStatus({ status, merged_at: null })).toBe(status);
+      expect(formatRunStatus({ status })).toBe(status);
+    },
+  );
 });
 
 describe("merged display status", () => {
@@ -1272,22 +1222,44 @@ describe("merged display status", () => {
     });
 
     const listIo = createIoCapture();
-    expect(await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr })).toBe(0);
+    expect(
+      await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr }),
+    ).toBe(0);
     const listRows = listIo.getOut().trimEnd().split("\n").slice(2).map(splitTableRow);
     expect(listRows).toEqual([
-      [shortIdOf("run-merged"), "run-merged", basename(repoRoot), "merged", formatLocalTimestamp("2026-12-29T00:00:00.000Z")],
-      [shortIdOf("run-unmerged"), "run-unmerged", basename(repoRoot), "completed", formatLocalTimestamp("2026-12-28T00:00:00.000Z")],
+      [
+        shortIdOf("run-merged"),
+        "run-merged",
+        basename(repoRoot),
+        "merged",
+        formatLocalTimestamp("2026-12-29T00:00:00.000Z"),
+      ],
+      [
+        shortIdOf("run-unmerged"),
+        "run-unmerged",
+        basename(repoRoot),
+        "completed",
+        formatLocalTimestamp("2026-12-28T00:00:00.000Z"),
+      ],
     ]);
 
     const hereIo = createIoCapture();
     expect(
-      await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
+      await runCli(["list", "--here"], {
+        cwd: repoRoot,
+        stdout: hereIo.stdout,
+        stderr: hereIo.stderr,
+      }),
     ).toBe(0);
     expect(hereIo.getOut()).toBe(listIo.getOut());
 
     const jsonIo = createIoCapture();
     expect(
-      await runCli(["list", "--json"], { cwd: repoRoot, stdout: jsonIo.stdout, stderr: jsonIo.stderr }),
+      await runCli(["list", "--json"], {
+        cwd: repoRoot,
+        stdout: jsonIo.stdout,
+        stderr: jsonIo.stderr,
+      }),
     ).toBe(0);
     const parsed = JSON.parse(jsonIo.getOut()) as RunSummary[];
     expect(parsed.map((r) => [r.run_id, r.status])).toEqual([
@@ -1320,9 +1292,9 @@ describe("merged display status", () => {
     expect(unmergedIo.getOut()).toContain("Status:    completed\n");
 
     const jsonIo = createIoCapture();
-    expect(
-      await runCli(["status", "run-status-merged", "--json"], { stdout: jsonIo.stdout }),
-    ).toBe(0);
+    expect(await runCli(["status", "run-status-merged", "--json"], { stdout: jsonIo.stdout })).toBe(
+      0,
+    );
     expect(JSON.parse(jsonIo.getOut()).status).toBe("completed");
     expect(JSON.parse(jsonIo.getOut()).merged_at).toBe(MERGED_AT);
   });
@@ -1405,7 +1377,9 @@ describe("merged display status", () => {
     expect(output).toContain("Started:   2026-12-29 05:00:00 EST\n");
     expect(output).toContain("Updated:   2026-12-29 06:30:00 EST\n");
     expect(output).toContain("Merged:    2026-12-29 05:00:00 EST");
-    expect(output).toContain("PR:        https://example.com/pr/1\nPR Created: 2026-12-29 07:15:00 EST\n");
+    expect(output).toContain(
+      "PR:        https://example.com/pr/1\nPR Created: 2026-12-29 07:15:00 EST\n",
+    );
     expect(output).not.toContain(startedAt);
     expect(output).not.toContain(updatedAt);
     expect(output).not.toContain(prCreatedAt);
@@ -1442,7 +1416,10 @@ describe("merged display status", () => {
       pr_created_at: "2026-12-29T12:00:00.000Z",
       tasks: {},
     });
-    const output = formatStatusTable(state, false, undefined, { shortId: "abc1234", timeZone: "UTC" });
+    const output = formatStatusTable(state, false, undefined, {
+      shortId: "abc1234",
+      timeZone: "UTC",
+    });
     expect(output).not.toContain("PR Created:");
     expect(output).toContain("Merged:    no");
   });
@@ -1496,8 +1473,20 @@ describe("merged display CLI integration", () => {
       expect(io.getErr()).toBe("");
       const rows = io.getOut().trimEnd().split("\n").slice(2).map(splitTableRow);
       expect(rows).toEqual([
-        [shortIdOf("run-null"), "run-null", repoName, "completed", formatLocalTimestamp("2026-12-29T00:00:00.000Z")],
-        [shortIdOf("run-omitted"), "run-omitted", repoName, "completed", formatLocalTimestamp("2026-12-28T00:00:00.000Z")],
+        [
+          shortIdOf("run-null"),
+          "run-null",
+          repoName,
+          "completed",
+          formatLocalTimestamp("2026-12-29T00:00:00.000Z"),
+        ],
+        [
+          shortIdOf("run-omitted"),
+          "run-omitted",
+          repoName,
+          "completed",
+          formatLocalTimestamp("2026-12-28T00:00:00.000Z"),
+        ],
       ]);
     }
 
@@ -1522,23 +1511,38 @@ describe("merged display CLI integration", () => {
 
     // Display-only: the human-readable view shows merged...
     const listIo = createIoCapture();
-    expect(await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr })).toBe(0);
+    expect(
+      await runCli(["list"], { cwd: repoRoot, stdout: listIo.stdout, stderr: listIo.stderr }),
+    ).toBe(0);
     expect(splitTableRow(listIo.getOut().trimEnd().split("\n")[2]!)[3]).toBe("merged");
 
     const hereIo = createIoCapture();
     expect(
-      await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
+      await runCli(["list", "--here"], {
+        cwd: repoRoot,
+        stdout: hereIo.stdout,
+        stderr: hereIo.stderr,
+      }),
     ).toBe(0);
     expect(splitTableRow(hereIo.getOut().trimEnd().split("\n")[2]!)[3]).toBe("merged");
 
     const statusIo = createIoCapture();
-    expect(await runCli(["status", "run-merged-json"], { stdout: statusIo.stdout, stderr: statusIo.stderr })).toBe(0);
+    expect(
+      await runCli(["status", "run-merged-json"], {
+        stdout: statusIo.stdout,
+        stderr: statusIo.stderr,
+      }),
+    ).toBe(0);
     expect(statusIo.getOut()).toContain("Status:    merged\n");
 
     // ...while every JSON surface keeps the raw persisted values.
     const listJsonIo = createIoCapture();
     expect(
-      await runCli(["list", "--json"], { cwd: repoRoot, stdout: listJsonIo.stdout, stderr: listJsonIo.stderr }),
+      await runCli(["list", "--json"], {
+        cwd: repoRoot,
+        stdout: listJsonIo.stdout,
+        stderr: listJsonIo.stderr,
+      }),
     ).toBe(0);
     const listJson = JSON.parse(listJsonIo.getOut()) as RunSummary[];
     expect(listJson).toHaveLength(1);
@@ -1565,7 +1569,10 @@ describe("merged display CLI integration", () => {
         stderr: statusJsonIo.stderr,
       }),
     ).toBe(0);
-    const statusJson = JSON.parse(statusJsonIo.getOut()) as { status: string; merged_at: string | null };
+    const statusJson = JSON.parse(statusJsonIo.getOut()) as {
+      status: string;
+      merged_at: string | null;
+    };
     expect(statusJson.status).toBe("completed");
     expect(statusJson.merged_at).toBe(MERGED_AT);
 
@@ -1594,7 +1601,9 @@ describe("pato list short IDs and timestamps", () => {
     expect(tableIo.getOut()).not.toContain(startedAt);
 
     const jsonIo = createIoCapture();
-    expect(await runCli(["list", "--json"], { stdout: jsonIo.stdout, stderr: jsonIo.stderr })).toBe(0);
+    expect(await runCli(["list", "--json"], { stdout: jsonIo.stdout, stderr: jsonIo.stderr })).toBe(
+      0,
+    );
     const parsed = JSON.parse(jsonIo.getOut()) as RunSummary[];
     expect(parsed).toHaveLength(1);
     expect(parsed[0]!.run_id).toBe("run-ts-both");
@@ -1618,7 +1627,11 @@ describe("pato list short IDs and timestamps", () => {
 
     const io = createIoCapture();
     expect(
-      await runCli(["list", "--here", "--json"], { cwd: repoRoot, stdout: io.stdout, stderr: io.stderr }),
+      await runCli(["list", "--here", "--json"], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      }),
     ).toBe(0);
     const parsed = JSON.parse(io.getOut()) as RunSummary[];
     expect(parsed).toHaveLength(1);
@@ -1670,10 +1683,10 @@ describe("pato list short IDs and timestamps", () => {
 
     // Global listing and --here listing agree on the ID for A, even though --here hides B.
     const allIo = createIoCapture();
-    expect(await runCli(["list", "--json"], { stdout: allIo.stdout, stderr: allIo.stderr })).toBe(0);
-    const allById = new Map(
-      (JSON.parse(allIo.getOut()) as RunSummary[]).map((r) => [r.run_id, r]),
+    expect(await runCli(["list", "--json"], { stdout: allIo.stdout, stderr: allIo.stderr })).toBe(
+      0,
     );
+    const allById = new Map((JSON.parse(allIo.getOut()) as RunSummary[]).map((r) => [r.run_id, r]));
     expect(allById.get(collideA)?.short_id).toBe(expectedA);
     expect(allById.get(collideB)?.short_id).toBe(
       computeRunHash(collideB).slice(0, expectedShortIdLength(collideB, collideA)),
@@ -1681,7 +1694,11 @@ describe("pato list short IDs and timestamps", () => {
 
     const hereIo = createIoCapture();
     expect(
-      await runCli(["list", "--here", "--json"], { cwd: repoRoot, stdout: hereIo.stdout, stderr: hereIo.stderr }),
+      await runCli(["list", "--here", "--json"], {
+        cwd: repoRoot,
+        stdout: hereIo.stdout,
+        stderr: hereIo.stderr,
+      }),
     ).toBe(0);
     const hereParsed = JSON.parse(hereIo.getOut()) as RunSummary[];
     expect(hereParsed.map((r) => r.run_id)).toEqual([collideA]);
@@ -1689,7 +1706,11 @@ describe("pato list short IDs and timestamps", () => {
 
     const hereTableIo = createIoCapture();
     expect(
-      await runCli(["list", "--here"], { cwd: repoRoot, stdout: hereTableIo.stdout, stderr: hereTableIo.stderr }),
+      await runCli(["list", "--here"], {
+        cwd: repoRoot,
+        stdout: hereTableIo.stdout,
+        stderr: hereTableIo.stderr,
+      }),
     ).toBe(0);
     const hereRow = splitTableRow(hereTableIo.getOut().trimEnd().split("\n")[2]!);
     expect(hereRow[0]).toBe(expectedA);

@@ -13,22 +13,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { getUsageText, isPidAlive, runCli, type RunSummary } from "../src/cli.ts";
+import { getUsageText, isPidAlive, type RunSummary, runCli } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import { computeRunHash } from "../src/engine/run-id.ts";
-import {
-  createInitialState,
-  readStateFile,
-  writeStateAtomic,
-} from "../src/engine/runner.ts";
+import { createInitialState, readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { formatLocalTimestamp } from "../src/engine/time.ts";
 import {
-  TasksFileSchema,
   type ReposMap,
   type RunStatus,
   type StateFile,
   type StateFileInput,
   type TasksFile,
+  TasksFileSchema,
 } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
@@ -161,10 +157,7 @@ function isAncestorPid(candidate: number, descendantPid: number): boolean {
  */
 function isSafeCleanupPid(pid: number): boolean {
   return (
-    Number.isInteger(pid) &&
-    pid > 1 &&
-    pid !== process.pid &&
-    !isAncestorPid(pid, process.pid)
+    Number.isInteger(pid) && pid > 1 && pid !== process.pid && !isAncestorPid(pid, process.pid)
   );
 }
 
@@ -218,14 +211,8 @@ function collectFakePiPids(): void {
 }
 
 function requireStatePid(state: StateFile, context = "run state"): number {
-  if (
-    typeof state.pid !== "number" ||
-    !Number.isInteger(state.pid) ||
-    state.pid <= 0
-  ) {
-    throw new Error(
-      `Expected a numeric pid in ${context}, got ${String(state.pid)}`,
-    );
+  if (typeof state.pid !== "number" || !Number.isInteger(state.pid) || state.pid <= 0) {
+    throw new Error(`Expected a numeric pid in ${context}, got ${String(state.pid)}`);
   }
   return state.pid;
 }
@@ -392,11 +379,7 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function waitForPidExit(
-  pid: number,
-  description: string,
-  timeoutMs = 5_000,
-): Promise<void> {
+async function waitForPidExit(pid: number, description: string, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) {
@@ -404,9 +387,7 @@ async function waitForPidExit(
     }
     await Bun.sleep(25);
   }
-  throw new Error(
-    `Timed out waiting for ${description} (pid ${pid}) to exit`,
-  );
+  throw new Error(`Timed out waiting for ${description} (pid ${pid}) to exit`);
 }
 
 interface DetachedPlanResult {
@@ -419,10 +400,7 @@ interface DetachedPlanResult {
  * Runs a detached `pato plan` command and always registers any worker PIDs found
  * in newly created run directories before returning (or throwing).
  */
-async function runDetachedPlanCli(
-  args: string[],
-  cwd: string,
-): Promise<DetachedPlanResult> {
+async function runDetachedPlanCli(args: string[], cwd: string): Promise<DetachedPlanResult> {
   const before = new Set(listRunDirs());
   const io = createIoCapture();
   let code = -1;
@@ -505,17 +483,11 @@ function createRunFixture(options: RunFixtureOptions): RunFixture {
     })),
   };
 
-  const baseState = createInitialState(
-    tasksFile,
-    options.status,
-    options.pid ?? null,
-  );
+  const baseState = createInitialState(tasksFile, options.status, options.pid ?? null);
   const state: StateFileInput = {
     ...baseState,
     ...(options.startedAt !== undefined ? { started_at: options.startedAt } : {}),
-    ...(options.planningError !== undefined
-      ? { planning_error: options.planningError }
-      : {}),
+    ...(options.planningError !== undefined ? { planning_error: options.planningError } : {}),
     ...(options.planLog !== undefined ? { plan_log: options.planLog } : {}),
   };
   const statePath = join(runDir, "state.json");
@@ -523,11 +495,7 @@ function createRunFixture(options: RunFixtureOptions): RunFixture {
 
   const tasksPath = join(runDir, "tasks.json");
   if (options.writeTasksFile ?? fixtureTasks.length > 0) {
-    writeFileSync(
-      tasksPath,
-      `${JSON.stringify(tasksFile, null, 2)}\n`,
-      "utf-8",
-    );
+    writeFileSync(tasksPath, `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
   }
 
   const planPath = join(runDir, "plan.md");
@@ -697,9 +665,7 @@ describe("detached background planning", () => {
     expect(existsSync(tasksPath)).toBe(true);
     expect(existsSync(planPath)).toBe(true);
 
-    const tasksFile = TasksFileSchema.parse(
-      JSON.parse(readFileSync(tasksPath, "utf-8")),
-    );
+    const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(tasksPath, "utf-8")));
     expect(tasksFile.run_id).toBe(runId);
     expect(tasksFile.repo_root).toBe(repoRoot);
     expect(tasksFile.tasks).toHaveLength(1);
@@ -724,19 +690,13 @@ describe("detached background planning", () => {
 
     // Neither call can complete planning while the gate is closed, so sequential
     // returns prove both invocations detached immediately.
-    const first = await runDetachedPlanCli(
-      ["plan", "Concurrent plan one"],
-      repoOne,
-    );
+    const first = await runDetachedPlanCli(["plan", "Concurrent plan one"], repoOne);
     expect(first.code).toBe(0);
     expect(first.runIds).toHaveLength(1);
     const runIdOne = first.runIds[0]!;
     expect(extractRunId(first.io.getOut())).toBe(runIdOne);
 
-    const second = await runDetachedPlanCli(
-      ["plan", "Concurrent plan two"],
-      repoTwo,
-    );
+    const second = await runDetachedPlanCli(["plan", "Concurrent plan two"], repoTwo);
     expect(second.code).toBe(0);
     expect(second.runIds).toHaveLength(1);
     const runIdTwo = second.runIds[0]!;
@@ -744,22 +704,12 @@ describe("detached background planning", () => {
 
     expect(runIdOne).not.toBe(runIdTwo);
 
-    const firstPlanning = readStateFile(
-      join(runsDir, runIdOne, "state.json"),
-    );
-    const secondPlanning = readStateFile(
-      join(runsDir, runIdTwo, "state.json"),
-    );
+    const firstPlanning = readStateFile(join(runsDir, runIdOne, "state.json"));
+    const secondPlanning = readStateFile(join(runsDir, runIdTwo, "state.json"));
     expect(firstPlanning.status).toBe("planning");
     expect(secondPlanning.status).toBe("planning");
-    const pidOne = requireStatePid(
-      firstPlanning,
-      `planning state for ${runIdOne}`,
-    );
-    const pidTwo = requireStatePid(
-      secondPlanning,
-      `planning state for ${runIdTwo}`,
-    );
+    const pidOne = requireStatePid(firstPlanning, `planning state for ${runIdOne}`);
+    const pidTwo = requireStatePid(secondPlanning, `planning state for ${runIdTwo}`);
     // Both detached workers are tracked via registerRunWorkers(), which only
     // records PIDs verified to descend from this test runner.
     expect(pidOne).not.toBe(pidTwo);
@@ -792,9 +742,7 @@ describe("detached background planning", () => {
         JSON.parse(readFileSync(join(runDir, "tasks.json"), "utf-8")),
       );
       expect(tasksFile.tasks).toHaveLength(1);
-      expect(readFileSync(join(runDir, "plan.md"), "utf-8")).toContain(
-        `# Pato Plan: ${runId}`,
-      );
+      expect(readFileSync(join(runDir, "plan.md"), "utf-8")).toContain(`# Pato Plan: ${runId}`);
     }
 
     // Both detached workers must exit on their own; teardown cleaning up a
@@ -804,10 +752,7 @@ describe("detached background planning", () => {
     expect(isPidAlive(pidOne)).toBe(false);
     expect(isPidAlive(pidTwo)).toBe(false);
     for (const [runId] of results) {
-      const logText = readFileSync(
-        join(runsDir, runId, "logs", "plan.log"),
-        "utf-8",
-      );
+      const logText = readFileSync(join(runsDir, runId, "logs", "plan.log"), "utf-8");
       expect(logText).toContain(`Planner worker finished for run "${runId}"`);
     }
   });
@@ -820,10 +765,7 @@ describe("detached background planning", () => {
     });
     activateFakePi(fakePi);
 
-    const { code, io, runIds } = await runDetachedPlanCli(
-      ["plan", "Failing exit plan"],
-      repoRoot,
-    );
+    const { code, io, runIds } = await runDetachedPlanCli(["plan", "Failing exit plan"], repoRoot);
     expect(code).toBe(0);
     expect(runIds).toHaveLength(1);
     const runId = runIds[0]!;
@@ -857,10 +799,7 @@ describe("detached background planning", () => {
     });
     activateFakePi(fakePi);
 
-    const { code, io, runIds } = await runDetachedPlanCli(
-      ["plan", "Invalid JSON plan"],
-      repoRoot,
-    );
+    const { code, io, runIds } = await runDetachedPlanCli(["plan", "Invalid JSON plan"], repoRoot);
     expect(code).toBe(0);
     expect(runIds).toHaveLength(1);
     const runId = runIds[0]!;
@@ -904,14 +843,11 @@ describe("pato plan --foreground", () => {
     try {
       const io = createIoCapture();
       const start = Date.now();
-      const code = await runCli(
-        ["plan", "Foreground hello plan", "--foreground"],
-        {
-          cwd: repoRoot,
-          stdout: io.stdout,
-          stderr: io.stderr,
-        },
-      );
+      const code = await runCli(["plan", "Foreground hello plan", "--foreground"], {
+        cwd: repoRoot,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
       const elapsed = Date.now() - start;
 
       expect(code).toBe(0);
@@ -961,22 +897,19 @@ describe("pato plan --foreground", () => {
     activateFakePi(fakePi);
 
     const io = createIoCapture();
-    const code = await runCli(
-      ["plan", "Foreground failing plan", "--foreground"],
-      {
-        cwd: repoRoot,
-        stdout: io.stdout,
-        stderr: io.stderr,
-      },
-    );
+    const code = await runCli(["plan", "Foreground failing plan", "--foreground"], {
+      cwd: repoRoot,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
 
     expect(code).toBe(1);
     expect(io.getErr()).toContain("Error:");
     expect(io.getErr()).toContain("Planner failed with exit code 3");
     expect(io.getErr()).toContain("foreground planner failure");
 
-    const runDirs = readdirSync(runsDir, { withFileTypes: true }).filter(
-      (entry) => entry.isDirectory(),
+    const runDirs = readdirSync(runsDir, { withFileTypes: true }).filter((entry) =>
+      entry.isDirectory(),
     );
     expect(runDirs).toHaveLength(1);
     const runId = runDirs[0]!.name;
@@ -991,9 +924,7 @@ describe("pato plan --foreground", () => {
     expect(state.planning_error).toContain("Planner failed with exit code 3");
     expect(state.plan_log).toBe(planLogPath);
     expect(existsSync(planLogPath)).toBe(true);
-    expect(readFileSync(planLogPath, "utf-8")).toContain(
-      "Planner failed with exit code 3",
-    );
+    expect(readFileSync(planLogPath, "utf-8")).toContain("Planner failed with exit code 3");
     expect(existsSync(join(runDir, "tasks.json"))).toBe(false);
     expect(existsSync(join(runDir, "plan.md"))).toBe(false);
   });
@@ -1002,8 +933,7 @@ describe("pato plan --foreground", () => {
 describe("pato show", () => {
   test("prints a short-ID and local-time header followed by plan.md for a ready run", async () => {
     const repoRoot = createTempDir("pato-bg-repo-");
-    const planText =
-      "# Plan for show ready\n\n- Task t1: do the thing\nNo trailing newline";
+    const planText = "# Plan for show ready\n\n- Task t1: do the thing\nNo trailing newline";
     const startedAt = "2026-12-29T10:00:00.000Z";
     const fixture = createRunFixture({
       runId: "show-ready-run",
@@ -1059,9 +989,7 @@ describe("pato show", () => {
     expect(io.getOut()).toContain(
       `Planning is still in progress for run "${runId}" (${computeRunHash(runId).slice(0, 7)})`,
     );
-    expect(io.getOut()).toContain(
-      `Started:   ${formatLocalTimestamp(startedAt)}`,
-    );
+    expect(io.getOut()).toContain(`Started:   ${formatLocalTimestamp(startedAt)}`);
     expect(io.getOut()).toContain(`Plan Log:  ${planLog}`);
     expect(io.getOut()).toContain(`pato status ${computeRunHash(runId).slice(0, 7)}`);
     expect(io.getErr()).toBe("");
@@ -1094,9 +1022,7 @@ describe("pato show", () => {
       `Planning failed for run "${runId}" (${computeRunHash(runId).slice(0, 7)})`,
     );
     expect(io.getErr()).toContain(`Started:   ${formatLocalTimestamp(startedAt)}`);
-    expect(io.getErr()).toContain(
-      "Planning Error: planner returned invalid JSON",
-    );
+    expect(io.getErr()).toContain("Planning Error: planner returned invalid JSON");
     expect(io.getErr()).toContain(`Plan Log:  ${planLog}`);
   });
 
@@ -1226,13 +1152,7 @@ describe("pato list planning states", () => {
       }),
     ).toBe(0);
     const listLines = listIo.getOut().trimEnd().split("\n");
-    expect(splitTableRow(listLines[0]!)).toEqual([
-      "ID",
-      "RUN ID",
-      "REPO",
-      "STATUS",
-      "STARTED",
-    ]);
+    expect(splitTableRow(listLines[0]!)).toEqual(["ID", "RUN ID", "REPO", "STATUS", "STARTED"]);
     const rows = new Map<string, string[]>();
     for (const line of listLines.slice(2)) {
       const cells = splitTableRow(line);
@@ -1358,11 +1278,9 @@ describe("pato status planning states", () => {
     const runId = "20260101-010000-status-planning";
     const planLog = join(runsDir, runId, "logs", "plan.log");
 
-    const sleeper = spawn(
-      process.execPath,
-      ["-e", "setTimeout(() => {}, 10000)"],
-      { stdio: "ignore" },
-    );
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+      stdio: "ignore",
+    });
     const livePid = sleeper.pid!;
     trackedPids.add(livePid);
 
@@ -1407,9 +1325,7 @@ describe("pato status planning states", () => {
       expect(liveJson.plan_log).toBe(planLog);
 
       sleeper.kill("SIGKILL");
-      await new Promise<void>((resolve) =>
-        sleeper.once("exit", () => resolve()),
-      );
+      await new Promise<void>((resolve) => sleeper.once("exit", () => resolve()));
       expect(isPidAlive(livePid)).toBe(false);
 
       const staleIo = createIoCapture();
@@ -1423,9 +1339,7 @@ describe("pato status planning states", () => {
       const staleOut = staleIo.getOut();
       expect(staleOut).toContain("Planning is in progress.");
       expect(staleOut).toContain(`Planner:   exited (stale pid ${livePid})`);
-      expect(staleOut).toContain(
-        "the planner process exited unexpectedly",
-      );
+      expect(staleOut).toContain("the planner process exited unexpectedly");
       expect(staleOut).toContain(`Plan Log:  ${planLog}`);
 
       const staleJsonIo = createIoCapture();
@@ -1525,9 +1439,7 @@ describe("pato status planning states", () => {
     ).toBe(0);
     const out = io.getOut();
     expect(out).toContain("Status:    awaiting_approval");
-    expect(out).toMatch(
-      /^TASK\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/m,
-    );
+    expect(out).toMatch(/^TASK\s+STATUS\s+ATTEMPTS\s+COMMIT\s+TITLE \/ ERROR$/m);
     expect(out).toContain("t1");
     expect(out).toContain("Alpha task");
     expect(out).toContain("t2");

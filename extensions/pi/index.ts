@@ -154,8 +154,7 @@ export function executePatoCommand(
   const executable = options.executable ?? "pato";
   const cwd = options.cwd ?? process.cwd();
   const runExec =
-    options.execSyncFn ??
-    ((file, cliArgs, opts) => execFileSync(file, cliArgs, opts));
+    options.execSyncFn ?? ((file, cliArgs, opts) => execFileSync(file, cliArgs, opts));
 
   try {
     const stdout = runExec(executable, args, {
@@ -204,7 +203,7 @@ function getSlashCommandUsage(): string {
   return [
     "Usage: /pato <subcommand> [args...]",
     `Subcommands: ${PATO_SUBCOMMANDS.join(", ")}`,
-    'Examples:',
+    "Examples:",
     '  /pato plan "Add OAuth login" --base main',
     '  /pato replan <run-id> "Split t1 into two tasks"',
     "  /pato approve <run-id>",
@@ -249,9 +248,10 @@ export default function patoExtension(pi: PiExtensionAPI): void {
       if (trimmed.includes(" ")) {
         return null;
       }
-      const matches = PATO_SUBCOMMANDS.filter((cmd) => cmd.startsWith(trimmed)).map(
-        (cmd) => ({ value: cmd, label: cmd }),
-      );
+      const matches = PATO_SUBCOMMANDS.filter((cmd) => cmd.startsWith(trimmed)).map((cmd) => ({
+        value: cmd,
+        label: cmd,
+      }));
       return matches.length > 0 ? matches : null;
     },
     handler: async (rawArgs: string, ctx: PiCommandContext) => {

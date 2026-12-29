@@ -14,12 +14,7 @@ import {
   resolveWorkspace,
   resolveWorkspacePaths,
 } from "../src/config.ts";
-import {
-  RepoTargetSchema,
-  RunStateSchema,
-  TaskSchema,
-  TasksFileSchema,
-} from "../src/schemas.ts";
+import { RepoTargetSchema, RunStateSchema, TaskSchema, TasksFileSchema } from "../src/schemas.ts";
 
 let savedPatoRunsDir: string | undefined;
 let savedXdgStateHome: string | undefined;
@@ -451,9 +446,7 @@ roles:
     expect(resolved.defaults.harness).toBe("pi");
     expect(resolved.defaults.max_turns).toBe(30);
     expect(resolved.defaults.idle_timeout_sec).toBe(240);
-    expect(resolved.roles.builder.model).toBe(
-      "openrouter/anthropic/claude-sonnet-4",
-    );
+    expect(resolved.roles.builder.model).toBe("openrouter/anthropic/claude-sonnet-4");
     expect(resolved.roles.builder.max_retries).toBe(4);
     expect(resolved.roles.builder.tools).toEqual(["read", "write", "edit", "bash"]);
     expect(resolved.roles.builder.mcp_tools).toEqual([]);
@@ -575,11 +568,7 @@ defaults:
   test("uses an explicit gatesConfigPath instead of the repo default", () => {
     const baseConfig = makeBaseConfig();
     const customPath = join(tempDir, "custom-gates.yaml");
-    writeFileSync(
-      customPath,
-      `gates:\n  "custom/**":\n    - "custom-gate"\n`,
-      "utf-8",
-    );
+    writeFileSync(customPath, `gates:\n  "custom/**":\n    - "custom-gate"\n`, "utf-8");
 
     const resolved = resolveRepoConfig(baseConfig, targetRepoRoot, {
       gatesConfigPath: customPath,
@@ -662,9 +651,9 @@ engine:
     const baseConfig = makeBaseConfig();
     writeTargetGates(`engine:\n  max_concurrent_agents: -5\n`);
 
-    expect(() =>
-      resolveRepoConfig(baseConfig, targetRepoRoot, { warn: () => {} }),
-    ).toThrow(/Invalid repo gates config/);
+    expect(() => resolveRepoConfig(baseConfig, targetRepoRoot, { warn: () => {} })).toThrow(
+      /Invalid repo gates config/,
+    );
   });
 });
 
@@ -686,9 +675,7 @@ describe("expandTilde", () => {
 
 describe("getDefaultRunsDir", () => {
   test("defaults to ~/.local/state/pato/runs", () => {
-    expect(getDefaultRunsDir({})).toBe(
-      resolve(join(homedir(), ".local", "state"), "pato", "runs"),
-    );
+    expect(getDefaultRunsDir({})).toBe(resolve(join(homedir(), ".local", "state"), "pato", "runs"));
   });
 
   test("uses custom XDG_STATE_HOME", () => {
@@ -730,17 +717,13 @@ describe("resolveRunsDir", () => {
   });
 
   test("uses XDG_STATE_HOME when nothing else is configured", () => {
-    expect(
-      resolveRunsDir({ globalConfigPath, env: { XDG_STATE_HOME: "/xdg/state" } }),
-    ).toBe(resolve("/xdg/state", "pato", "runs"));
+    expect(resolveRunsDir({ globalConfigPath, env: { XDG_STATE_HOME: "/xdg/state" } })).toBe(
+      resolve("/xdg/state", "pato", "runs"),
+    );
   });
 
   test("uses engine.runs_dir from config.yaml with tilde expansion", () => {
-    writeFileSync(
-      globalConfigPath,
-      `engine:\n  runs_dir: "~/from-config"\n`,
-      "utf-8",
-    );
+    writeFileSync(globalConfigPath, `engine:\n  runs_dir: "~/from-config"\n`, "utf-8");
     expect(resolveRunsDir({ globalConfigPath, env: {} })).toBe(
       resolve(join(homedir(), "from-config")),
     );
@@ -763,11 +746,7 @@ describe("resolveRunsDir", () => {
   });
 
   test("configuredRunsDir takes precedence over config.yaml and expands tilde", () => {
-    writeFileSync(
-      globalConfigPath,
-      `engine:\n  runs_dir: "~/from-config"\n`,
-      "utf-8",
-    );
+    writeFileSync(globalConfigPath, `engine:\n  runs_dir: "~/from-config"\n`, "utf-8");
     expect(
       resolveRunsDir({
         globalConfigPath,
@@ -778,11 +757,7 @@ describe("resolveRunsDir", () => {
   });
 
   test("PATO_RUNS_DIR env var takes precedence over everything", () => {
-    writeFileSync(
-      globalConfigPath,
-      `engine:\n  runs_dir: "~/from-config"\n`,
-      "utf-8",
-    );
+    writeFileSync(globalConfigPath, `engine:\n  runs_dir: "~/from-config"\n`, "utf-8");
     expect(
       resolveRunsDir({
         globalConfigPath,
@@ -851,9 +826,7 @@ describe("run repo_root schema", () => {
 
   test("TasksFileSchema accepts omitted or absolute repo_root", () => {
     expect(TasksFileSchema.safeParse(baseTasks).success).toBe(true);
-    expect(
-      TasksFileSchema.safeParse({ ...baseTasks, repo_root: "/tmp/repo" }).success,
-    ).toBe(true);
+    expect(TasksFileSchema.safeParse({ ...baseTasks, repo_root: "/tmp/repo" }).success).toBe(true);
   });
 
   test("TasksFileSchema rejects relative repo_root", () => {
@@ -866,9 +839,7 @@ describe("run repo_root schema", () => {
 
   test("RunStateSchema accepts omitted or absolute repo_root", () => {
     expect(RunStateSchema.safeParse(baseState).success).toBe(true);
-    expect(
-      RunStateSchema.safeParse({ ...baseState, repo_root: "/tmp/repo" }).success,
-    ).toBe(true);
+    expect(RunStateSchema.safeParse({ ...baseState, repo_root: "/tmp/repo" }).success).toBe(true);
   });
 
   test("RunStateSchema rejects relative repo_root", () => {
@@ -1046,9 +1017,9 @@ workspaces:
     );
 
     expect(() => loadWorkspaces(globalConfigPath)).toThrow(/Invalid global config/);
-    expect(() =>
-      loadConfig({ globalConfigPath, repoRoot, warn: () => {} }),
-    ).toThrow(/Invalid global config/);
+    expect(() => loadConfig({ globalConfigPath, repoRoot, warn: () => {} })).toThrow(
+      /Invalid global config/,
+    );
 
     writeFileSync(globalConfigPath, "workspaces:\n  - not-a-map\n", "utf-8");
     expect(() => loadWorkspaces(globalConfigPath)).toThrow(/Invalid global config/);
@@ -1079,19 +1050,12 @@ describe("N-repo schema validation", () => {
   test("RepoTargetSchema accepts valid targets and rejects invalid ones", () => {
     expect(RepoTargetSchema.safeParse(repoTarget).success).toBe(true);
 
-    expect(RepoTargetSchema.safeParse({ ...repoTarget, path: "relative/api" }).success).toBe(
-      false,
-    );
+    expect(RepoTargetSchema.safeParse({ ...repoTarget, path: "relative/api" }).success).toBe(false);
     expect(
-      RepoTargetSchema.safeParse({ ...repoTarget, path: "relative/api" }).error?.issues[0]
-        ?.message,
+      RepoTargetSchema.safeParse({ ...repoTarget, path: "relative/api" }).error?.issues[0]?.message,
     ).toContain("absolute path");
-    expect(
-      RepoTargetSchema.safeParse({ ...repoTarget, base_branch: "" }).success,
-    ).toBe(false);
-    expect(
-      RepoTargetSchema.safeParse({ ...repoTarget, feature_branch: "" }).success,
-    ).toBe(false);
+    expect(RepoTargetSchema.safeParse({ ...repoTarget, base_branch: "" }).success).toBe(false);
+    expect(RepoTargetSchema.safeParse({ ...repoTarget, feature_branch: "" }).success).toBe(false);
   });
 
   test("TaskSchema defaults repo to default", () => {
@@ -1123,9 +1087,7 @@ describe("N-repo schema validation", () => {
     const result = TasksFileSchema.safeParse({
       ...baseTasks,
       repos,
-      tasks: [
-        { id: "t1", title: "Mobile", instructions: "Do mobile", repo: "mobile" },
-      ],
+      tasks: [{ id: "t1", title: "Mobile", instructions: "Do mobile", repo: "mobile" }],
     });
     expect(result.success).toBe(false);
     if (!result.success) {
@@ -1281,7 +1243,11 @@ roles:
   reviewer:
     thinking: low
 `);
-    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const baseConfig = loadConfig({
+      globalConfigPath,
+      repoRoot: join(tempDir, "unused"),
+      warn: () => {},
+    });
     writeGates(`
 roles:
   builder:
@@ -1350,7 +1316,11 @@ roles:
   builder:
     thinking: medium
 `);
-    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const baseConfig = loadConfig({
+      globalConfigPath,
+      repoRoot: join(tempDir, "unused"),
+      warn: () => {},
+    });
     writeGates(`
 roles:
   builder:
@@ -1371,7 +1341,11 @@ roles:
   planner:
     thinking: high
 `);
-    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const baseConfig = loadConfig({
+      globalConfigPath,
+      repoRoot: join(tempDir, "unused"),
+      warn: () => {},
+    });
     const missingRepo = join(tempDir, "missing-repo");
     mkdirSync(missingRepo, { recursive: true });
 
@@ -1400,7 +1374,11 @@ roles:
   planner:
     thinking: high
 `);
-    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const baseConfig = loadConfig({
+      globalConfigPath,
+      repoRoot: join(tempDir, "unused"),
+      warn: () => {},
+    });
     const missingRepo = join(tempDir, "missing-repo");
     mkdirSync(missingRepo, { recursive: true });
     const inherited = resolveRepoConfig(baseConfig, missingRepo, {
@@ -1416,7 +1394,11 @@ roles:
 defaults:
   max_turns: 30
 `);
-    const baseConfig = loadConfig({ globalConfigPath, repoRoot: join(tempDir, "unused"), warn: () => {} });
+    const baseConfig = loadConfig({
+      globalConfigPath,
+      repoRoot: join(tempDir, "unused"),
+      warn: () => {},
+    });
     const missingRepo = join(tempDir, "missing-repo");
     mkdirSync(missingRepo, { recursive: true });
 

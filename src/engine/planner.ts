@@ -1,31 +1,17 @@
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-  loadConfig,
-  type CliConfigOverrides,
-} from "../config.ts";
-import {
-  buildPlannerPrompt,
-  getSystemPrompt,
-  loadContextFiles,
-} from "../prompts.ts";
+import { type CliConfigOverrides, loadConfig } from "../config.ts";
+import { buildPlannerPrompt, getSystemPrompt, loadContextFiles } from "../prompts.ts";
 import {
   PlannerOutputSchema,
-  TasksFileSchema,
   type ReposMap,
   type StateFile,
   type TasksFile,
+  TasksFileSchema,
 } from "../schemas.ts";
-import {
-  AdapterRegistry,
-  parseStructuredOutput,
-} from "./adapters/index.ts";
+import { type AdapterRegistry, parseStructuredOutput } from "./adapters/index.ts";
 import { prepareDag, renderPlanMarkdown } from "./dag.ts";
-import {
-  createInitialState,
-  readStateFile,
-  writeStateAtomic,
-} from "./runner.ts";
+import { createInitialState, readStateFile, writeStateAtomic } from "./runner.ts";
 
 export function getPlanLogPath(runDir: string): string {
   return join(runDir, "logs", "plan.log");
@@ -55,9 +41,7 @@ export interface CreateInitialPlanningStateOptions {
  * Builds the initial `state.json` record persisted while the planner is running.
  * Single-repo runs record `repo_root`; multi-repo runs never do.
  */
-export function createInitialPlanningState(
-  options: CreateInitialPlanningStateOptions,
-): StateFile {
+export function createInitialPlanningState(options: CreateInitialPlanningStateOptions): StateFile {
   const runId = options.runId ?? options.run_id;
   if (typeof runId !== "string" || runId.length === 0) {
     throw new Error("createInitialPlanningState requires a runId");
@@ -65,8 +49,7 @@ export function createInitialPlanningState(
 
   const repos: ReposMap = options.repos ?? {};
   const repoEntries = Object.values(repos);
-  const isSingleRepo =
-    options.isSingleRepo ?? (repoEntries.length === 1);
+  const isSingleRepo = options.isSingleRepo ?? repoEntries.length === 1;
   const primaryRepo = repos.default ?? repoEntries[0];
   const repoRoot = isSingleRepo
     ? (options.repo_root ?? options.repoRoot ?? primaryRepo?.path)
@@ -201,10 +184,7 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
       if (existingBeforeStart.pid !== desiredPid) {
         throwIfAborted(options.signal);
         const latestBeforePidWrite = readStateIfPossible(statePath);
-        if (
-          latestBeforePidWrite !== undefined &&
-          latestBeforePidWrite.status !== "planning"
-        ) {
+        if (latestBeforePidWrite !== undefined && latestBeforePidWrite.status !== "planning") {
           const err = new Error(
             `Cannot run planner for run "${runId}": status is "${latestBeforePidWrite.status}" (must be "planning")`,
           );
@@ -241,9 +221,10 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
     const contextFiles = isSingleRepo
       ? loadContextFiles(primaryRepo.path, config.defaults.context_files)
       : repoEntries.flatMap(([alias, repo]) =>
-          loadContextFiles(repo.path, config.defaults.context_files).map(
-            (file) => ({ path: `${alias}/${file.path}`, content: file.content }),
-          ),
+          loadContextFiles(repo.path, config.defaults.context_files).map((file) => ({
+            path: `${alias}/${file.path}`,
+            content: file.content,
+          })),
         );
 
     const featureBranch = primaryRepo.feature_branch;
@@ -275,9 +256,7 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
     throwIfAborted(options.signal);
 
     if (plannerResult.timedOut) {
-      throw new Error(
-        `Planner timed out after ${config.roles.planner.idle_timeout_sec}s`,
-      );
+      throw new Error(`Planner timed out after ${config.roles.planner.idle_timeout_sec}s`);
     }
     if (plannerResult.exitCode !== 0) {
       throw new Error(
@@ -309,23 +288,13 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
     }
 
     const planMd = renderPlanMarkdown(tasksFile, prepared);
-    writeFileSync(
-      join(runDir, "tasks.json"),
-      `${JSON.stringify(tasksFile, null, 2)}\n`,
-      "utf-8",
-    );
+    writeFileSync(join(runDir, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
     writeFileSync(join(runDir, "plan.md"), planMd, "utf-8");
 
-    const awaitingApproval = createInitialState(
-      tasksFile,
-      "awaiting_approval",
-      null,
-    );
+    const awaitingApproval = createInitialState(tasksFile, "awaiting_approval", null);
     const nextState: StateFile = {
       ...awaitingApproval,
-      ...(planningState.started_at !== undefined
-        ? { started_at: planningState.started_at }
-        : {}),
+      ...(planningState.started_at !== undefined ? { started_at: planningState.started_at } : {}),
       planning_error: null,
       plan_log: planLogPath,
       pid: null,

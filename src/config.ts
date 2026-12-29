@@ -4,14 +4,14 @@ import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import {
-  GlobalConfigInputSchema,
-  RepoGatesConfigSchema,
-  ResolvedConfigSchema,
   type DefaultsConfig,
   type EngineConfig,
   type GlobalConfigInput,
+  GlobalConfigInputSchema,
   type PatoConfig,
   type RepoGatesConfig,
+  RepoGatesConfigSchema,
+  ResolvedConfigSchema,
   type ThinkingLevel,
   type WorkspaceRepos,
   type WorkspacesConfig,
@@ -102,9 +102,7 @@ export function expandTilde(inputPath: string): string {
  */
 export function getDefaultRunsDir(env: NodeJS.ProcessEnv = process.env): string {
   const xdgStateHome = env.XDG_STATE_HOME?.trim();
-  const baseDir = xdgStateHome
-    ? expandTilde(xdgStateHome)
-    : join(homedir(), ".local", "state");
+  const baseDir = xdgStateHome ? expandTilde(xdgStateHome) : join(homedir(), ".local", "state");
   return resolve(baseDir, "pato", "runs");
 }
 
@@ -276,14 +274,13 @@ export function resolveWorkspace(
 ): WorkspaceRepos {
   const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
   const workspaces = loadWorkspaces(globalConfigPath);
-  if (!Object.prototype.hasOwnProperty.call(workspaces, name)) {
+  if (!Object.hasOwn(workspaces, name)) {
     const configured = Object.keys(workspaces);
-    const details = configured.length > 0
-      ? `Configured workspaces: ${configured.join(", ")}`
-      : "No workspaces are configured.";
-    throw new Error(
-      `Unknown workspace "${name}" in ${globalConfigPath}. ${details}`,
-    );
+    const details =
+      configured.length > 0
+        ? `Configured workspaces: ${configured.join(", ")}`
+        : "No workspaces are configured.";
+    throw new Error(`Unknown workspace "${name}" in ${globalConfigPath}. ${details}`);
   }
   return workspaces[name]!;
 }
@@ -291,11 +288,7 @@ export function resolveWorkspace(
 const ROLE_NAMES = ["planner", "builder", "investigator", "reviewer"] as const;
 type RoleName = (typeof ROLE_NAMES)[number];
 
-const ROLE_DEFAULT_FALLBACK_FIELDS = [
-  "harness",
-  "max_turns",
-  "idle_timeout_sec",
-] as const;
+const ROLE_DEFAULT_FALLBACK_FIELDS = ["harness", "max_turns", "idle_timeout_sec"] as const;
 type RoleDefaultFallbackField = (typeof ROLE_DEFAULT_FALLBACK_FIELDS)[number];
 
 type InheritedRoleFields = Record<RoleName, Set<RoleDefaultFallbackField>>;
@@ -304,10 +297,7 @@ type InheritedRoleFields = Record<RoleName, Set<RoleDefaultFallbackField>>;
 // explicitly configured, keyed per role object. Keying on each role object
 // (instead of the top-level config) keeps metadata intact when callers
 // shallow-copy a loaded config (e.g. to customize engine.worktree_root).
-const roleFieldInheritance = new WeakMap<
-  object,
-  ReadonlySet<RoleDefaultFallbackField>
->();
+const roleFieldInheritance = new WeakMap<object, ReadonlySet<RoleDefaultFallbackField>>();
 
 function createInheritedRoleFields(): InheritedRoleFields {
   return {
@@ -319,9 +309,7 @@ function createInheritedRoleFields(): InheritedRoleFields {
 }
 
 function computeInheritedRoleFields(
-  ...roleSources: Array<
-    GlobalConfigInput["roles"] | RepoGatesConfig["roles"] | undefined
-  >
+  ...roleSources: Array<GlobalConfigInput["roles"] | RepoGatesConfig["roles"] | undefined>
 ): InheritedRoleFields {
   const inherited = createInheritedRoleFields();
   for (const roleName of ROLE_NAMES) {
@@ -330,9 +318,7 @@ function computeInheritedRoleFields(
       const explicitlySet =
         builtInRole[field] !== undefined ||
         roleSources.some((source) => {
-          const sourceRole = source?.[roleName] as
-            | Record<string, unknown>
-            | undefined;
+          const sourceRole = source?.[roleName] as Record<string, unknown> | undefined;
           return sourceRole?.[field] !== undefined;
         });
       if (!explicitlySet) {
@@ -375,10 +361,7 @@ function setInheritedRoleFields<T extends PatoConfig>(
   return config;
 }
 
-function loadRepoGatesFile(
-  filePath: string,
-  warn: (message: string) => void,
-): RepoGatesConfig {
+function loadRepoGatesFile(filePath: string, warn: (message: string) => void): RepoGatesConfig {
   if (!existsSync(filePath)) {
     warn(`Repo gates config not found at ${filePath}; defaulting to empty gates.`);
     return {};
@@ -490,9 +473,7 @@ export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
     },
     worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
     gates: repoInput.gates
-      ? Object.fromEntries(
-          Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]),
-        )
+      ? Object.fromEntries(Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]))
       : {},
     e2e_gates: repoInput.e2e_gates ? [...repoInput.e2e_gates] : [],
     workspaces: resolveWorkspacePaths(globalInput.workspaces, globalConfigPath),
@@ -554,10 +535,7 @@ function applyRoleFallbacks(
  * carry over the inheritance metadata of the originals so later resolutions still
  * know which fields were inherited from `defaults`.
  */
-function applyThinkingOverrideToConfig(
-  config: PatoConfig,
-  thinking: ThinkingLevel,
-): PatoConfig {
+function applyThinkingOverrideToConfig(config: PatoConfig, thinking: ThinkingLevel): PatoConfig {
   const roles: Record<RoleName, Record<string, unknown>> = {
     planner: {},
     builder: {},
@@ -597,9 +575,7 @@ export function resolveRepoConfig(
   const gatesPath = options.gatesConfigPath ?? getDefaultGatesConfigPath(repoRoot);
 
   if (!existsSync(gatesPath)) {
-    options.warn?.(
-      `Repo gates config not found at ${gatesPath}; defaulting to empty gates.`,
-    );
+    options.warn?.(`Repo gates config not found at ${gatesPath}; defaulting to empty gates.`);
     const cliThinking = options.cliOverrides?.thinking;
     if (options.inheritBaseGatesIfMissing) {
       return cliThinking !== undefined
@@ -646,18 +622,13 @@ export function resolveRepoConfig(
 
   for (const roleName of ROLE_NAMES) {
     const baseRoleInput = baseConfig.roles[roleName] as Record<string, unknown>;
-    const baseInherited = getInheritedFieldsForRole(
-      baseRoleInput,
-      baseConfig.defaults,
-    );
+    const baseInherited = getInheritedFieldsForRole(baseRoleInput, baseConfig.defaults);
     const baseRole = {
       ...baseConfig.roles[roleName],
       tools: [...baseConfig.roles[roleName].tools],
       mcp_tools: [...baseConfig.roles[roleName].mcp_tools],
     } as Record<string, unknown>;
-    const repoRoleOverride = repoInput.roles?.[roleName] as
-      | Record<string, unknown>
-      | undefined;
+    const repoRoleOverride = repoInput.roles?.[roleName] as Record<string, unknown> | undefined;
     const adjusted: Record<string, unknown> = { ...baseRole };
 
     for (const field of ROLE_DEFAULT_FALLBACK_FIELDS) {
@@ -682,9 +653,7 @@ export function resolveRepoConfig(
     roles: mergedRoles,
     worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
     gates: repoInput.gates
-      ? Object.fromEntries(
-          Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]),
-        )
+      ? Object.fromEntries(Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]))
       : {},
     e2e_gates: repoInput.e2e_gates ? [...repoInput.e2e_gates] : [],
     workspaces: baseConfig.workspaces,

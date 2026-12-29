@@ -19,7 +19,7 @@ import {
   type PruneOptions,
   type PrunePlan,
 } from "../src/engine/prune-plan.ts";
-import { StateFileSchema, type RunStatus } from "../src/schemas.ts";
+import { type RunStatus, StateFileSchema } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 let runsRoot = "";
@@ -102,10 +102,7 @@ function writeDir(name: string, files: Record<string, string> = {}): string {
 
 const isPidAlive = (pid: number | null) => pid === 111;
 
-async function discover(
-  overrides: Partial<PruneOptions> = {},
-  cwd?: string,
-): Promise<PrunePlan> {
+async function discover(overrides: Partial<PruneOptions> = {}, cwd?: string): Promise<PrunePlan> {
   const plan = await buildPrunePlan({ runsRoot, isPidAlive, ...overrides });
   return appendOrphansToPlan(plan, { cwd, isPidAlive });
 }

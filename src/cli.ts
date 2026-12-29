@@ -16,29 +16,24 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
+  type CliConfigOverrides,
   expandTilde,
   loadConfig,
   resolveRunsDir,
   resolveWorkspace,
-  type CliConfigOverrides,
 } from "./config.ts";
 import {
-  AdapterRegistry,
+  type AdapterRegistry,
   createDefaultAdapterRegistry,
   parseStructuredOutput,
 } from "./engine/adapters/index.ts";
+import { getDownstreamTaskIds, prepareDag, renderPlanMarkdown, validateDag } from "./engine/dag.ts";
 import {
-  getDownstreamTaskIds,
-  prepareDag,
-  renderPlanMarkdown,
-  validateDag,
-} from "./engine/dag.ts";
-import {
-  GitError,
   branchExists,
   checkMergePreflight,
   cleanupRunRefs,
   ensureFeatureBranch,
+  GitError,
   getCurrentBranch,
   getGitCommonDir,
   getRepoRoot,
@@ -47,20 +42,25 @@ import {
   removeWorktree,
 } from "./engine/git.ts";
 import {
-  createInitialState,
-  createInitialTaskState,
-  readStateFile,
-  runOrchestrator,
-  writeStateAtomic,
-} from "./engine/runner.ts";
+  discoverRunLogs,
+  type FilterableLogRole,
+  filterRunLogs,
+  formatLogHeader,
+  formatLogListTable,
+  formatLogPaths,
+  parseLogRole,
+} from "./engine/logs-discovery.ts";
+import { followRunLogs } from "./engine/logs-follow.ts";
 import {
-  createInitialPlanningState,
-  getPlanLogPath,
-  runPlanner,
-} from "./engine/planner.ts";
+  extractActualModel,
+  renderLogContent,
+  shouldUseColor,
+  styleLogHeader,
+} from "./engine/logs-format.ts";
+import { createInitialPlanningState, getPlanLogPath, runPlanner } from "./engine/planner.ts";
 import {
-  executePr,
   type ExecutePrResult,
+  executePr,
   type PrCommandRunner,
   type PrTarget,
   type RepoPrOutcome,
@@ -76,42 +76,29 @@ import { buildPrunePlan, parseDurationMs, parseKeepCount } from "./engine/prune-
 import {
   computeRunHash,
   formatShortIds,
-  resolveRunId,
   type RunIdCandidateInfo,
+  resolveRunId,
 } from "./engine/run-id.ts";
 import {
-  discoverRunLogs,
-  filterRunLogs,
-  formatLogHeader,
-  formatLogListTable,
-  formatLogPaths,
-  parseLogRole,
-  type FilterableLogRole,
-} from "./engine/logs-discovery.ts";
-import { followRunLogs } from "./engine/logs-follow.ts";
-import {
-  extractActualModel,
-  renderLogContent,
-  shouldUseColor,
-  styleLogHeader,
-} from "./engine/logs-format.ts";
+  createInitialState,
+  createInitialTaskState,
+  readStateFile,
+  runOrchestrator,
+  writeStateAtomic,
+} from "./engine/runner.ts";
 import { formatLocalTimestamp } from "./engine/time.ts";
-import {
-  buildReplanPrompt,
-  getSystemPrompt,
-  loadContextFiles,
-} from "./prompts.ts";
+import { buildReplanPrompt, getSystemPrompt, loadContextFiles } from "./prompts.ts";
 import {
   PlannerOutputSchema,
-  TasksFileBaseSchema,
-  TasksFileSchema,
   type ReposMap,
   type RepoTarget,
   type RunStatus,
   type StateFile,
   type TaskStatus,
-  ThinkingLevelSchema,
   type TasksFile,
+  TasksFileBaseSchema,
+  TasksFileSchema,
+  ThinkingLevelSchema,
 } from "./schemas.ts";
 
 export const STALE_ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
@@ -226,11 +213,7 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
-  if (
-    BOOLEAN_FLAGS.has(token) ||
-    VALUE_FLAGS.has(token) ||
-    REPEATABLE_VALUE_FLAGS.has(token)
-  ) {
+  if (BOOLEAN_FLAGS.has(token) || VALUE_FLAGS.has(token) || REPEATABLE_VALUE_FLAGS.has(token)) {
     return true;
   }
   const eqIndex = token.indexOf("=");
@@ -374,26 +357,18 @@ export interface ParsedRepoFlag {
 export function parseRepoFlag(raw: string, cwd: string): ParsedRepoFlag {
   const eqIndex = raw.indexOf("=");
   if (eqIndex < 0) {
-    throw new Error(
-      `Invalid --repo value "${raw}": expected <alias>=<path>`,
-    );
+    throw new Error(`Invalid --repo value "${raw}": expected <alias>=<path>`);
   }
   const alias = raw.slice(0, eqIndex);
   const rawPath = raw.slice(eqIndex + 1);
   if (alias.trim().length === 0) {
-    throw new Error(
-      `Invalid --repo value "${raw}": alias must not be empty`,
-    );
+    throw new Error(`Invalid --repo value "${raw}": alias must not be empty`);
   }
   if (/\s/.test(alias)) {
-    throw new Error(
-      `Invalid --repo value "${raw}": alias "${alias}" must not contain whitespace`,
-    );
+    throw new Error(`Invalid --repo value "${raw}": alias "${alias}" must not contain whitespace`);
   }
   if (rawPath.trim().length === 0) {
-    throw new Error(
-      `Invalid --repo value "${raw}": path must not be empty`,
-    );
+    throw new Error(`Invalid --repo value "${raw}": path must not be empty`);
   }
   const expanded = expandTilde(rawPath.trim());
   return {
@@ -434,9 +409,7 @@ export async function resolvePlanRepoPaths(
   if (options.workspaceName === undefined && options.repoFlags.length === 0) {
     const repoRoot = await getRepoRoot(options.cwd);
     if (repoRoot === null) {
-      throw new Error(
-        `Cannot run \`pato plan\`: ${options.cwd} is not inside a git repository`,
-      );
+      throw new Error(`Cannot run \`pato plan\`: ${options.cwd} is not inside a git repository`);
     }
     return { default: repoRoot };
   }
@@ -453,10 +426,11 @@ export async function resolvePlanRepoPaths(
 }
 
 export function slugify(input: string, maxLength = 36): string {
-  const firstLine = input
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^#+\s*/, "").trim())
-    .find((line) => line.length > 0) ?? "";
+  const firstLine =
+    input
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^#+\s*/, "").trim())
+      .find((line) => line.length > 0) ?? "";
 
   const slug = firstLine
     .toLowerCase()
@@ -479,8 +453,7 @@ export function getRunsRoot(options: { globalConfigPath?: string; runsDir?: stri
   return (
     options.runsDir ??
     resolveRunsDir({
-      globalConfigPath:
-        options.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
+      globalConfigPath: options.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
     })
   );
 }
@@ -497,10 +470,7 @@ export function getRunDir(runsRoot: string, runId: string): string {
  * `mkdirSync` without `recursive` is atomic: the winner keeps the base ID and losers
  * retry with a numeric suffix instead of overwriting an existing run.
  */
-function reserveRunDir(
-  runsRoot: string,
-  baseRunId: string,
-): { runId: string; runDir: string } {
+function reserveRunDir(runsRoot: string, baseRunId: string): { runId: string; runDir: string } {
   mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
   for (let suffix = 1; suffix <= 10_000; suffix++) {
     const runId = suffix === 1 ? baseRunId : `${baseRunId}-${suffix}`;
@@ -515,9 +485,7 @@ function reserveRunDir(
       throw err;
     }
   }
-  throw new Error(
-    `Unable to reserve a unique run directory in ${runsRoot} for "${baseRunId}"`,
-  );
+  throw new Error(`Unable to reserve a unique run directory in ${runsRoot} for "${baseRunId}"`);
 }
 
 interface StoredRun {
@@ -761,11 +729,7 @@ function formatRunRepoLabel(metadata: RunRepoMetadata): string {
     repos !== undefined &&
     (repoAliases.length > 1 || (repoAliases.length === 1 && repoAliases[0] !== "default"));
   const fallbackRepoPath = repoRoot ?? repos?.default?.path;
-  return useAliasList
-    ? repoAliases.join(",")
-    : fallbackRepoPath
-      ? basename(fallbackRepoPath)
-      : "-";
+  return useAliasList ? repoAliases.join(",") : fallbackRepoPath ? basename(fallbackRepoPath) : "-";
 }
 
 function readRunRepoMetadata(
@@ -796,10 +760,7 @@ function readRunRepoMetadata(
   };
 }
 
-export function listRuns(
-  runsRoot: string,
-  options: { repoRoot?: string } = {},
-): RunSummary[] {
+export function listRuns(runsRoot: string, options: { repoRoot?: string } = {}): RunSummary[] {
   const filterRepoRoot = options.repoRoot ? canonicalizePath(options.repoRoot) : undefined;
   // Short IDs are computed across every stored run (before any repo filtering) so an ID
   // shown for a filtered view such as `--here` is still unambiguous across all runs.
@@ -845,10 +806,7 @@ export interface FormatRunsTableOptions {
   timeZone?: string;
 }
 
-export function formatRunsTable(
-  runs: RunSummary[],
-  options?: FormatRunsTableOptions,
-): string {
+export function formatRunsTable(runs: RunSummary[], options?: FormatRunsTableOptions): string {
   if (runs.length === 0) {
     return "No pato runs found.\n";
   }
@@ -878,10 +836,7 @@ export function formatRunsTable(
   const columns: Column[] = ["short_id", "run_id", "repo", "status", "started_at"];
   const widths = new Map<Column, number>();
   for (const column of columns) {
-    widths.set(
-      column,
-      Math.max(headers[column].length, ...rows.map((row) => row[column].length)),
-    );
+    widths.set(column, Math.max(headers[column].length, ...rows.map((row) => row[column].length)));
   }
 
   const formatRow = (row: Record<Column, string>) =>
@@ -940,7 +895,11 @@ export function readRunGoal(runDir: string, maxLength = 50): string {
     return "-";
   }
   for (const rawLine of content.split("\n")) {
-    const line = rawLine.trim().replace(/^#+\s*/, "").replace(/\s+/g, " ").trim();
+    const line = rawLine
+      .trim()
+      .replace(/^#+\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (line.length === 0) {
       continue;
     }
@@ -1008,10 +967,7 @@ export function formatActiveRunsDashboard(
   const columns: Column[] = ["short_id", "status", "progress", "started_at", "repo", "goal"];
   const widths = new Map<Column, number>();
   for (const column of columns) {
-    widths.set(
-      column,
-      Math.max(headers[column].length, ...rows.map((row) => row[column].length)),
-    );
+    widths.set(column, Math.max(headers[column].length, ...rows.map((row) => row[column].length)));
   }
 
   const formatRow = (row: Record<Column, string>) =>
@@ -1075,15 +1031,10 @@ export function formatStatusTable(
   const repos = state.repos ?? tasksFile?.repos;
   const repoEntries = repos ? Object.entries(repos) : [];
   const isMultiRepo = repoEntries.length > 1;
-  const repoRoot =
-    state.repo_root ?? tasksFile?.repo_root ?? repoEntries[0]?.[1].path;
-  const mergeCommitEntries = state.merge_commits
-    ? Object.entries(state.merge_commits)
-    : [];
+  const repoRoot = state.repo_root ?? tasksFile?.repo_root ?? repoEntries[0]?.[1].path;
+  const mergeCommitEntries = state.merge_commits ? Object.entries(state.merge_commits) : [];
   const isMerged =
-    state.merged_at !== null ||
-    state.merge_commit !== null ||
-    mergeCommitEntries.length > 0;
+    state.merged_at !== null || state.merge_commit !== null || mergeCommitEntries.length > 0;
   let mergeCommitSummary: string | undefined;
   if (mergeCommitEntries.length > 1) {
     mergeCommitSummary = mergeCommitEntries
@@ -1091,8 +1042,7 @@ export function formatStatusTable(
       .join(", ");
   } else if (mergeCommitEntries.length === 1) {
     const [alias, sha] = mergeCommitEntries[0]!;
-    mergeCommitSummary =
-      alias === "default" ? sha.slice(0, 7) : `${alias} ${sha.slice(0, 7)}`;
+    mergeCommitSummary = alias === "default" ? sha.slice(0, 7) : `${alias} ${sha.slice(0, 7)}`;
   } else if (state.merge_commit !== null) {
     mergeCommitSummary = state.merge_commit.slice(0, 7);
   }
@@ -1115,10 +1065,7 @@ export function formatStatusTable(
   const prUrlEntries = state.pr_urls ? Object.entries(state.pr_urls) : [];
   let prLines: string[] = [];
   if (prUrlEntries.length > 1) {
-    prLines = [
-      "PRs:",
-      ...prUrlEntries.map(([alias, url]) => `  ${alias}: ${url}`),
-    ];
+    prLines = ["PRs:", ...prUrlEntries.map(([alias, url]) => `  ${alias}: ${url}`)];
   } else if (prUrlEntries.length === 1) {
     const [alias, url] = prUrlEntries[0]!;
     const aliasPrefix = alias === "default" ? "" : `${alias}: `;
@@ -1127,15 +1074,11 @@ export function formatStatusTable(
     prLines = [`PR:        ${state.pr_url}`];
   }
   const prCreatedLines =
-    prLines.length > 0 &&
-    typeof state.pr_created_at === "string" &&
-    state.pr_created_at.length > 0
+    prLines.length > 0 && typeof state.pr_created_at === "string" && state.pr_created_at.length > 0
       ? [`PR Created: ${formatLocalTimestamp(state.pr_created_at, timeZone)}`]
       : [];
   const planLog =
-    typeof state.plan_log === "string" && state.plan_log.length > 0
-      ? state.plan_log
-      : null;
+    typeof state.plan_log === "string" && state.plan_log.length > 0 ? state.plan_log : null;
   const planLogHeader =
     planLog !== null
       ? `Plan Log:  ${planLog}`
@@ -1268,7 +1211,12 @@ export function buildDefaultMergeMessage(
       ? ""
       : (specContent
           .split(/\r?\n/)
-          .map((line) => line.trim().replace(/^#+\s*/, "").trim())
+          .map((line) =>
+            line
+              .trim()
+              .replace(/^#+\s*/, "")
+              .trim(),
+          )
           .find((line) => line.length > 0) ?? "");
 
   let goal = goalFromSpec;
@@ -1603,9 +1551,7 @@ function getTouchedRepoEntries(
   if (tasksFile.tasks.length === 0) {
     return entries;
   }
-  const touchedAliases = new Set(
-    tasksFile.tasks.map((task) => task.repo ?? "default"),
-  );
+  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
   const touched = entries.filter(([alias]) => touchedAliases.has(alias));
   return touched.length > 0 ? touched : entries;
 }
@@ -1615,11 +1561,7 @@ async function ensureRunFeatureBranches(
   repos: ReposMap,
 ): Promise<void> {
   for (const [, repo] of getTouchedRepoEntries(tasksFile, repos)) {
-    await ensureFeatureBranch(
-      repo.path,
-      repo.feature_branch,
-      repo.base_branch,
-    );
+    await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch);
   }
 }
 
@@ -1627,10 +1569,7 @@ async function ensureRunFeatureBranches(
  * Resolves a config path (CLI override or env var) against the invoking cwd once so the
  * foreground commands, detached daemon spawn, and runs-dir lookup all read the same files.
  */
-function resolveConfigPath(
-  configPath: string | undefined,
-  cwd: string,
-): string | undefined {
+function resolveConfigPath(configPath: string | undefined, cwd: string): string | undefined {
   if (configPath === undefined) {
     return undefined;
   }
@@ -1705,9 +1644,7 @@ async function handlePlan(
   flags: Map<string, string | boolean>,
   multiFlags: Map<string, string[]>,
   cliOverrides: CliConfigOverrides,
-  deps: Required<
-    Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnPlanner">
-  > &
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnPlanner">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const promptArg = args.join(" ").trim();
@@ -1741,18 +1678,14 @@ async function handlePlan(
 
   const baseFlag = flags.get("--base");
   const requestedBaseBranch =
-    typeof baseFlag === "string" && baseFlag.trim().length > 0
-      ? baseFlag.trim()
-      : undefined;
+    typeof baseFlag === "string" && baseFlag.trim().length > 0 ? baseFlag.trim() : undefined;
 
   // Validate every target repository before reserving a run directory so a bad path
   // never leaves behind an empty run.
   const validatedRepos: Array<{ alias: string; gitRoot: string; baseBranch: string }> = [];
   for (const [alias, repoPath] of Object.entries(resolvedRepoPaths)) {
     if (!existsSync(repoPath)) {
-      throw new Error(
-        `Repository "${alias}" path does not exist: ${repoPath}`,
-      );
+      throw new Error(`Repository "${alias}" path does not exist: ${repoPath}`);
     }
     let isDirectory = false;
     try {
@@ -1761,9 +1694,7 @@ async function handlePlan(
       isDirectory = false;
     }
     if (!isDirectory) {
-      throw new Error(
-        `Repository "${alias}" path is not a directory: ${repoPath}`,
-      );
+      throw new Error(`Repository "${alias}" path is not a directory: ${repoPath}`);
     }
     let gitRoot: string | null;
     try {
@@ -1775,14 +1706,11 @@ async function handlePlan(
       );
     }
     if (gitRoot === null) {
-      throw new Error(
-        `Repository "${alias}" at ${repoPath} is not inside a git repository`,
-      );
+      throw new Error(`Repository "${alias}" at ${repoPath} is not inside a git repository`);
     }
     let baseBranch: string;
     try {
-      baseBranch =
-        requestedBaseBranch ?? ((await getCurrentBranch(gitRoot)) ?? "main");
+      baseBranch = requestedBaseBranch ?? (await getCurrentBranch(gitRoot)) ?? "main";
     } catch (err: unknown) {
       const detail = err instanceof Error ? err.message : String(err);
       throw new Error(
@@ -1861,9 +1789,7 @@ async function handlePlan(
       deps.stdout(planMd);
       const shortId = computeShortIdForRun(runsRoot, runId);
       deps.stdout(`\nRun ID: ${shortId} (${runId})\n`);
-      deps.stdout(
-        `Status: awaiting_approval (run \`pato approve ${shortId}\` to start)\n`,
-      );
+      deps.stdout(`Status: awaiting_approval (run \`pato approve ${shortId}\` to start)\n`);
       return 0;
     } catch (err) {
       // runPlanner has already persisted the failure state and awaited adapter
@@ -1955,21 +1881,13 @@ async function handleReplan(
     );
   }
 
-  const existingTasks = TasksFileSchema.parse(
-    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-  );
+  const existingTasks = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
   const recordedRepoRoot =
     state.repo_root ??
     existingTasks.repo_root ??
     existingTasks.repos?.default?.path ??
-    (existingTasks.repos !== undefined
-      ? Object.values(existingTasks.repos)[0]?.path
-      : undefined);
-  const repoRoot = await resolveRunRepoRoot(
-    runId,
-    recordedRepoRoot,
-    deps.cwd,
-  );
+    (existingTasks.repos !== undefined ? Object.values(existingTasks.repos)[0]?.path : undefined);
+  const repoRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, deps.cwd);
   const spec = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : "";
 
   const config = loadConfig({
@@ -2006,9 +1924,7 @@ async function handleReplan(
   });
 
   if (plannerResult.timedOut) {
-    throw new Error(
-      `Planner timed out after ${config.roles.planner.idle_timeout_sec}s`,
-    );
+    throw new Error(`Planner timed out after ${config.roles.planner.idle_timeout_sec}s`);
   }
   if (plannerResult.exitCode !== 0) {
     throw new Error(
@@ -2047,9 +1963,7 @@ async function handleApprove(
   args: string[],
   flags: Map<string, string | boolean>,
   cliOverrides: CliConfigOverrides,
-  deps: Required<
-    Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
-  > &
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const rawRunId = args[0];
@@ -2072,9 +1986,7 @@ async function handleApprove(
   }
 
   // Re-validate tasks.json from disk in case the user edited it manually
-  const diskTasksFile = TasksFileSchema.parse(
-    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-  );
+  const diskTasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
   const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
     runId,
     state,
@@ -2090,16 +2002,8 @@ async function handleApprove(
   };
 
   // Persist normalized tasks.json and updated plan.md if overlaps were auto-serialized
-  writeFileSync(
-    paths.tasksPath,
-    `${JSON.stringify(validatedTasksFile, null, 2)}\n`,
-    "utf-8",
-  );
-  writeFileSync(
-    paths.planPath,
-    renderPlanMarkdown(validatedTasksFile, prepared),
-    "utf-8",
-  );
+  writeFileSync(paths.tasksPath, `${JSON.stringify(validatedTasksFile, null, 2)}\n`, "utf-8");
+  writeFileSync(paths.planPath, renderPlanMarkdown(validatedTasksFile, prepared), "utf-8");
 
   state = syncStateTasksWithTasksFile(state, validatedTasksFile);
   if (isMultiRepo) {
@@ -2188,9 +2092,7 @@ async function handleList(
   if (flags.get("--here") === true) {
     const currentRepoRoot = await getRepoRoot(deps.cwd);
     if (currentRepoRoot === null) {
-      throw new Error(
-        "Cannot use --here: current directory is not inside a git repository",
-      );
+      throw new Error("Cannot use --here: current directory is not inside a git repository");
     }
     const runs = listRuns(runsRoot, { repoRoot: currentRepoRoot });
     if (flags.get("--json") === true) {
@@ -2391,8 +2293,7 @@ export function handleShow(
   }
 
   if (state.status === "planning_failed") {
-    const planningError =
-      state.planning_error ?? state.error ?? "Unknown planning error";
+    const planningError = state.planning_error ?? state.error ?? "Unknown planning error";
     const lines = [
       `Planning failed for run "${runId}" (${shortId}) (status: planning_failed).`,
       `Started:   ${formatLocalTimestamp(state.started_at)}`,
@@ -2493,18 +2394,11 @@ async function handleLogs(
   deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
     Pick<
       CliDependencies,
-      | "globalConfigPath"
-      | "runsDir"
-      | "isTTY"
-      | "env"
-      | "signal"
-      | "followPollIntervalMs"
+      "globalConfigPath" | "runsDir" | "isTTY" | "env" | "signal" | "followPollIntervalMs"
     >,
 ): Promise<number> {
   if (args.length > 1) {
-    throw new Error(
-      `Unexpected argument "${args[1]}". Usage: pato logs [<run-id>] [options]`,
-    );
+    throw new Error(`Unexpected argument "${args[1]}". Usage: pato logs [<run-id>] [options]`);
   }
 
   // ---- Target run ----------------------------------------------------------
@@ -2696,9 +2590,7 @@ async function handleResume(
   args: string[],
   flags: Map<string, string | boolean>,
   cliOverrides: CliConfigOverrides,
-  deps: Required<
-    Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
-  > &
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const rawRunId = args[0];
@@ -2719,9 +2611,10 @@ async function handleResume(
     );
   }
 
-  const rawTasksJson = JSON.parse(
-    readFileSync(paths.tasksPath, "utf-8"),
-  ) as Record<string, unknown>;
+  const rawTasksJson = JSON.parse(readFileSync(paths.tasksPath, "utf-8")) as Record<
+    string,
+    unknown
+  >;
   const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
   // Validate and resolve the repository before touching tasks.json so a rejected
   // resume leaves the user-edited file (including extra annotations) untouched.
@@ -2740,11 +2633,7 @@ async function handleResume(
   if (isMultiRepo && rawTasksJson.repo_root !== undefined) {
     // Multi-repo runs record repo_root only under repos, never at the top level.
     const { repo_root: _droppedRepoRoot, ...rest } = rawTasksJson;
-    writeFileSync(
-      paths.tasksPath,
-      `${JSON.stringify(rest, null, 2)}\n`,
-      "utf-8",
-    );
+    writeFileSync(paths.tasksPath, `${JSON.stringify(rest, null, 2)}\n`, "utf-8");
   } else if (!isMultiRepo && rawTasksJson.repo_root !== primaryRepoRoot) {
     // Preserve extra user annotations that the schema does not surface.
     writeFileSync(
@@ -2843,17 +2732,13 @@ async function handleRetry(
   args: string[],
   flags: Map<string, string | boolean>,
   cliOverrides: CliConfigOverrides,
-  deps: Required<
-    Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
-  > &
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const rawRunId = args[0];
   const taskId = args[1];
   if (!rawRunId || !taskId) {
-    throw new Error(
-      "Usage: pato retry <run-id> <task-id> [--skip-review] [--foreground]",
-    );
+    throw new Error("Usage: pato retry <run-id> <task-id> [--skip-review] [--foreground]");
   }
 
   const loaded = loadRunByInput(rawRunId, deps);
@@ -2870,9 +2755,10 @@ async function handleRetry(
     );
   }
 
-  const rawTasksJson = JSON.parse(
-    readFileSync(paths.tasksPath, "utf-8"),
-  ) as Record<string, unknown>;
+  const rawTasksJson = JSON.parse(readFileSync(paths.tasksPath, "utf-8")) as Record<
+    string,
+    unknown
+  >;
   const parsedTasksFile = TasksFileSchema.parse(rawTasksJson);
   validateDag(parsedTasksFile.tasks);
 
@@ -2894,8 +2780,7 @@ async function handleRetry(
     deps.cwd,
   );
   const targetRepoAlias = targetTask.repo ?? "default";
-  const targetRepo =
-    repos[targetRepoAlias] ?? repos.default ?? Object.values(repos)[0]!;
+  const targetRepo = repos[targetRepoAlias] ?? repos.default ?? Object.values(repos)[0]!;
   const targetRepoRoot = targetRepo.path;
 
   const { repo_root: _parsedRepoRoot, ...parsedWithoutRepoRoot } = parsedTasksFile;
@@ -2906,11 +2791,7 @@ async function handleRetry(
   if (isMultiRepo && rawTasksJson.repo_root !== undefined) {
     // Multi-repo runs record repo_root only under repos, never at the top level.
     const { repo_root: _droppedRepoRoot, ...rest } = rawTasksJson;
-    writeFileSync(
-      paths.tasksPath,
-      `${JSON.stringify(rest, null, 2)}\n`,
-      "utf-8",
-    );
+    writeFileSync(paths.tasksPath, `${JSON.stringify(rest, null, 2)}\n`, "utf-8");
   } else if (!isMultiRepo && rawTasksJson.repo_root !== primaryRepoRoot) {
     // Preserve extra user annotations that the schema does not surface.
     writeFileSync(
@@ -2968,11 +2849,7 @@ async function handleRetry(
   }
   for (const depId of downstreamIds) {
     const depState = nextTasks[depId];
-    if (
-      depState !== undefined &&
-      depState.status === "blocked" &&
-      !blockedByOtherTask.has(depId)
-    ) {
+    if (depState !== undefined && depState.status === "blocked" && !blockedByOtherTask.has(depId)) {
       nextTasks[depId] = {
         ...depState,
         status: "pending",
@@ -3086,11 +2963,7 @@ function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata |
       merge_commit?: unknown;
       merge_commits?: unknown;
     };
-    if (
-      typeof parsed.run_id === "string" &&
-      parsed.run_id.length > 0 &&
-      parsed.run_id !== runId
-    ) {
+    if (typeof parsed.run_id === "string" && parsed.run_id.length > 0 && parsed.run_id !== runId) {
       // Recovery metadata must belong to this run.
       return null;
     }
@@ -3114,9 +2987,7 @@ function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata |
   return null;
 }
 
-function parseMergeCommitsMetadata(
-  value: unknown,
-): Record<string, string> | undefined {
+function parseMergeCommitsMetadata(value: unknown): Record<string, string> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return undefined;
   }
@@ -3173,9 +3044,7 @@ export function persistMergeMetadata(
       ...state,
       merged_at: metadata.merged_at,
       merge_commit: metadata.merge_commit,
-      ...(metadata.merge_commits !== undefined
-        ? { merge_commits: metadata.merge_commits }
-        : {}),
+      ...(metadata.merge_commits !== undefined ? { merge_commits: metadata.merge_commits } : {}),
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -3215,9 +3084,7 @@ function describePrOutcome(outcome: RepoPrOutcome): string {
 
 /** Quotes a value for display in a copy-pasteable shell command. */
 function shellQuoteArg(value: string): string {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value)
-    ? value
-    : `'${value.replace(/'/g, "'\\''")}'`;
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /**
@@ -3241,11 +3108,7 @@ function buildPrRerunCommand(
   return parts.join(" ");
 }
 
-function formatPrDryRun(
-  runId: string,
-  result: ExecutePrResult,
-  draft: boolean,
-): string {
+function formatPrDryRun(runId: string, result: ExecutePrResult, draft: boolean): string {
   const lines: string[] = [
     `Dry run for run "${runId}": no branches were pushed and gh was not called.`,
   ];
@@ -3288,8 +3151,7 @@ function formatPrResult(
   // Multi-repo is judged by every PR the run now knows about, not just this invocation's
   // targets: a single-repo retry can still cross-link against PRs recorded earlier.
   const isMultiRepo = result.plans.length > 1 || Object.keys(result.prUrls).length > 1;
-  const labelFor = (alias: string) =>
-    isMultiRepo || alias !== "default" ? `${alias}: ` : "";
+  const labelFor = (alias: string) => (isMultiRepo || alias !== "default" ? `${alias}: ` : "");
   const succeeded = result.outcomes.filter((outcome) => outcome.url !== null);
   const failed = result.outcomes.filter((outcome) => outcome.status === "failed");
   const draftNote = draft ? " (draft)" : "";
@@ -3470,16 +3332,12 @@ async function handlePr(
   const dryRun = flags.get("--dry-run") === true;
 
   const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
-  const tasksFile = TasksFileSchema.parse(
-    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-  );
+  const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
   const { repos } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
 
   // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
   // untouched repo that still has a feature branch.
-  const touchedAliases = new Set(
-    tasksFile.tasks.map((task) => task.repo ?? "default"),
-  );
+  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
   const targets: PrTarget[] = [];
   for (const [alias, repo] of Object.entries(repos)) {
     const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
@@ -3493,9 +3351,7 @@ async function handlePr(
     );
   }
 
-  const specContent = existsSync(paths.specPath)
-    ? readFileSync(paths.specPath, "utf-8")
-    : null;
+  const specContent = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null;
   // Resolve the short ID before publishing anything so the rerun hint is ready regardless of how
   // the runs root behaves once branches are pushed and PRs are opened.
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
@@ -3532,9 +3388,7 @@ async function handleMerge(
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error(
-      "Usage: pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]",
-    );
+    throw new Error("Usage: pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]");
   }
 
   const messageFlag = flags.get("--message");
@@ -3556,8 +3410,7 @@ async function handleMerge(
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
 
   const stateHasMergeCommits =
-    state.merge_commits !== undefined &&
-    Object.keys(state.merge_commits).length > 0;
+    state.merge_commits !== undefined && Object.keys(state.merge_commits).length > 0;
   const pendingMerge = readPendingMerge(paths.runDir, runId);
   if (pendingMerge !== null) {
     if (
@@ -3566,14 +3419,7 @@ async function handleMerge(
       state.merge_commit === null &&
       !stateHasMergeCommits
     ) {
-      persistMergeMetadata(
-        runId,
-        paths,
-        state,
-        pendingMerge,
-        "Merge of this run",
-        shortId,
-      );
+      persistMergeMetadata(runId, paths, state, pendingMerge, "Merge of this run", shortId);
       deps.stdout(
         `Recorded merge metadata for run "${runId}" at commit ${pendingMerge.merge_commit} (merged at ${pendingMerge.merged_at}); no additional merge was performed.\n`,
       );
@@ -3587,11 +3433,7 @@ async function handleMerge(
       `Cannot merge run "${runId}": status is "${state.status}" (must be "completed")`,
     );
   }
-  if (
-    state.merged_at !== null ||
-    state.merge_commit !== null ||
-    stateHasMergeCommits
-  ) {
+  if (state.merged_at !== null || state.merge_commit !== null || stateHasMergeCommits) {
     throw new Error(
       `Cannot merge run "${runId}": run is already merged` +
         (state.merged_at !== null ? ` at ${state.merged_at}` : "") +
@@ -3599,25 +3441,14 @@ async function handleMerge(
     );
   }
 
-  const tasksFile = TasksFileSchema.parse(
-    JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-  );
-  const { repos, isMultiRepo } = await resolveRunRepos(
-    runId,
-    state,
-    tasksFile,
-    deps.cwd,
-  );
-  const hasReposMetadata =
-    tasksFile.repos !== undefined || state.repos !== undefined;
+  const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
+  const { repos, isMultiRepo } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
+  const hasReposMetadata = tasksFile.repos !== undefined || state.repos !== undefined;
 
-  const touchedAliases = new Set(
-    tasksFile.tasks.map((task) => task.repo ?? "default"),
-  );
+  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
   const targetRepoEntries: Array<[string, RepoTarget]> = [];
   for (const [alias, repo] of Object.entries(repos)) {
-    const isTouched =
-      tasksFile.tasks.length === 0 || touchedAliases.has(alias);
+    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
     if (isTouched) {
       targetRepoEntries.push([alias, repo]);
     } else if (await branchExists(repo.path, repo.feature_branch)) {
@@ -3625,9 +3456,7 @@ async function handleMerge(
     }
   }
   if (targetRepoEntries.length === 0) {
-    throw new Error(
-      `Cannot merge run "${runId}": no repositories with a feature branch to merge`,
-    );
+    throw new Error(`Cannot merge run "${runId}": no repositories with a feature branch to merge`);
   }
 
   // Multiple aliases may point at the same git checkout (for example, different
@@ -3663,9 +3492,7 @@ async function handleMerge(
         existing.aliases.push(alias);
         continue;
       }
-      const conflictingAliases = [...existing.aliases, alias]
-        .map((name) => `"${name}"`)
-        .join(", ");
+      const conflictingAliases = [...existing.aliases, alias].map((name) => `"${name}"`).join(", ");
       if (!sameCheckout) {
         throw new Error(
           `Cannot merge run "${runId}": repositories ${conflictingAliases} share the same Git directory at ${canonicalCommonDir} but point at different checkouts (${existing.canonicalRoot} and ${canonicalRoot}). Merging one would modify branches shared with the other, so neither repository was changed.`,
@@ -3713,9 +3540,7 @@ async function handleMerge(
     }
   }
 
-  const specContent = existsSync(paths.specPath)
-    ? readFileSync(paths.specPath, "utf-8")
-    : null;
+  const specContent = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null;
   const mergedCommits: Record<string, string> = {};
   const mergedBranches: Array<{
     aliases: string[];
@@ -3727,13 +3552,7 @@ async function handleMerge(
     const { repo } = target;
     const aliasLabel = target.aliases.map((alias) => `"${alias}"`).join(", ");
     const message =
-      customMessage ??
-      buildDefaultMergeMessage(
-        runId,
-        repo.feature_branch,
-        specContent,
-        tasksFile,
-      );
+      customMessage ?? buildDefaultMergeMessage(runId, repo.feature_branch, specContent, tasksFile);
     try {
       const result = await mergeFeatureBranch({
         repoRoot: repo.path,
@@ -3761,20 +3580,13 @@ async function handleMerge(
     }
   }
 
-  const primaryAlias = Object.prototype.hasOwnProperty.call(repos, "default")
-    ? "default"
-    : Object.keys(repos)[0]!;
-  const mergeCommit =
-    mergedCommits[primaryAlias] ??
-    Object.values(mergedCommits)[0] ??
-    "";
+  const primaryAlias = Object.hasOwn(repos, "default") ? "default" : Object.keys(repos)[0]!;
+  const mergeCommit = mergedCommits[primaryAlias] ?? Object.values(mergedCommits)[0] ?? "";
   const mergedAt = new Date().toISOString();
   const mergeMetadata: PendingMergeMetadata = {
     merged_at: mergedAt,
     merge_commit: mergeCommit,
-    ...(hasReposMetadata || isMultiRepo
-      ? { merge_commits: mergedCommits }
-      : {}),
+    ...(hasReposMetadata || isMultiRepo ? { merge_commits: mergedCommits } : {}),
   };
   const mergeContext =
     mergeTargets.length === 1
@@ -3788,9 +3600,7 @@ async function handleMerge(
     }
   }
 
-  const branchStatusFor = (
-    result: Awaited<ReturnType<typeof mergeFeatureBranch>>,
-  ): string =>
+  const branchStatusFor = (result: Awaited<ReturnType<typeof mergeFeatureBranch>>): string =>
     result.branchDeleted
       ? "deleted"
       : keepBranch
@@ -3844,9 +3654,7 @@ async function handleAbort(
   const taskRepoAliases = new Map<string, string>();
   if (existsSync(paths.tasksPath)) {
     try {
-      const parsedTasks = TasksFileSchema.parse(
-        JSON.parse(readFileSync(paths.tasksPath, "utf-8")),
-      );
+      const parsedTasks = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
       for (const task of parsedTasks.tasks) {
         taskRepoAliases.set(task.id, task.repo ?? "default");
       }
@@ -3868,11 +3676,7 @@ async function handleAbort(
       // discovery from cwd) so ref cleanup can still run for runs with no
       // recorded repo metadata, even when all task worktree fields are null.
       const recordedRepoRoot = metadata.repoRoot;
-      const resolvedRoot = await resolveRunRepoRoot(
-        runId,
-        recordedRepoRoot,
-        deps.cwd,
-      );
+      const resolvedRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, deps.cwd);
       repos = {
         default: {
           path: resolvedRoot,
@@ -3919,9 +3723,7 @@ async function handleAbort(
   }
 
   if (repoResolutionError !== undefined) {
-    deps.stderr(
-      `[warn] Cannot clean up active worktrees: ${repoResolutionError}\n`,
-    );
+    deps.stderr(`[warn] Cannot clean up active worktrees: ${repoResolutionError}\n`);
   }
 
   let cleanedWorktrees = 0;
@@ -3934,8 +3736,7 @@ async function handleAbort(
       // locate and clean it up.
       continue;
     }
-    const alias =
-      taskState.repo ?? taskRepoAliases.get(taskId) ?? "default";
+    const alias = taskState.repo ?? taskRepoAliases.get(taskId) ?? "default";
     const targetRepo = repos[alias];
     if (targetRepo === undefined) {
       deps.stderr(
@@ -3964,9 +3765,7 @@ async function handleAbort(
   }
 
   if (repos !== undefined) {
-    const repoRoots = new Set(
-      Object.values(repos).map((repo) => repo.path),
-    );
+    const repoRoots = new Set(Object.values(repos).map((repo) => repo.path));
     for (const repoRoot of repoRoots) {
       try {
         await cleanupRunRefs(repoRoot, runId);
@@ -3983,9 +3782,7 @@ async function handleAbort(
   state.pid = null;
   writeStateAtomic(paths.statePath, state);
 
-  deps.stdout(
-    `Aborted run "${runId}" (cleaned up ${cleanedWorktrees} active worktree(s)).\n`,
-  );
+  deps.stdout(`Aborted run "${runId}" (cleaned up ${cleanedWorktrees} active worktree(s)).\n`);
   return 0;
 }
 
@@ -4058,10 +3855,7 @@ function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
  * is confirmed dead; otherwise the worker could race ahead and have its
  * terminal state overwritten by the parent's delayed PID write.
  */
-async function waitForPlanPidHandoff(
-  runDir: string,
-  signal?: AbortSignal,
-): Promise<void> {
+async function waitForPlanPidHandoff(runDir: string, signal?: AbortSignal): Promise<void> {
   const markerPath = join(runDir, PLAN_PID_HANDOFF_MARKER);
   for (;;) {
     if (signal?.aborted) {
@@ -4096,10 +3890,7 @@ async function waitForPlanPidHandoff(
   }
 }
 
-function resolveWorkerPlanLogPath(
-  recorded: string | null | undefined,
-  runDir: string,
-): string {
+function resolveWorkerPlanLogPath(recorded: string | null | undefined, runDir: string): string {
   return typeof recorded === "string" && recorded.length > 0 && isAbsolute(recorded)
     ? recorded
     : getPlanLogPath(runDir);
@@ -4190,9 +3981,7 @@ async function handlePlanWorker(
           `[${new Date().toISOString()}] [error] Planner worker interrupted by ${receivedSignal}: ${message}\n`,
         );
       } else {
-        deps.stderr(
-          `[${new Date().toISOString()}] [error] Planner worker failed: ${message}\n`,
-        );
+        deps.stderr(`[${new Date().toISOString()}] [error] Planner worker failed: ${message}\n`);
       }
       try {
         const state = readStateFile(paths.statePath);
@@ -4211,9 +4000,7 @@ async function handlePlanWorker(
       } catch {
         // Best-effort state cleanup
       }
-      return receivedSignal !== undefined
-        ? exitCodeForShutdownSignal(receivedSignal)
-        : 1;
+      return receivedSignal !== undefined ? exitCodeForShutdownSignal(receivedSignal) : 1;
     }
   } finally {
     shutdown.dispose();
@@ -4239,9 +4026,10 @@ async function handleDaemon(
   try {
     const state = readStateFile(paths.statePath);
     // Parse tasks.json strictly so corrupt task files surface as their own error.
-    const rawTasksJson = JSON.parse(
-      readFileSync(paths.tasksPath, "utf-8"),
-    ) as Record<string, unknown>;
+    const rawTasksJson = JSON.parse(readFileSync(paths.tasksPath, "utf-8")) as Record<
+      string,
+      unknown
+    >;
     const tasksFile = TasksFileSchema.parse(rawTasksJson);
     const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
       runId,
@@ -4261,11 +4049,7 @@ async function handleDaemon(
       }
       if (rawTasksJson.repo_root !== undefined) {
         const { repo_root: _droppedRepoRoot, ...rest } = rawTasksJson;
-        writeFileSync(
-          paths.tasksPath,
-          `${JSON.stringify(rest, null, 2)}\n`,
-          "utf-8",
-        );
+        writeFileSync(paths.tasksPath, `${JSON.stringify(rest, null, 2)}\n`, "utf-8");
       }
     } else if (state.repo_root !== primaryRepoRoot) {
       state.repo_root = primaryRepoRoot;
@@ -4313,10 +4097,7 @@ async function handleDaemon(
   }
 }
 
-export async function runCli(
-  argv: string[],
-  overrides: CliDependencies = {},
-): Promise<number> {
+export async function runCli(argv: string[], overrides: CliDependencies = {}): Promise<number> {
   const cwd = overrides.cwd ?? process.cwd();
   const deps = {
     cwd,
@@ -4421,9 +4202,7 @@ if (import.meta.main) {
       }
     })
     .catch((err) => {
-      process.stderr.write(
-        `Error: ${err instanceof Error ? err.message : String(err)}\n`,
-      );
+      process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
       process.exit(1);
     });
 }

@@ -13,10 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  GitError,
   branchExists,
   deleteLocalBranch,
   deleteRunnerRef,
+  GitError,
   isBranchMerged,
   listGitWorktrees,
   listLocalBranchesByPrefix,

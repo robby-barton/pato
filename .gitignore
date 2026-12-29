@@ -1,2 +1,4 @@
 node_modules/
-.pato/
+!.pato/
+.pato/*
+!.pato/gates.yaml

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import type { CommandResult } from "../src/engine/git.ts";
+import { getHeadSha, runGit } from "../src/engine/git.ts";
 import {
   appendRelatedPrsSection,
   buildPrBody,
@@ -11,17 +13,15 @@ import {
   extractPrUrlFromOutput,
   extractRunGoal,
   GH_NOT_FOUND_EXIT_CODE,
-  parseGitHubRepoSlug,
-  PrPreflightError,
-  runPrPreflight,
   type PrCommandRunner,
+  PrPreflightError,
   type PrTarget,
   type PrTasksFile,
+  parseGitHubRepoSlug,
+  runPrPreflight,
 } from "../src/engine/pr.ts";
-import { getHeadSha, runGit } from "../src/engine/git.ts";
-import type { CommandResult } from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
-import { StateFileSchema, type StateFile, type StateFileInput, type Task } from "../src/schemas.ts";
+import { type StateFile, type StateFileInput, StateFileSchema, type Task } from "../src/schemas.ts";
 
 // The pre-rename marker uses the legacy project name as its prefix. It is assembled at runtime so
 // the legacy literal does not appear in source.
@@ -212,14 +212,24 @@ describe("extractRunGoal and buildPrTitle", () => {
 
   test("buildPrTitle uses the trimmed override when provided", () => {
     expect(
-      buildPrTitle({ runId: "run-1", specContent: "# Goal", tasksFile: null, titleOverride: "  Custom title  " }),
+      buildPrTitle({
+        runId: "run-1",
+        specContent: "# Goal",
+        tasksFile: null,
+        titleOverride: "  Custom title  ",
+      }),
     ).toBe("Custom title");
   });
 
   test("buildPrTitle falls back to the goal for a missing or blank override", () => {
     expect(buildPrTitle({ runId: "run-1", specContent: "# Goal", tasksFile: null })).toBe("Goal");
     expect(
-      buildPrTitle({ runId: "run-1", specContent: "# Goal", tasksFile: null, titleOverride: "   " }),
+      buildPrTitle({
+        runId: "run-1",
+        specContent: "# Goal",
+        tasksFile: null,
+        titleOverride: "   ",
+      }),
     ).toBe("Goal");
   });
 });
@@ -398,12 +408,14 @@ describe("runPrPreflight", () => {
     "rejects a %s run and names the run ID and status",
     async (status) => {
       const mock = createMockRunner();
-      const error = await captureRejection(runPrPreflight({
-        runId: "run-42",
-        state: { status },
-        targets: makeTargets(root),
-        runner: mock.runner,
-      }));
+      const error = await captureRejection(
+        runPrPreflight({
+          runId: "run-42",
+          state: { status },
+          targets: makeTargets(root),
+          runner: mock.runner,
+        }),
+      );
 
       expect(error).toBeInstanceOf(PrPreflightError);
       expect((error as Error).message).toContain("run-42");
@@ -415,7 +427,12 @@ describe("runPrPreflight", () => {
   test("rejects when there are no targets", async () => {
     const mock = createMockRunner();
     await expect(
-      runPrPreflight({ runId: "run-1", state: { status: "completed" }, targets: [], runner: mock.runner }),
+      runPrPreflight({
+        runId: "run-1",
+        state: { status: "completed" },
+        targets: [],
+        runner: mock.runner,
+      }),
     ).rejects.toThrow(/no target repositories/);
     expect(mock.calls).toHaveLength(0);
   });
@@ -482,17 +499,20 @@ describe("runPrPreflight", () => {
 
   test("rejects a missing local feature branch in any repo, checking every repo", async () => {
     const mock = createMockRunner({
-      git: (args, cwd) =>
-        args[0] === "show-ref" && cwd.endsWith("web") ? fail("", 1) : undefined,
+      git: (args, cwd) => (args[0] === "show-ref" && cwd.endsWith("web") ? fail("", 1) : undefined),
     });
-    const error = await captureRejection(runPrPreflight({
-      runId: "run-1",
-      state: { status: "completed" },
-      targets: makeTargets(root, ["api", "web"]),
-      runner: mock.runner,
-    }));
+    const error = await captureRejection(
+      runPrPreflight({
+        runId: "run-1",
+        state: { status: "completed" },
+        targets: makeTargets(root, ["api", "web"]),
+        runner: mock.runner,
+      }),
+    );
 
-    expect(error.message).toContain('repository "web": feature branch "feat/x" does not exist locally');
+    expect(error.message).toContain(
+      'repository "web": feature branch "feat/x" does not exist locally',
+    );
     expect(error.message).not.toContain('repository "api"');
     const showRefCwds = mock.calls
       .filter((c) => c.tool === "git" && c.args[0] === "show-ref")
@@ -519,14 +539,18 @@ describe("runPrPreflight", () => {
   test("rejects a missing git remote in any repo before pushing", async () => {
     const mock = createMockRunner({
       git: (args, cwd) =>
-        args[0] === "remote" && cwd.endsWith("web") ? fail("error: No such remote 'origin'", 2) : undefined,
+        args[0] === "remote" && cwd.endsWith("web")
+          ? fail("error: No such remote 'origin'", 2)
+          : undefined,
     });
-    const error = await captureRejection(runPrPreflight({
-      runId: "run-1",
-      state: { status: "completed" },
-      targets: makeTargets(root, ["api", "web"]),
-      runner: mock.runner,
-    }));
+    const error = await captureRejection(
+      runPrPreflight({
+        runId: "run-1",
+        state: { status: "completed" },
+        targets: makeTargets(root, ["api", "web"]),
+        runner: mock.runner,
+      }),
+    );
 
     expect(error.message).toContain('repository "web": git remote "origin" is not configured');
     expect(mock.calls).toContainEqual({
@@ -700,7 +724,13 @@ describe("executePr single repo", () => {
     const mock = createMockRunner();
 
     await expect(
-      executePr({ runId: "run-1", state, statePath, targets: makeTargets(root), runner: mock.runner }),
+      executePr({
+        runId: "run-1",
+        state,
+        statePath,
+        targets: makeTargets(root),
+        runner: mock.runner,
+      }),
     ).rejects.toThrow(/status is "running"/);
     expect(mock.pushes()).toHaveLength(0);
     expect(readFileSync(statePath, "utf-8")).toBe(before);
@@ -763,9 +793,7 @@ describe("executePr existing PR reuse", () => {
     const statePath = setupStatePath(root, state);
     const mock = createMockRunner({
       gh: (args) =>
-        args[0] === "pr" && args[1] === "view"
-          ? ok(JSON.stringify({ url: viewUrl }))
-          : undefined,
+        args[0] === "pr" && args[1] === "view" ? ok(JSON.stringify({ url: viewUrl })) : undefined,
     });
 
     const result = await executePr({
@@ -776,7 +804,15 @@ describe("executePr existing PR reuse", () => {
       runner: mock.runner,
     });
 
-    expect(mock.ghCalls("view")[0]!.args).toEqual(["pr", "view", "feat/x", "--repo", "github.com/acme/default", "--json", "url"]);
+    expect(mock.ghCalls("view")[0]!.args).toEqual([
+      "pr",
+      "view",
+      "feat/x",
+      "--repo",
+      "github.com/acme/default",
+      "--json",
+      "url",
+    ]);
     expect(mock.ghCalls("create")).toHaveLength(0);
     expect(result.outcomes[0]).toMatchObject({ status: "reused", url: viewUrl });
     expect(readStateFile(statePath).pr_urls).toEqual({ default: viewUrl });
@@ -1034,7 +1070,12 @@ describe("executePr multi-repo cross-linking", () => {
     expect(result.prUrls).toEqual({ api: apiUrl, web: webUrl });
     expect(result.prCreatedAt).toBe("2026-01-01T00:00:00.000Z");
     expect(mock.ghCalls("create")).toHaveLength(1);
-    expect(mock.ghCalls("edit").map((e) => e.args[2]).sort()).toEqual([apiUrl, webUrl].sort());
+    expect(
+      mock
+        .ghCalls("edit")
+        .map((e) => e.args[2])
+        .sort(),
+    ).toEqual([apiUrl, webUrl].sort());
 
     const saved = readStateFile(statePath);
     expect(saved.pr_urls).toEqual({ api: apiUrl, web: webUrl });
@@ -1134,12 +1175,19 @@ describe("executePr with real git", () => {
     await runGit(["branch", "feat/x"], repoDir);
 
     const gh = createMockRunner();
-    const error = await captureRejection(runPrPreflight({
-      runId: "run-1",
-      state: { status: "completed" },
-      targets: [{ alias: "default", repo: { path: repoDir, base_branch: "main", feature_branch: "feat/x" } }],
-      runner: { runGit: defaultPrCommandRunner.runGit, runGh: gh.runner.runGh },
-    }));
+    const error = await captureRejection(
+      runPrPreflight({
+        runId: "run-1",
+        state: { status: "completed" },
+        targets: [
+          {
+            alias: "default",
+            repo: { path: repoDir, base_branch: "main", feature_branch: "feat/x" },
+          },
+        ],
+        runner: { runGit: defaultPrCommandRunner.runGit, runGh: gh.runner.runGh },
+      }),
+    );
 
     expect(error.message).toContain('git remote "origin" is not configured');
   });
@@ -1256,7 +1304,12 @@ describe("appendRelatedPrsSection recognizes markers from before the rename", ()
   });
 
   test("rerunning after a legacy migration stays idempotent", () => {
-    const body = ["## Related Pull Requests", LEGACY_START, "- **web**: https://github.com/acme/web/pull/old", LEGACY_END].join("\n");
+    const body = [
+      "## Related Pull Requests",
+      LEGACY_START,
+      "- **web**: https://github.com/acme/web/pull/old",
+      LEGACY_END,
+    ].join("\n");
     const once = appendRelatedPrsSection(body, "api", urls);
     const twice = appendRelatedPrsSection(once, "api", urls);
 
@@ -1436,7 +1489,13 @@ describe("gh is bound to the push URL of the selected remote", () => {
     });
 
     const error = await captureRejection(
-      executePr({ runId: "run-1", state, statePath, targets: makeTargets(root, ["api"]), runner: mock.runner }),
+      executePr({
+        runId: "run-1",
+        state,
+        statePath,
+        targets: makeTargets(root, ["api"]),
+        runner: mock.runner,
+      }),
     );
     expect(error).toBeInstanceOf(PrPreflightError);
     expect(error.message).toContain("is not a GitHub remote");
@@ -1455,7 +1514,9 @@ describe("extractPrUrlFromOutput vs non-PR links", () => {
       gh: (args) => {
         if (args[0] === "pr" && args[1] === "view") {
           viewCalls += 1;
-          return viewCalls === 1 ? fail("no pull requests found", 1) : ok(JSON.stringify({ url: viewUrl }));
+          return viewCalls === 1
+            ? fail("no pull requests found", 1)
+            : ok(JSON.stringify({ url: viewUrl }));
         }
         if (args[0] === "pr" && args[1] === "create") {
           return fail(
@@ -1490,7 +1551,9 @@ describe("extractPrUrlFromOutput vs non-PR links", () => {
       gh: (args) => {
         if (args[0] === "pr" && args[1] === "view") {
           viewCalls += 1;
-          return viewCalls === 1 ? fail("no pull requests found", 1) : ok(JSON.stringify({ url: viewUrl }));
+          return viewCalls === 1
+            ? fail("no pull requests found", 1)
+            : ok(JSON.stringify({ url: viewUrl }));
         }
         if (args[0] === "pr" && args[1] === "create") {
           return ok("Created. Release notes: https://github.com/acme/default/releases/tag/v1\n");
@@ -1602,7 +1665,11 @@ describe("legacy single-repo pr_url in multi-repo runs", () => {
     });
 
     const web = result.outcomes[0]!;
-    expect(web).toMatchObject({ alias: "web", status: "created", url: "https://github.com/acme/web/pull/1" });
+    expect(web).toMatchObject({
+      alias: "web",
+      status: "created",
+      url: "https://github.com/acme/web/pull/1",
+    });
     expect(result.plans[0]!.existingUrl).toBeNull();
     expect(mock.ghCalls("create")).toHaveLength(1);
 
@@ -1610,7 +1677,9 @@ describe("legacy single-repo pr_url in multi-repo runs", () => {
     expect(saved.pr_urls).toEqual({ api: apiUrl, web: "https://github.com/acme/web/pull/1" });
     expect(saved.pr_urls!.web).not.toBe(apiUrl);
     // Cross-linking the new web PR points at the already-recorded api PR.
-    const webEdit = mock.ghCalls("edit").find((e) => e.args[2] === "https://github.com/acme/web/pull/1")!;
+    const webEdit = mock
+      .ghCalls("edit")
+      .find((e) => e.args[2] === "https://github.com/acme/web/pull/1")!;
     expect(webEdit.args[4]).toContain(`- **api**: ${apiUrl}`);
   });
 
@@ -1638,7 +1707,10 @@ describe("cross-linking reused PRs keeps their existing description", () => {
   test("appends to the reused PR's current body instead of replacing it", async () => {
     const root = createTempDir("pato-pr-manual-");
     const webUrl = "https://github.com/acme/web/pull/70";
-    const state = makeState({ pr_urls: { web: webUrl }, pr_created_at: "2026-01-01T00:00:00.000Z" });
+    const state = makeState({
+      pr_urls: { web: webUrl },
+      pr_created_at: "2026-01-01T00:00:00.000Z",
+    });
     const statePath = setupStatePath(root, state);
     const currentBody = [
       "Manual intro written by a reviewer.",
@@ -1667,7 +1739,13 @@ describe("cross-linking reused PRs keeps their existing description", () => {
       runner: mock.runner,
     });
 
-    expect(mock.ghCalls("view").map((c) => c.args)).toContainEqual(["pr", "view", webUrl, "--json", "body"]);
+    expect(mock.ghCalls("view").map((c) => c.args)).toContainEqual([
+      "pr",
+      "view",
+      webUrl,
+      "--json",
+      "body",
+    ]);
     const webEdit = mock.ghCalls("edit").find((e) => e.args[2] === webUrl)!;
     const body = webEdit.args[4]!;
     expect(body).toContain("Manual intro written by a reviewer.");
@@ -1678,9 +1756,14 @@ describe("cross-linking reused PRs keeps their existing description", () => {
     expect(body.match(/## Related Pull Requests/g)).toHaveLength(1);
 
     // The created api PR still gets the generated body.
-    const apiEdit = mock.ghCalls("edit").find((e) => e.args[2] === "https://github.com/acme/api/pull/1")!;
+    const apiEdit = mock
+      .ghCalls("edit")
+      .find((e) => e.args[2] === "https://github.com/acme/api/pull/1")!;
     expect(apiEdit.args[4]).toContain("**Run ID:**");
-    expect(result.outcomes.find((o) => o.alias === "web")).toMatchObject({ status: "reused", crossLinked: true });
+    expect(result.outcomes.find((o) => o.alias === "web")).toMatchObject({
+      status: "reused",
+      crossLinked: true,
+    });
     expect(result.hadFailures).toBe(false);
   });
 
@@ -1707,7 +1790,9 @@ describe("cross-linking reused PRs keeps their existing description", () => {
     const web = result.outcomes.find((o) => o.alias === "web")!;
     expect(web).toMatchObject({ status: "reused", url: webUrl, crossLinked: false });
     expect(web.crossLinkError).toContain("could not read the existing PR body");
-    expect(mock.ghCalls("edit").map((c) => c.args[2])).toEqual(["https://github.com/acme/api/pull/1"]);
+    expect(mock.ghCalls("edit").map((c) => c.args[2])).toEqual([
+      "https://github.com/acme/api/pull/1",
+    ]);
     expect(result.hadFailures).toBe(true);
     expect(readStateFile(statePath).pr_urls).toEqual({
       api: "https://github.com/acme/api/pull/1",
@@ -2047,11 +2132,9 @@ describe("cross-linking only replaces links the engine owns", () => {
   });
 
   test("a hand-written non-PR link labelled with a run repo alias survives on a reused PR", () => {
-    const body = [
-      "## Related Pull Requests",
-      "",
-      "- **docs**: https://example.com/handbook",
-    ].join("\n");
+    const body = ["## Related Pull Requests", "", "- **docs**: https://example.com/handbook"].join(
+      "\n",
+    );
     const result = appendRelatedPrsSection(body, "api", {
       api: "https://github.com/acme/api/pull/1",
       web: "https://github.com/acme/web/pull/2",
@@ -2150,7 +2233,9 @@ describe("appendRelatedPrsSection marker contract", () => {
     expect(result).toContain("- **docs**: https://github.com/acme/docs/pull/9");
     expect(result).toContain("- **Reviewer**: https://example.com/review");
     expect(result.match(/## Related Pull Requests/g)).toHaveLength(1);
-    expect(result).toContain([START, "- **web**: https://github.com/acme/web/pull/2", END].join("\n"));
+    expect(result).toContain(
+      [START, "- **web**: https://github.com/acme/web/pull/2", END].join("\n"),
+    );
   });
 
   test("a second call with new URLs updates only the newly inserted marked block", () => {
@@ -2205,7 +2290,7 @@ describe("appendRelatedPrsSection marker contract", () => {
         START,
         "- **web**: https://github.com/acme/web/pull/2",
         END,
-        ].join("\n"),
+      ].join("\n"),
     );
   });
 
@@ -2219,7 +2304,9 @@ describe("appendRelatedPrsSection marker contract", () => {
 
     expect(result).toContain("- **Reviewer**: https://example.com/review");
     expect(result.split("\n")[0]).toBe(END);
-    expect(result).toContain([START, "- **web**: https://github.com/acme/web/pull/2", END].join("\n"));
+    expect(result).toContain(
+      [START, "- **web**: https://github.com/acme/web/pull/2", END].join("\n"),
+    );
   });
 
   test("a stray start marker does not swallow unmarked content before the real pair", () => {
@@ -2262,7 +2349,13 @@ describe("appendRelatedPrsSection marker contract", () => {
   });
 
   test("returns the body unchanged when there is nothing to link, even if a marked block exists", () => {
-    const body = ["## Related Pull Requests", "", START, "- **web**: https://github.com/acme/web/pull/old", END].join("\n");
+    const body = [
+      "## Related Pull Requests",
+      "",
+      START,
+      "- **web**: https://github.com/acme/web/pull/old",
+      END,
+    ].join("\n");
     expect(appendRelatedPrsSection(body, "api", { api: first.api })).toBe(body);
   });
 });

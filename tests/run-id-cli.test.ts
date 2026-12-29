@@ -22,10 +22,7 @@ import {
   type SpawnDaemonOptions,
   type SpawnPlannerOptions,
 } from "../src/cli.ts";
-import {
-  AdapterRegistry,
-  type AgentAdapter,
-} from "../src/engine/adapters/index.ts";
+import { AdapterRegistry, type AgentAdapter } from "../src/engine/adapters/index.ts";
 import { getHeadSha, runGit } from "../src/engine/git.ts";
 import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import { computeRunHash, formatShortIds, RunIdError } from "../src/engine/run-id.ts";
@@ -276,7 +273,11 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("pato show prints the plan for the canonical run when given a 7-char short hash", async () => {
     const runId = "20261228-120001-show-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-show-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-show-repo-"),
+      status: "awaiting_approval",
+    });
 
     const result = await runCapture(["show", shortIdOf(runId)]);
     expect(result.code).toBe(0);
@@ -320,7 +321,9 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect(result.code).toBe(0);
     expect(result.out).toContain(`Updated Run ID: ${runId}`);
     expect(readStateFile(statePath).status).toBe("awaiting_approval");
-    const tasks = JSON.parse(readFileSync(join(runsDir, runId, "tasks.json"), "utf-8")) as TasksFile;
+    const tasks = JSON.parse(
+      readFileSync(join(runsDir, runId, "tasks.json"), "utf-8"),
+    ) as TasksFile;
     expect(tasks.tasks[0]?.title).toBe("Replanned task");
   });
 
@@ -394,7 +397,10 @@ describe("CLI <run-id> resolution by short hash", () => {
     const state = readStateFile(statePath);
     expect(state.merged_at).not.toBeNull();
     expect(state.merge_commit).toBe(await getHeadSha(repoRoot));
-    expect((await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot)).exitCode).not.toBe(0);
+    expect(
+      (await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot))
+        .exitCode,
+    ).not.toBe(0);
   });
 
   test("pato pr --dry-run previews the canonical run when given a 7-char short hash", async () => {
@@ -406,9 +412,12 @@ describe("CLI <run-id> resolution by short hash", () => {
     await runGit(["branch", `feat/${runId}`], repoRoot);
     const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
 
-    const result = await runCapture(["pr", shortIdOf(runId), "--dry-run", "--title", "Ship short ids"], {
-      cwd: repoRoot,
-    });
+    const result = await runCapture(
+      ["pr", shortIdOf(runId), "--dry-run", "--title", "Ship short ids"],
+      {
+        cwd: repoRoot,
+      },
+    );
 
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
@@ -419,7 +428,11 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("pato logs accepts a 7-char short hash, an uppercase short hash, and a 4-char prefix", async () => {
     const runId = "20261228-120008-logs-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-logs-repo-"), status: "completed" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-logs-repo-"),
+      status: "completed",
+    });
     const logsDir = join(runsDir, runId, "logs");
     mkdirSync(logsDir, { recursive: true });
     writeFileSync(join(logsDir, "daemon.log"), "short hash daemon line\n", "utf-8");
@@ -497,15 +510,20 @@ describe("CLI <run-id> resolution by short hash", () => {
     const repoRoot = createTempDir("pato-run-id-replan-upper-repo-");
     const statePath = writeRunFixture({ runId, repoRoot, status: "awaiting_approval" });
 
-    const result = await runCapture(["replan", shortIdOf(runId, 4).toUpperCase(), "Keep one task"], {
-      cwd: repoRoot,
-      adapters: createPlannerAdapters(),
-    });
+    const result = await runCapture(
+      ["replan", shortIdOf(runId, 4).toUpperCase(), "Keep one task"],
+      {
+        cwd: repoRoot,
+        adapters: createPlannerAdapters(),
+      },
+    );
 
     expect(result.code).toBe(0);
     expect(result.out).toContain(`Updated Run ID: ${runId}`);
     expect(readStateFile(statePath).status).toBe("awaiting_approval");
-    const tasks = JSON.parse(readFileSync(join(runsDir, runId, "tasks.json"), "utf-8")) as TasksFile;
+    const tasks = JSON.parse(
+      readFileSync(join(runsDir, runId, "tasks.json"), "utf-8"),
+    ) as TasksFile;
     expect(tasks.tasks[0]?.title).toBe("Replanned task");
   });
 
@@ -572,14 +590,19 @@ describe("CLI <run-id> resolution by short hash", () => {
     expect((await runGit(["checkout", "main"], repoRoot)).exitCode).toBe(0);
     const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
 
-    const result = await runCapture(["merge", shortIdOf(runId, 4).toUpperCase()], { cwd: repoRoot });
+    const result = await runCapture(["merge", shortIdOf(runId, 4).toUpperCase()], {
+      cwd: repoRoot,
+    });
 
     expect(result.code).toBe(0);
     expect(result.out).toContain(`Merged run "${runId}"`);
     const state = readStateFile(statePath);
     expect(state.merged_at).not.toBeNull();
     expect(state.merge_commit).toBe(await getHeadSha(repoRoot));
-    expect((await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot)).exitCode).not.toBe(0);
+    expect(
+      (await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot))
+        .exitCode,
+    ).not.toBe(0);
   });
 
   test("an uppercase 4-char prefix resolves to the canonical run for pr --dry-run", async () => {
@@ -591,9 +614,12 @@ describe("CLI <run-id> resolution by short hash", () => {
     await runGit(["branch", `feat/${runId}`], repoRoot);
     const statePath = writeRunFixture({ runId, repoRoot, status: "completed" });
 
-    const result = await runCapture(["pr", shortIdOf(runId, 4).toUpperCase(), "--dry-run", "--title", "Ship upper ids"], {
-      cwd: repoRoot,
-    });
+    const result = await runCapture(
+      ["pr", shortIdOf(runId, 4).toUpperCase(), "--dry-run", "--title", "Ship upper ids"],
+      {
+        cwd: repoRoot,
+      },
+    );
 
     expect(result.code).toBe(0);
     expect(result.err).toBe("");
@@ -613,7 +639,9 @@ describe("CLI <run-id> resolution by short hash", () => {
       taskStatus: "running",
     });
 
-    const result = await runCapture(["abort", shortIdOf(runId, 4).toUpperCase()], { cwd: repoRoot });
+    const result = await runCapture(["abort", shortIdOf(runId, 4).toUpperCase()], {
+      cwd: repoRoot,
+    });
 
     expect(result.code).toBe(0);
     expect(result.out).toContain(`Aborted run "${runId}"`);
@@ -624,7 +652,11 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("a prefix shorter than 4 hex characters fails with a clear error", async () => {
     const runId = "20261228-120010-too-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-short-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-short-repo-"),
+      status: "awaiting_approval",
+    });
 
     const result = await runCapture(["status", shortIdOf(runId, 3)]);
 
@@ -635,7 +667,11 @@ describe("CLI <run-id> resolution by short hash", () => {
 
   test("unknown run IDs and non-matching prefixes fail with a not-found error", async () => {
     const runId = "20261228-120011-unknown";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-unknown-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-unknown-repo-"),
+      status: "awaiting_approval",
+    });
     const missingPrefix = computeRunHash(runId).startsWith("0000") ? "1111" : "0000";
 
     for (const input of ["no-such-run", "zzzz", missingPrefix]) {
@@ -822,10 +858,13 @@ describe("short hash IDs in pato plan output and next-step hints", () => {
   test("pato plan --foreground prints the short ID and approve hint, and the printed ID resolves back", async () => {
     const repoRoot = await createGitRepo();
 
-    const plan = await runCapture(["plan", "Foreground short id plan", "--base", "main", "--foreground"], {
-      cwd: repoRoot,
-      adapters: createPlannerAdapters(),
-    });
+    const plan = await runCapture(
+      ["plan", "Foreground short id plan", "--base", "main", "--foreground"],
+      {
+        cwd: repoRoot,
+        adapters: createPlannerAdapters(),
+      },
+    );
 
     expect(plan.code).toBe(0);
     const runId = onlyRunId();
@@ -850,7 +889,11 @@ describe("short hash IDs in pato plan output and next-step hints", () => {
 
   test("pato status for an awaiting_approval run prints short IDs in Next steps that resolve back", async () => {
     const runId = "20261228-120020-status-hints";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-hints-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-hints-repo-"),
+      status: "awaiting_approval",
+    });
     const shortId = shortIdOf(runId);
 
     const status = await runCapture(["status", shortId]);
@@ -965,7 +1008,9 @@ describe("short hash IDs in pato plan output and next-step hints", () => {
     );
 
     expect(result.code).toBe(1);
-    expect(result.out).toContain(`pato pr ${shortId} --draft --title 'Ship it now' --remote upstream`);
+    expect(result.out).toContain(
+      `pato pr ${shortId} --draft --title 'Ship it now' --remote upstream`,
+    );
     expect(result.out).not.toContain(`pato pr ${runId}`);
     expect(readStateFile(statePath).pr_url).toBeUndefined();
 
@@ -1020,7 +1065,11 @@ function thrownBy(fn: () => unknown): unknown {
 describe("centralized <run-id> resolution helpers", () => {
   test("resolveRunIdInDir rejects the empty string with NOT_FOUND even when a stray state.json sits in the runs root", () => {
     const runId = "20261228-120020-empty-input";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-empty-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-empty-repo-"),
+      status: "awaiting_approval",
+    });
     writeFileSync(
       join(runsDir, "state.json"),
       readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
@@ -1034,7 +1083,11 @@ describe("centralized <run-id> resolution helpers", () => {
 
   test("pato status with an empty run ID does not read a stray state.json in the runs root", async () => {
     const runId = "20261228-120021-empty-cli";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-empty-cli-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-empty-cli-repo-"),
+      status: "awaiting_approval",
+    });
     writeFileSync(
       join(runsDir, "state.json"),
       readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
@@ -1049,7 +1102,11 @@ describe("centralized <run-id> resolution helpers", () => {
 
   test("resolveRunByInput resolves a 7-char short hash to the canonical run paths", () => {
     const runId = "20261228-120022-resolve-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-resolve-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-resolve-repo-"),
+      status: "awaiting_approval",
+    });
 
     const resolved = resolveRunByInput(shortIdOf(runId), { runsDir });
     const runDir = join(runsDir, runId);
@@ -1105,9 +1162,9 @@ describe("centralized <run-id> resolution helpers", () => {
 
   test("resolveRunByInput reports the runs root when falling back to the latest run finds none", () => {
     const emptyRoot = join(createTempDir("pato-run-id-no-runs-"), "runs");
-    expect(() => resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
-      `No pato runs found in ${emptyRoot}`,
-    );
+    expect(() =>
+      resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true }),
+    ).toThrow(`No pato runs found in ${emptyRoot}`);
   });
 });
 
@@ -1162,7 +1219,11 @@ describe("pato <run-id> commands resolve 7-char short hashes for every run statu
 describe("resolveRunByInput and loadRunByInput direct resolution", () => {
   test("resolve the exact full run_id, a 7-char lowercase short hash, a 4-char uppercase short hash, and a 7-char uppercase short hash to the same run", () => {
     const runId = "20261228-130100-direct-forms";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-direct-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-direct-repo-"),
+      status: "awaiting_approval",
+    });
     const statePath = join(runsDir, runId, "state.json");
 
     const inputs = [
@@ -1209,9 +1270,9 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("fallbackToLatest throws 'No pato runs found' when the runs directory holds no runs", () => {
     const emptyRoot = createTempDir("pato-run-id-empty-root-");
-    expect(() => resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
-      `No pato runs found in ${emptyRoot}`,
-    );
+    expect(() =>
+      resolveRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true }),
+    ).toThrow(`No pato runs found in ${emptyRoot}`);
     expect(() => loadRunByInput(undefined, { runsDir: emptyRoot, fallbackToLatest: true })).toThrow(
       `No pato runs found in ${emptyRoot}`,
     );
@@ -1219,7 +1280,11 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("the empty string is rejected with NOT_FOUND even when a stray state.json sits directly in the runs root", () => {
     const runId = "20261228-130103-stray-root-state";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-stray-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-stray-repo-"),
+      status: "awaiting_approval",
+    });
     writeFileSync(
       join(runsDir, "state.json"),
       readFileSync(join(runsDir, runId, "state.json"), "utf-8"),
@@ -1241,7 +1306,11 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("a hex prefix shorter than 4 characters throws RunIdError PREFIX_TOO_SHORT", () => {
     const runId = "20261228-130104-direct-too-short";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-direct-short-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-direct-short-repo-"),
+      status: "awaiting_approval",
+    });
 
     for (const load of [resolveRunByInput, loadRunByInput]) {
       const err = thrownBy(() => load(shortIdOf(runId, 3), { runsDir }));
@@ -1253,7 +1322,11 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 
   test("an input matching no run throws RunIdError NOT_FOUND", () => {
     const runId = "20261228-130105-direct-missing";
-    writeRunFixture({ runId, repoRoot: createTempDir("pato-run-id-direct-missing-repo-"), status: "awaiting_approval" });
+    writeRunFixture({
+      runId,
+      repoRoot: createTempDir("pato-run-id-direct-missing-repo-"),
+      status: "awaiting_approval",
+    });
     const missingPrefix = computeRunHash(runId).startsWith("0000") ? "1111" : "0000";
 
     for (const input of ["no-such-run", "zzzz", missingPrefix]) {
@@ -1284,15 +1357,17 @@ describe("resolveRunByInput and loadRunByInput direct resolution", () => {
 });
 
 /** Run IDs shared by the sibling-run tests; each test starts with an empty runs directory. */
-const SIBLING_RUN_IDS = [
-  "20261228-130201-sibling-alpha",
-  "20261228-130202-sibling-beta",
-] as const;
+const SIBLING_RUN_IDS = ["20261228-130201-sibling-alpha", "20261228-130202-sibling-beta"] as const;
 
 /** Writes two sibling runs (one awaiting approval, one running) next to a target run. */
 function writeSiblingRuns(repoRoot: string): void {
   writeRunFixture({ runId: SIBLING_RUN_IDS[0], repoRoot, status: "awaiting_approval" });
-  writeRunFixture({ runId: SIBLING_RUN_IDS[1], repoRoot, status: "running", taskStatus: "running" });
+  writeRunFixture({
+    runId: SIBLING_RUN_IDS[1],
+    repoRoot,
+    status: "running",
+    taskStatus: "running",
+  });
 }
 
 /** Raw state.json and tasks.json text for every run in `runIds`, keyed by `<run>/<file>`. */
@@ -1357,7 +1432,9 @@ describe("7-char short hash input with sibling runs present", () => {
 
     expect(shown.code).toBe(0);
     expect(shown.err).toBe("");
-    expect(shown.out).toContain(`Planning is still in progress for run "${runId}" (${shortId}) (status: planning).\n`);
+    expect(shown.out).toContain(
+      `Planning is still in progress for run "${runId}" (${shortId}) (status: planning).\n`,
+    );
     expect(shown.out).toContain(`Check progress with: pato status ${shortId}\n`);
     expect(shown.out).toContain(`Plan Log:  ${planLog}\n`);
     expect(shown.out).not.toContain(`pato status ${runId}`);
@@ -1377,7 +1454,9 @@ describe("7-char short hash input with sibling runs present", () => {
 
     expect(shown.code).toBe(1);
     expect(shown.out).toBe("");
-    expect(shown.err).toContain(`Planning failed for run "${runId}" (${shortId}) (status: planning_failed).\n`);
+    expect(shown.err).toContain(
+      `Planning failed for run "${runId}" (${shortId}) (status: planning_failed).\n`,
+    );
     expect(shown.err).toContain("Planning Error: planner exited with code 2\n");
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
@@ -1402,7 +1481,9 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(merged.err).toBe("");
     expect(merged.out).toContain(`Run:       ${mergedId} (${mergedShort})\n`);
     expect(merged.out).toContain("Status:    merged\n");
-    expect(merged.out).toContain(`Merged:    ${formatLocalTimestamp("2026-12-28T13:00:00.000Z")}\n`);
+    expect(merged.out).toContain(
+      `Merged:    ${formatLocalTimestamp("2026-12-28T13:00:00.000Z")}\n`,
+    );
     expect(merged.out.endsWith(`\n\n# Plan for ${mergedId}\n`)).toBe(true);
 
     const completedShort = sevenCharShortIdAmongSiblings(completedId);
@@ -1517,7 +1598,10 @@ describe("7-char short hash input with sibling runs present", () => {
     const state = readStateFile(statePath);
     expect(state.merged_at).not.toBeNull();
     expect(state.merge_commit).toBe(await getHeadSha(repoRoot));
-    expect((await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot)).exitCode).not.toBe(0);
+    expect(
+      (await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`], repoRoot))
+        .exitCode,
+    ).not.toBe(0);
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
 
@@ -1620,7 +1704,9 @@ describe("7-char short hash input with sibling runs present", () => {
     expect(result.code).toBe(0);
     expect(result.out).toContain(`Updated Run ID: ${runId}`);
     expect(readStateFile(statePath).status).toBe("awaiting_approval");
-    const tasks = JSON.parse(readFileSync(join(runsDir, runId, "tasks.json"), "utf-8")) as TasksFile;
+    const tasks = JSON.parse(
+      readFileSync(join(runsDir, runId, "tasks.json"), "utf-8"),
+    ) as TasksFile;
     expect(tasks.tasks[0]?.title).toBe("Replanned task");
     expect(snapshotRunFiles(SIBLING_RUN_IDS)).toEqual(before);
   });
@@ -1758,7 +1844,11 @@ describe("7-char short hash input with sibling runs present", () => {
       repo_root: repoRoot,
       tasks: [],
     };
-    writeFileSync(join(runsDir, runId, "tasks.json"), `${JSON.stringify(tasksFile, null, 2)}\n`, "utf-8");
+    writeFileSync(
+      join(runsDir, runId, "tasks.json"),
+      `${JSON.stringify(tasksFile, null, 2)}\n`,
+      "utf-8",
+    );
     patchRunState(statePath, { tasks: {} });
     writeSiblingRuns(repoRoot);
     const shortId = sevenCharShortIdAmongSiblings(runId);
@@ -1851,8 +1941,14 @@ describe("cross-subcommand <run-id> error consistency", () => {
 
     for (const command of RUN_REF_COMMANDS) {
       const result = await runRecordingSideEffects(command.argv(threeChar), outside);
-      expect({ command: command.name, code: result.code }).toEqual({ command: command.name, code: 1 });
-      expect({ command: command.name, out: result.out }).toEqual({ command: command.name, out: "" });
+      expect({ command: command.name, code: result.code }).toEqual({
+        command: command.name,
+        code: 1,
+      });
+      expect({ command: command.name, out: result.out }).toEqual({
+        command: command.name,
+        out: "",
+      });
       expect(result.err).toContain("Short hash prefix");
       expect(result.err).toContain("too short");
       expect(result.err).toContain("at least 4 hex characters");
@@ -1876,8 +1972,14 @@ describe("cross-subcommand <run-id> error consistency", () => {
 
     for (const command of RUN_REF_COMMANDS) {
       const result = await runRecordingSideEffects(command.argv(prefix), outside);
-      expect({ command: command.name, code: result.code }).toEqual({ command: command.name, code: 1 });
-      expect({ command: command.name, out: result.out }).toEqual({ command: command.name, out: "" });
+      expect({ command: command.name, code: result.code }).toEqual({
+        command: command.name,
+        code: 1,
+      });
+      expect({ command: command.name, out: result.out }).toEqual({
+        command: command.name,
+        out: "",
+      });
       expect(result.err).toContain(`Run ID prefix "${prefix}" is ambiguous`);
       expect(result.err).toContain(runA);
       expect(result.err).toContain(runB);

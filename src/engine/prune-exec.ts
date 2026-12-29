@@ -13,6 +13,7 @@ import {
   removeLinkedWorktreeCleanly,
 } from "./git.ts";
 import { formatFileSize } from "./logs-discovery.ts";
+import { findOrphanClaim } from "./prune-orphans.ts";
 import {
   canonicalizePath,
   classifyRunForPrune,
@@ -23,7 +24,6 @@ import {
   type PrunePlan,
   type SkippedBranch,
 } from "./prune-plan.ts";
-import { findOrphanClaim } from "./prune-orphans.ts";
 import { readStateFile } from "./runner.ts";
 
 // ============================================================================

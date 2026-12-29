@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import type { CrossRepoUpstreamChange } from "../src/prompts.ts";
 import {
-  DEFAULT_MAX_DIFF_CHARS,
-  DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
-  SYSTEM_PROMPTS,
   buildBuilderPrompt,
   buildInvestigatorPrompt,
   buildPlannerPrompt,
   buildReviewerPrompt,
+  DEFAULT_MAX_DIFF_CHARS,
+  DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
+  SYSTEM_PROMPTS,
   truncatePromptContext,
 } from "../src/prompts.ts";
-import type { CrossRepoUpstreamChange } from "../src/prompts.ts";
 import type { ReposMap, Task } from "../src/schemas.ts";
 
 const task: Task = {
@@ -39,7 +39,9 @@ describe("buildPlannerPrompt", () => {
   test("preserves the existing single-repo prompt when repos is omitted", () => {
     const prompt = buildPlannerPrompt(plannerBaseOptions);
 
-    expect(prompt).toContain("Decompose the following specification into a valid `TasksFile` JSON object.");
+    expect(prompt).toContain(
+      "Decompose the following specification into a valid `TasksFile` JSON object.",
+    );
     expect(prompt).toContain('- `run_id`: "20261228-000000-test"');
     expect(prompt).toContain('- `base_branch`: "main"');
     expect(prompt).toContain('- `feature_branch`: "feat/20261228-000000-test"');
@@ -67,7 +69,7 @@ describe("buildPlannerPrompt", () => {
     expect(prompt).toContain("feature_branch=`feat/20261228-000000-test`");
     expect(prompt).toContain('"repos"');
     expect(prompt).toContain('"repo": "default"');
-    expect(prompt).toContain('Assign each task');
+    expect(prompt).toContain("Assign each task");
   });
 
   test("includes all repositories and task repo schema guidance for multiple repos", () => {
@@ -93,10 +95,10 @@ describe("buildPlannerPrompt", () => {
     expect(prompt).toContain("base_branch=`main`");
     expect(prompt).toContain("base_branch=`develop`");
     expect(prompt).toContain("feature_branch=`feat/20261228-000000-test`");
-    expect(prompt).toContain("Assign each task to a repository by setting its `\"repo\"` field");
+    expect(prompt).toContain('Assign each task to a repository by setting its `"repo"` field');
     expect(prompt).toContain('"repo": "api"');
     expect(prompt).toContain('"repos":');
-    expect(prompt).toContain('relative to that repository');
+    expect(prompt).toContain("relative to that repository");
   });
 
   test("escapes the example task repo alias so the JSON example stays valid", () => {
@@ -154,8 +156,12 @@ describe("buildBuilderPrompt", () => {
     const prompt = buildBuilderPrompt({ ...builderBaseOptions, crossRepoChanges: changes });
 
     expect(prompt).toContain("## Cross-Repo Upstream Changes");
-    expect(prompt).toContain("### Upstream Task: t1 (repo: `api`, commit: `abcdef1`) — Add API endpoint");
-    expect(prompt).toContain("```diff\ndiff --git a/src/api.ts b/src/api.ts\n+export const version = 2;\n```");
+    expect(prompt).toContain(
+      "### Upstream Task: t1 (repo: `api`, commit: `abcdef1`) — Add API endpoint",
+    );
+    expect(prompt).toContain(
+      "```diff\ndiff --git a/src/api.ts b/src/api.ts\n+export const version = 2;\n```",
+    );
     expect(prompt).not.toContain("abcdef1234567890");
   });
 
@@ -183,11 +189,7 @@ describe("buildBuilderPrompt", () => {
 
   test("uses a fence longer than any backtick run in the diff", () => {
     const diff =
-      "diff --git a/README.md b/README.md\n" +
-      "\n" +
-      " ```ts\n" +
-      "+const value = 1;\n" +
-      " ```\n";
+      "diff --git a/README.md b/README.md\n" + "\n" + " ```ts\n" + "+const value = 1;\n" + " ```\n";
     const prompt = buildBuilderPrompt({
       ...builderBaseOptions,
       crossRepoChanges: [
@@ -224,7 +226,9 @@ describe("buildBuilderPrompt", () => {
 
     expect(prompt).toContain("## Cross-Repo Upstream Changes");
     const firstIndex = prompt.indexOf("### Upstream Task: t1 (repo: `api`, commit: `1111111`)");
-    const secondIndex = prompt.indexOf("### Upstream Task: t2 (repo: `shared`, commit: `2222222`) — Update shared types");
+    const secondIndex = prompt.indexOf(
+      "### Upstream Task: t2 (repo: `shared`, commit: `2222222`) — Update shared types",
+    );
     expect(firstIndex).toBeGreaterThan(-1);
     expect(secondIndex).toBeGreaterThan(firstIndex);
     expect(prompt).toContain("commit: `1111111`");
@@ -286,7 +290,10 @@ describe("buildReviewerPrompt", () => {
   });
 
   test("truncates large diffs and includes omitted bytes/lines, base ref, and full diff path", () => {
-    const bigDiff = Array.from({ length: 2_500 }, (_, i) => `+export const line_${i} = "${"x".repeat(40)}";`).join("\n");
+    const bigDiff = Array.from(
+      { length: 2_500 },
+      (_, i) => `+export const line_${i} = "${"x".repeat(40)}";`,
+    ).join("\n");
     expect(bigDiff.length).toBeGreaterThan(DEFAULT_MAX_DIFF_CHARS);
 
     const prompt = buildReviewerPrompt({
@@ -344,7 +351,9 @@ describe("reviewer system prompt", () => {
     expect(system).toContain("Attempt 2+ (Delta Verification & Anti-Rabbit-Hole Rule)");
     expect(system).toContain("Do NOT re-audit untouched code");
     expect(system).toContain("do NOT invent new second-order edge cases");
-    expect(system).toContain("Read only the surrounding files needed to verify correctness and integration");
+    expect(system).toContain(
+      "Read only the surrounding files needed to verify correctness and integration",
+    );
   });
 });
 
@@ -369,7 +378,9 @@ describe("buildReviewerPrompt review modes", () => {
     });
 
     expect(prompt).toContain("## Review Mode: Attempt 1 (Full Review)");
-    expect(prompt).toContain("Review the full diff against the task spec and `acceptance_criteria`");
+    expect(prompt).toContain(
+      "Review the full diff against the task spec and `acceptance_criteria`",
+    );
     expect(prompt).toContain("## Task Instructions\n\nImplement the example behavior.");
     expect(prompt).toContain("## Acceptance Criteria\n\n- It works");
     expect(prompt).toContain("## Overall Specification (Context Only)\n\nOverall run spec.");
@@ -379,7 +390,9 @@ describe("buildReviewerPrompt review modes", () => {
     expect(prompt).toContain(baseOptions.diff);
     expect(prompt).not.toContain("Retry Review Scope");
     expect(prompt).not.toContain("This is retry attempt");
-    expect(prompt).toEndWith('Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.');
+    expect(prompt).toEndWith(
+      'Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.',
+    );
   });
 
   test("renders an empty gate list and omits the section when undefined", () => {
@@ -405,7 +418,9 @@ describe("buildReviewerPrompt review modes", () => {
     expect(prompt).not.toContain("## Git Diff");
     expect(prompt).not.toContain("+const ok = true;");
     expect(prompt).not.toContain("Overall run spec.");
-    expect(prompt).toEndWith('Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.');
+    expect(prompt).toEndWith(
+      'Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.',
+    );
   });
 
   test("attempt 2+ with an empty delta does not fall back to the full diff", () => {
@@ -433,7 +448,10 @@ describe("buildReviewerPrompt review modes", () => {
   });
 
   test("truncates oversized delta diffs with ref and path hints", () => {
-    const bigDelta = Array.from({ length: 2_500 }, (_, i) => `+const v${i} = "${"x".repeat(40)}";`).join("\n");
+    const bigDelta = Array.from(
+      { length: 2_500 },
+      (_, i) => `+const v${i} = "${"x".repeat(40)}";`,
+    ).join("\n");
     expect(bigDelta.length).toBeGreaterThan(DEFAULT_MAX_DIFF_CHARS);
 
     for (const maxDiffChars of [undefined, 1_000]) {
@@ -512,8 +530,14 @@ describe("prompt context truncation", () => {
   });
 
   test("buildInvestigatorPrompt caps both diff and failureOutput with truncation markers", () => {
-    const bigDiff = Array.from({ length: 2_000 }, (_, i) => `+const d${i} = "${"d".repeat(30)}";`).join("\n");
-    const bigFailure = Array.from({ length: 1_000 }, (_, i) => `FAIL test ${i}: ${"e".repeat(30)}`).join("\n");
+    const bigDiff = Array.from(
+      { length: 2_000 },
+      (_, i) => `+const d${i} = "${"d".repeat(30)}";`,
+    ).join("\n");
+    const bigFailure = Array.from(
+      { length: 1_000 },
+      (_, i) => `FAIL test ${i}: ${"e".repeat(30)}`,
+    ).join("\n");
     expect(bigDiff.length).toBeGreaterThan(DEFAULT_MAX_DIFF_CHARS);
     expect(bigFailure.length).toBeGreaterThan(DEFAULT_MAX_FAILURE_OUTPUT_CHARS);
 
@@ -530,12 +554,18 @@ describe("prompt context truncation", () => {
     expect(prompt.length).toBeLessThan(
       DEFAULT_MAX_DIFF_CHARS + DEFAULT_MAX_FAILURE_OUTPUT_CHARS + 2_000,
     );
-    expect(prompt).toContain("lines of git diff (ref: `55f8bbd`, full git diff: `/tmp/run/prompts/t3.investigator.1.diff`)");
-    expect(prompt).toContain("lines of failure output (full failure output: `/tmp/run/logs/t3.builder.2.jsonl`)");
+    expect(prompt).toContain(
+      "lines of git diff (ref: `55f8bbd`, full git diff: `/tmp/run/prompts/t3.investigator.1.diff`)",
+    );
+    expect(prompt).toContain(
+      "lines of failure output (full failure output: `/tmp/run/logs/t3.builder.2.jsonl`)",
+    );
   });
 
   test("buildBuilderPrompt caps previousError with truncation marker and previousLogPath", () => {
-    const bigError = Array.from({ length: 1_000 }, (_, i) => `ERR ${i}: ${"z".repeat(30)}`).join("\n");
+    const bigError = Array.from({ length: 1_000 }, (_, i) => `ERR ${i}: ${"z".repeat(30)}`).join(
+      "\n",
+    );
     expect(bigError.length).toBeGreaterThan(DEFAULT_MAX_FAILURE_OUTPUT_CHARS);
 
     const prompt = buildBuilderPrompt({

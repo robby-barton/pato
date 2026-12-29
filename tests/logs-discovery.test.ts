@@ -11,17 +11,17 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  FILTERABLE_LOG_ROLES,
-  type FilterableLogRole,
-  type LogFileEntry,
-  type ParsedLogFilename,
   detectLogFormat,
   discoverRunLogs,
+  FILTERABLE_LOG_ROLES,
+  type FilterableLogRole,
   filterRunLogs,
   formatFileSize,
   formatLogHeader,
   formatLogListTable,
   formatLogPaths,
+  type LogFileEntry,
+  type ParsedLogFilename,
   parseLogFilename,
   parseLogRole,
   selectFollowLogs,
@@ -63,7 +63,9 @@ function names(entries: LogFileEntry[]): string[] {
   return entries.map((entry) => entry.filename);
 }
 
-function makeEntry(overrides: Partial<LogFileEntry> & Pick<LogFileEntry, "filename">): LogFileEntry {
+function makeEntry(
+  overrides: Partial<LogFileEntry> & Pick<LogFileEntry, "filename">,
+): LogFileEntry {
   const base: LogFileEntry = {
     path: `/run/logs/${overrides.filename}`,
     filename: overrides.filename,
@@ -76,10 +78,7 @@ function makeEntry(overrides: Partial<LogFileEntry> & Pick<LogFileEntry, "filena
   return { ...base, ...overrides };
 }
 
-function makeState(
-  status: StateFile["status"],
-  tasks: Record<string, TaskStatus> = {},
-): StateFile {
+function makeState(status: StateFile["status"], tasks: Record<string, TaskStatus> = {}): StateFile {
   const taskStates: Record<string, TaskState> = {};
   for (const [id, taskStatus] of Object.entries(tasks)) {
     taskStates[id] = {
@@ -181,14 +180,8 @@ describe("parseLogFilename", () => {
     ["e2e.gate.log", { role: "gate", format: "text" }],
     ["gate.2.jsonl", { role: "gate", attempt: 2, format: "jsonl" }],
     ["gate.2.log", { role: "gate", attempt: 2, format: "text" }],
-    [
-      "t1.builder.1.jsonl",
-      { role: "builder", taskId: "t1", attempt: 1, format: "jsonl" },
-    ],
-    [
-      "t1.reviewer.2.log",
-      { role: "reviewer", taskId: "t1", attempt: 2, format: "text" },
-    ],
+    ["t1.builder.1.jsonl", { role: "builder", taskId: "t1", attempt: 1, format: "jsonl" }],
+    ["t1.reviewer.2.log", { role: "reviewer", taskId: "t1", attempt: 2, format: "text" }],
     [
       "t1.investigator.1.jsonl",
       { role: "investigator", taskId: "t1", attempt: 1, format: "jsonl" },
@@ -409,10 +402,7 @@ describe("discoverRunLogs", () => {
       "t1.builder.1.log": { mtime: 7 },
       "t1.builder.1.jsonl": { mtime: 7 },
     });
-    expect(names(discoverRunLogs(runDir))).toEqual([
-      "t1.builder.1.jsonl",
-      "t1.builder.1.log",
-    ]);
+    expect(names(discoverRunLogs(runDir))).toEqual(["t1.builder.1.jsonl", "t1.builder.1.log"]);
   });
 
   test("classifies e2e.gate.jsonl as a task-scoped gate log for task e2e", () => {
@@ -503,9 +493,7 @@ describe("filterRunLogs", () => {
     expect(
       names(filterRunLogs(discoverRunLogs(runDir), { role: "builder", taskId: "t2" })),
     ).toEqual(["t2.builder.1.jsonl"]);
-    expect(
-      filterRunLogs(discoverRunLogs(runDir), { role: "reviewer", taskId: "t2" }),
-    ).toEqual([]);
+    expect(filterRunLogs(discoverRunLogs(runDir), { role: "reviewer", taskId: "t2" })).toEqual([]);
   });
 });
 
@@ -917,11 +905,11 @@ describe("formatLogHeader", () => {
       ),
     ).toBe("=== builder: t1 ===");
     expect(
-      formatLogHeader(makeEntry({ filename: "t1.reviewer.1.jsonl", role: "reviewer", taskId: "t1" })),
+      formatLogHeader(
+        makeEntry({ filename: "t1.reviewer.1.jsonl", role: "reviewer", taskId: "t1" }),
+      ),
     ).toBe("=== reviewer: t1 ===");
-    expect(formatLogHeader(makeEntry({ filename: "gate.log", role: "gate" }))).toBe(
-      "=== gate ===",
-    );
+    expect(formatLogHeader(makeEntry({ filename: "gate.log", role: "gate" }))).toBe("=== gate ===");
     expect(
       formatLogHeader(makeEntry({ filename: "t2.gate.log", role: "gate", taskId: "t2" })),
     ).toBe("=== gate: t2 ===");
@@ -960,14 +948,34 @@ describe("formatLogHeader", () => {
   });
 
   test("no suffix when the entry is alone for its role+task", () => {
-    const a = makeEntry({ filename: "t1.builder.1.jsonl", role: "builder", taskId: "t1", attempt: 1 });
-    const b = makeEntry({ filename: "t2.builder.1.jsonl", role: "builder", taskId: "t2", attempt: 1 });
+    const a = makeEntry({
+      filename: "t1.builder.1.jsonl",
+      role: "builder",
+      taskId: "t1",
+      attempt: 1,
+    });
+    const b = makeEntry({
+      filename: "t2.builder.1.jsonl",
+      role: "builder",
+      taskId: "t2",
+      attempt: 1,
+    });
     expect(formatLogHeader(a, [a, b])).toBe("=== builder: t1 ===");
   });
 
   test("no suffix when allEntries is omitted", () => {
-    const a = makeEntry({ filename: "t1.builder.1.jsonl", role: "builder", taskId: "t1", attempt: 1 });
-    const b = makeEntry({ filename: "t1.builder.2.jsonl", role: "builder", taskId: "t1", attempt: 2 });
+    const a = makeEntry({
+      filename: "t1.builder.1.jsonl",
+      role: "builder",
+      taskId: "t1",
+      attempt: 1,
+    });
+    const b = makeEntry({
+      filename: "t1.builder.2.jsonl",
+      role: "builder",
+      taskId: "t1",
+      attempt: 2,
+    });
     expect(formatLogHeader(a)).toBe("=== builder: t1 ===");
     expect(formatLogHeader(b)).toBe("=== builder: t1 ===");
   });

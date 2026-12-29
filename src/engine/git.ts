@@ -464,10 +464,7 @@ export async function removeWorktree(options: RemoveWorktreeOptions): Promise<vo
   // git and the filesystem fallback never operate relative to an unrelated process cwd.
   const resolvedWorktreePath = resolve(repoRoot, worktreePath);
 
-  const removeRes = await runGit(
-    ["worktree", "remove", "--force", resolvedWorktreePath],
-    repoRoot,
-  );
+  const removeRes = await runGit(["worktree", "remove", "--force", resolvedWorktreePath], repoRoot);
   if (removeRes.exitCode !== 0 && existsSync(resolvedWorktreePath)) {
     rmSync(resolvedWorktreePath, { recursive: true, force: true });
   }
@@ -482,10 +479,7 @@ export async function removeWorktree(options: RemoveWorktreeOptions): Promise<vo
  * Returns a sorted, deduplicated list of changed files (staged, unstaged, and untracked)
  * relative to `baseRef` (defaults to `HEAD`).
  */
-export async function getChangedFiles(
-  worktreePath: string,
-  baseRef = "HEAD",
-): Promise<string[]> {
+export async function getChangedFiles(worktreePath: string, baseRef = "HEAD"): Promise<string[]> {
   const [diffRes, untrackedRes] = await Promise.all([
     execGitOrThrow(["diff", "--name-only", baseRef], worktreePath),
     execGitOrThrow(["ls-files", "--others", "--exclude-standard"], worktreePath),
@@ -522,10 +516,7 @@ export async function getCommitDiffSummary(
   const maxChars = Math.max(0, Math.floor(options.maxChars ?? 8_000));
   const maxStatChars = Math.max(0, Math.floor(options.maxStatChars ?? 2_000));
 
-  const statRes = await runGit(
-    ["show", "--stat", "--format=", "--no-color", commitSha],
-    repoRoot,
-  );
+  const statRes = await runGit(["show", "--stat", "--format=", "--no-color", commitSha], repoRoot);
   if (statRes.exitCode !== 0) {
     const detail = (statRes.stderr || statRes.stdout).trim();
     throw new GitError(
@@ -570,13 +561,9 @@ export async function getCommitDiffSummary(
     const sep = statPart.length > 0 && patchRaw.length > 0 ? "\n" : "";
     const remaining = contentLimit - statPart.length - sep.length;
     const patchPart =
-      patchRaw.length > 0 && remaining > 0
-        ? patchRaw.slice(0, remaining).trimEnd()
-        : "";
+      patchRaw.length > 0 && remaining > 0 ? patchRaw.slice(0, remaining).trimEnd() : "";
 
-    const content = patchPart.length > 0
-      ? `${statPart}${sep}${patchPart}`
-      : statPart;
+    const content = patchPart.length > 0 ? `${statPart}${sep}${patchPart}` : statPart;
     return `${content}${TRUNCATED_SUFFIX}`;
   }
 
@@ -620,9 +607,7 @@ export async function getDiff(worktreePath: string, baseRef = "HEAD"): Promise<s
  * Stages all changes in `worktreePath` and commits them as `feat(<taskId>): <title>`
  * (unless there are no staged changes).
  */
-export async function commitWorktreeChanges(
-  options: CommitWorktreeOptions,
-): Promise<CommitResult> {
+export async function commitWorktreeChanges(options: CommitWorktreeOptions): Promise<CommitResult> {
   const { worktreePath, taskId, title } = options;
   const message = options.message ?? `feat(${taskId}): ${title}`;
 
@@ -757,8 +742,7 @@ export async function mergeWorktree(options: MergeWorktreeOptions): Promise<Merg
       }
 
       if (removeAfterMerge) {
-        const branchToDelete =
-          taskBranch && currentBranch === taskBranch ? taskBranch : undefined;
+        const branchToDelete = taskBranch && currentBranch === taskBranch ? taskBranch : undefined;
         await removeWorktree({ repoRoot, worktreePath, branch: branchToDelete });
       }
 
@@ -812,9 +796,7 @@ async function findInProgressGitOperation(repoRoot: string): Promise<string | nu
  * in `repoRoot` without mutating repository state: no in-progress git operation,
  * a clean working tree, and both branches present.
  */
-export async function checkMergePreflight(
-  options: MergePreflightOptions,
-): Promise<void> {
+export async function checkMergePreflight(options: MergePreflightOptions): Promise<void> {
   const { repoRoot, baseBranch, featureBranch } = options;
 
   // An in-progress merge/squash/rebase/cherry-pick/revert can leave `git status
@@ -946,9 +928,7 @@ export async function mergeFeatureBranch(
 
     const headAfter = await getHeadSha(repoRoot).catch(() => null);
     if (headAfter !== baseHeadBefore) {
-      issues.push(
-        `HEAD is ${headAfter ?? "<unreadable>"} instead of pre-merge ${baseHeadBefore}`,
-      );
+      issues.push(`HEAD is ${headAfter ?? "<unreadable>"} instead of pre-merge ${baseHeadBefore}`);
     }
 
     const clean = await isWorkingTreeClean(repoRoot).catch(() => false);
@@ -971,11 +951,7 @@ export async function mergeFeatureBranch(
       issues.length > 0
         ? ` Rollback incomplete: ${issues.join("; ")}`
         : " Rolled back to pre-merge state.";
-    throw new GitError(
-      code,
-      `${summary}${detail ? `: ${detail}` : ""}${rollbackNote}`,
-      res,
-    );
+    throw new GitError(code, `${summary}${detail ? `: ${detail}` : ""}${rollbackNote}`, res);
   };
 
   const isConflictFailure = async (res: CommandResult): Promise<boolean> => {
@@ -988,15 +964,7 @@ export async function mergeFeatureBranch(
 
   if (!squash) {
     const mergeRes = await runGit(
-      [
-        "merge",
-        "--no-ff",
-        "--commit",
-        "--no-overwrite-ignore",
-        featureRef,
-        "-m",
-        message,
-      ],
+      ["merge", "--no-ff", "--commit", "--no-overwrite-ignore", featureRef, "-m", message],
       repoRoot,
     );
     if (mergeRes.exitCode !== 0) {
@@ -1131,25 +1099,16 @@ async function removeLinkedWorktreeForCleanup(
   worktreePath: string,
   commandCwd: string,
 ): Promise<void> {
-  let res = await runGit(
-    ["worktree", "remove", "--force", "--", worktreePath],
-    commandCwd,
-  );
+  let res = await runGit(["worktree", "remove", "--force", "--", worktreePath], commandCwd);
   if (res.exitCode === 0) {
     return;
   }
 
   // A single `--force` cannot remove a locked worktree. Unlock it and retry so
   // Git removes the registration instead of leaving it behind after a prune.
-  const unlockRes = await runGit(
-    ["worktree", "unlock", "--", worktreePath],
-    commandCwd,
-  );
+  const unlockRes = await runGit(["worktree", "unlock", "--", worktreePath], commandCwd);
   if (unlockRes.exitCode === 0) {
-    res = await runGit(
-      ["worktree", "remove", "--force", "--", worktreePath],
-      commandCwd,
-    );
+    res = await runGit(["worktree", "remove", "--force", "--", worktreePath], commandCwd);
     if (res.exitCode === 0) {
       return;
     }
@@ -1164,7 +1123,12 @@ async function removeLinkedWorktreeForCleanup(
     return;
   }
 
-  const detail = (doubleForceRes.stderr || doubleForceRes.stdout || res.stderr || res.stdout).trim();
+  const detail = (
+    doubleForceRes.stderr ||
+    doubleForceRes.stdout ||
+    res.stderr ||
+    res.stdout
+  ).trim();
   throw new GitError(
     "GIT_COMMAND_FAILED",
     `Failed to remove worktree "${worktreePath}"${detail ? `: ${detail}` : ""}`,
@@ -1361,10 +1325,7 @@ function assertRunnerRef(ref: string): void {
 }
 
 /** Returns the runner-owned refs matching `prefix`, which must be under `refs/pato/`. */
-export async function listRunnerRefsByPrefix(
-  repoRoot: string,
-  prefix: string,
-): Promise<string[]> {
+export async function listRunnerRefsByPrefix(repoRoot: string, prefix: string): Promise<string[]> {
   assertRunnerRef(prefix);
   const res = await execGitOrThrow(
     ["for-each-ref", "--format=%(refname)", prefix],
@@ -1404,9 +1365,7 @@ export async function cleanupRunRefs(
   // `git worktree list` reports the primary worktree first; never remove it.
   const primaryWorktreePath = worktrees[0]?.path;
   const commandCwd =
-    primaryWorktreePath && existsSync(primaryWorktreePath)
-      ? primaryWorktreePath
-      : repoRoot;
+    primaryWorktreePath && existsSync(primaryWorktreePath) ? primaryWorktreePath : repoRoot;
   let removedWorktrees = 0;
 
   for (let i = 1; i < worktrees.length; i += 1) {
@@ -1414,7 +1373,7 @@ export async function cleanupRunRefs(
     if (!entry) {
       continue;
     }
-    if (!entry.branch || !entry.branch.startsWith(branchPrefix)) {
+    if (!entry.branch?.startsWith(branchPrefix)) {
       continue;
     }
 
@@ -1520,9 +1479,7 @@ async function clearAssumeUnchanged(
  * and returns its SHA. A temporary index is used, so the worktree's `HEAD`, real
  * index, and files are left untouched.
  */
-export async function createReviewSnapshot(
-  options: CreateReviewSnapshotOptions,
-): Promise<string> {
+export async function createReviewSnapshot(options: CreateReviewSnapshotOptions): Promise<string> {
   const { worktreePath, snapshotRef } = options;
 
   if (snapshotRef !== undefined && !snapshotRef.startsWith("refs/pato/")) {
@@ -1629,9 +1586,7 @@ export async function getDeltaDiff(options: GetDeltaDiffOptions): Promise<DeltaD
   const res = await runGit(["diff", "--no-color", previousRef, targetRef], worktreePath);
   if (res.exitCode !== 0) {
     const detail = (res.stderr || res.stdout).trim();
-    return unavailable(
-      `git diff failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
-    );
+    return unavailable(`git diff failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`);
   }
 
   return { available: true, diff: res.stdout };

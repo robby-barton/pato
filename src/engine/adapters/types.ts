@@ -128,8 +128,7 @@ export function extractJsonCandidates(rawOutput: string): string[] {
   // Prefer ```json fenced blocks (last-to-first), then generic ``` blocks (last-to-first)
   const jsonFenceRegex = /```json\s*\r?\n([\s\S]*?)```/gi;
   const jsonBlocks: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = jsonFenceRegex.exec(trimmed)) !== null) {
+  for (const match of trimmed.matchAll(jsonFenceRegex)) {
     if (match[1]) {
       jsonBlocks.push(match[1]);
     }
@@ -140,7 +139,7 @@ export function extractJsonCandidates(rawOutput: string): string[] {
 
   const genericFenceRegex = /```[a-zA-Z0-9_-]*\s*\r?\n([\s\S]*?)```/g;
   const genericBlocks: string[] = [];
-  while ((match = genericFenceRegex.exec(trimmed)) !== null) {
+  for (const match of trimmed.matchAll(genericFenceRegex)) {
     if (match[1]) {
       genericBlocks.push(match[1]);
     }
@@ -188,10 +187,7 @@ function repairUnrecognizedEscapes(candidate: string): string {
 export function parseStructuredOutput<T>(rawOutput: string, schema: z.ZodType<T>): T {
   const candidates = extractJsonCandidates(rawOutput);
   if (candidates.length === 0) {
-    throw new StructuredOutputError(
-      "No JSON content found in agent output",
-      rawOutput,
-    );
+    throw new StructuredOutputError("No JSON content found in agent output", rawOutput);
   }
 
   let lastValidationError: string | null = null;
@@ -221,10 +217,7 @@ export function parseStructuredOutput<T>(rawOutput: string, schema: z.ZodType<T>
   }
 
   if (!parsedAnyJson) {
-    throw new StructuredOutputError(
-      "Failed to parse valid JSON from agent output",
-      rawOutput,
-    );
+    throw new StructuredOutputError("Failed to parse valid JSON from agent output", rawOutput);
   }
 
   throw new StructuredOutputError(
