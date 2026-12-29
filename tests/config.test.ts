@@ -7,10 +7,12 @@ import {
   DEFAULT_ENGINE_CONFIG,
   expandTilde,
   getDefaultRunsDir,
+  getDefaultStateDir,
   loadConfig,
   loadWorkspaces,
   resolveRepoConfig,
   resolveRunsDir,
+  resolveStateDir,
   resolveWorkspace,
   resolveWorkspacePaths,
 } from "../src/config.ts";
@@ -694,6 +696,45 @@ describe("getDefaultRunsDir", () => {
     expect(getDefaultRunsDir({ XDG_STATE_HOME: "~/custom-state" })).toBe(
       resolve(join(homedir(), "custom-state"), "pato", "runs"),
     );
+  });
+});
+
+describe("getDefaultStateDir", () => {
+  test("defaults to ~/.local/state/pato, ignoring a blank XDG_STATE_HOME", () => {
+    const expected = join(homedir(), ".local", "state", "pato");
+    expect(getDefaultStateDir({})).toBe(expected);
+    expect(getDefaultStateDir({ XDG_STATE_HOME: "   " })).toBe(expected);
+  });
+
+  test("uses XDG_STATE_HOME with tilde expansion", () => {
+    expect(getDefaultStateDir({ XDG_STATE_HOME: "/xdg/state" })).toBe("/xdg/state/pato");
+    expect(getDefaultStateDir({ XDG_STATE_HOME: "~/custom-state" })).toBe(
+      join(homedir(), "custom-state", "pato"),
+    );
+  });
+});
+
+describe("resolveStateDir", () => {
+  const env = { PATO_STATE_DIR: "~/from-env", XDG_STATE_HOME: "/xdg/state" };
+
+  test("prefers the stateDir option over PATO_STATE_DIR and XDG_STATE_HOME", () => {
+    expect(resolveStateDir({ stateDir: "~/from-option", env })).toBe(
+      join(homedir(), "from-option"),
+    );
+  });
+
+  test("prefers PATO_STATE_DIR over XDG_STATE_HOME", () => {
+    expect(resolveStateDir({ env })).toBe(join(homedir(), "from-env"));
+  });
+
+  test("falls back to the XDG path when the option and PATO_STATE_DIR are blank", () => {
+    expect(
+      resolveStateDir({
+        stateDir: "  ",
+        env: { PATO_STATE_DIR: "", XDG_STATE_HOME: "/xdg/state" },
+      }),
+    ).toBe("/xdg/state/pato");
+    expect(resolveStateDir({ env: {} })).toBe(join(homedir(), ".local", "state", "pato"));
   });
 });
 

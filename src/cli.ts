@@ -26,6 +26,7 @@ import {
   expandTilde,
   loadConfig,
   resolveRunsDir,
+  resolveStateDir,
   resolveWorkspace,
 } from "./config.ts";
 import {
@@ -116,7 +117,15 @@ import {
   TasksFileSchema,
   ThinkingLevelSchema,
 } from "./schemas.ts";
-import { hasUiBundle, resolveUiStaticDir, startUiServer } from "./ui/server.ts";
+import {
+  getUiLogPath,
+  inspectUiState,
+  readLogTail,
+  removeUiStateIfOwned,
+  startUiDetached,
+  stopUiServer,
+} from "./ui/lifecycle.ts";
+import { getMissingUiBundleWarning, startUiServer } from "./ui/server.ts";
 
 export const STALE_ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
@@ -150,6 +159,8 @@ export interface CliDependencies {
   globalConfigPath?: string;
   gatesConfigPath?: string;
   runsDir?: string;
+  /** Where `pato ui` keeps its metadata and log (defaults to `PATO_STATE_DIR` or the XDG path). */
+  stateDir?: string;
   adapters?: AdapterRegistry;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
@@ -161,7 +172,7 @@ export interface CliDependencies {
   isTTY?: boolean;
   /** Environment used for `NO_COLOR` detection (defaults to `process.env`). */
   env?: NodeJS.ProcessEnv;
-  /** Aborts `pato logs --follow` and `pato ui`. When omitted, SIGINT/SIGTERM stop them instead. */
+  /** Aborts `pato logs --follow` and `pato ui --foreground`. When omitted, SIGINT/SIGTERM stop them instead. */
   signal?: AbortSignal;
   /** Poll interval for `pato logs --follow` (tests lower it to keep runs fast). */
   followPollIntervalMs?: number;
@@ -2625,16 +2636,73 @@ async function handleLogs(
   return exitCode;
 }
 
-/** `pato ui`: serves the read-only web UI and API until SIGINT/SIGTERM. */
+/** `pato ui [status|stop|logs]`: starts or manages the web UI and API server. */
 async function handleUi(
   args: string[],
   flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "runsDir" | "signal" | "uiStaticDir">,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+    Pick<
+      CliDependencies,
+      "globalConfigPath" | "runsDir" | "stateDir" | "env" | "signal" | "uiStaticDir"
+    >,
 ): Promise<number> {
-  if (args.length > 0) {
-    throw new Error(`Unexpected argument "${args[0]}". Usage: pato ui [options]`);
+  const usage = "Usage: pato ui [status|stop|logs] [options]";
+  const [action, extraArg] = args;
+  const isSubAction = action === "status" || action === "stop" || action === "logs";
+  const unexpected = action !== undefined && !isSubAction ? action : extraArg;
+  if (unexpected !== undefined) {
+    throw new Error(`Unexpected argument "${unexpected}". ${usage}`);
   }
+  const stateDir = resolveStateDir({ stateDir: deps.stateDir, env: deps.env });
+
+  if (isSubAction) {
+    const startFlag = ["--port", "--host", "--foreground", "-f"].find((name) => flags.has(name));
+    if (startFlag !== undefined) {
+      throw new Error(`${startFlag} does not apply to "pato ui ${action}". ${usage}`);
+    }
+  }
+
+  if (action === "status") {
+    const inspection = inspectUiState(stateDir, { isPidAlive });
+    if (inspection.running) {
+      const { pid, url, logPath } = inspection.state;
+      deps.stdout(`Pato UI is running.\nPID: ${pid}\nURL: ${url}\nLog: ${logPath}\n`);
+    } else {
+      const stale = inspection.staleRemoved ? " (removed stale metadata)" : "";
+      deps.stdout(`Pato UI is stopped${stale}.\nLog: ${inspection.logPath}\n`);
+    }
+    return 0;
+  }
+
+  if (action === "stop") {
+    const result = await stopUiServer({ stateDir, isPidAlive });
+    if (result.status === "not_running") {
+      const stale = result.staleRemoved ? " (removed stale metadata)" : "";
+      deps.stdout(`Pato UI is not running${stale}.\n`);
+      return 0;
+    }
+    if (result.status === "timeout") {
+      deps.stderr(`Error: Pato UI (pid ${result.state.pid}) did not exit after SIGTERM.\n`);
+      return 1;
+    }
+    deps.stdout(`Stopped Pato UI (pid ${result.state.pid}).\n`);
+    return 0;
+  }
+
+  if (action === "logs") {
+    const lines = parseLogTail(readLogValueFlag(flags, "--tail", "-n") ?? "50");
+    const logPath = getUiLogPath(stateDir);
+    // `readLogTail` would return the whole file for 0 lines.
+    if (lines === 0) return 0;
+    const tail = readLogTail(logPath, lines);
+    if (!tail) {
+      deps.stdout(`No UI log output yet. Log: ${logPath}\n`);
+    } else {
+      deps.stdout(tail.endsWith("\n") ? tail : `${tail}\n`);
+    }
+    return 0;
+  }
+
   const portFlag = String(flags.get("--port") ?? "4242");
   const port = Number(portFlag);
   if (!/^[0-9]+$/.test(portFlag) || port < 1 || port > 65535) {
@@ -2645,6 +2713,47 @@ async function handleUi(
     throw new Error("--host must be a non-empty address");
   }
 
+  const warnIfBundleMissing = (): void => {
+    const warning = getMissingUiBundleWarning(deps.uiStaticDir);
+    if (warning !== null) deps.stderr(warning);
+  };
+
+  if (flags.get("--foreground") !== true && flags.get("-f") !== true) {
+    const result = await startUiDetached({
+      host,
+      port,
+      stateDir,
+      cliEntryPath: fileURLToPath(import.meta.url),
+      cwd: deps.cwd,
+      runsDir: deps.runsDir,
+      globalConfigPath: deps.globalConfigPath,
+      staticDir: deps.uiStaticDir,
+      env: deps.env,
+      isPidAlive,
+    });
+    if (result.status === "failed") {
+      const cause =
+        result.reason === "exited"
+          ? `exited with code ${result.exitCode}`
+          : "did not become healthy in time";
+      deps.stderr(
+        `Error: Pato UI server ${cause}. Log: ${result.logPath}\n${result.logTail ?? ""}`,
+      );
+      return 1;
+    }
+    const { url, pid, logPath } = result.state;
+    if (result.status === "already_running") {
+      deps.stdout(`Pato UI is already running at ${url} (pid ${pid}).\n`);
+      return 0;
+    }
+    // The server's own warning only reaches its log file.
+    warnIfBundleMissing();
+    deps.stdout(
+      `Pato UI server listening at ${url}\nPID: ${pid}\nLog: ${logPath}\nStop it with: pato ui stop\n`,
+    );
+    return 0;
+  }
+
   const ownController = deps.signal === undefined ? new AbortController() : undefined;
   const onShutdownSignal = (): void => ownController?.abort();
   if (ownController !== undefined) {
@@ -2652,21 +2761,19 @@ async function handleUi(
     process.once("SIGTERM", onShutdownSignal);
   }
   try {
-    const staticDir = resolveUiStaticDir(deps.uiStaticDir);
     const handle = startUiServer({
       port,
       host,
-      staticDir,
+      staticDir: deps.uiStaticDir,
       runsDir: deps.runsDir,
       globalConfigPath: deps.globalConfigPath,
       signal: deps.signal ?? ownController?.signal,
     });
-    if (!hasUiBundle(staticDir)) {
-      deps.stderr(`Warning: UI bundle not found in ${staticDir}; run "bun run ui:build".\n`);
-    }
+    warnIfBundleMissing();
     deps.stdout(`Pato UI server listening at ${handle.url}\n`);
     await handle.closed;
   } finally {
+    removeUiStateIfOwned(stateDir, process.pid);
     if (ownController !== undefined) {
       process.removeListener("SIGINT", onShutdownSignal);
       process.removeListener("SIGTERM", onShutdownSignal);
@@ -4728,6 +4835,7 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
       cwd,
     ),
     runsDir: overrides.runsDir,
+    stateDir: overrides.stateDir,
     adapters: overrides.adapters ?? createDefaultAdapterRegistry(),
     stdout: overrides.stdout ?? ((text: string) => process.stdout.write(text)),
     stderr: overrides.stderr ?? ((text: string) => process.stderr.write(text)),
@@ -4740,7 +4848,7 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
     followPollIntervalMs: overrides.followPollIntervalMs,
     confirm: overrides.confirm,
     now: overrides.now,
-    uiStaticDir: overrides.uiStaticDir,
+    uiStaticDir: overrides.uiStaticDir ?? process.env.PATO_UI_STATIC_DIR,
   };
 
   let parsed: ParsedGlobalArgs;

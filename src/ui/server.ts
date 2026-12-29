@@ -12,6 +12,7 @@ import {
   type UiActionResponse,
 } from "./actions.ts";
 import { createUiEventsResponse } from "./events.ts";
+import { formatUiUrl } from "./lifecycle.ts";
 import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
 import { getUiRunDetail, getUiRunDiff, listUiRuns, resolveUiRunsRoot, UiApiError } from "./runs.ts";
 
@@ -85,6 +86,13 @@ export function resolveUiStaticDir(staticDir?: string): string {
 
 export function hasUiBundle(staticDir?: string): boolean {
   return existsSync(join(resolveUiStaticDir(staticDir), "index.html"));
+}
+
+/** The warning to print when the web UI has not been built, or `null` when it has. */
+export function getMissingUiBundleWarning(staticDir?: string): string | null {
+  const resolved = resolveUiStaticDir(staticDir);
+  if (hasUiBundle(resolved)) return null;
+  return `Warning: UI bundle not found in ${resolved}; run "bun run ui:build".\n`;
 }
 
 function jsonError(status: number, error: string, headers?: Record<string, string>): Response {
@@ -274,6 +282,5 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
   if (signal?.aborted) stop();
   else signal?.addEventListener("abort", stop);
 
-  const urlHost = host.includes(":") ? `[${host}]` : host;
-  return { server, host, port, url: `http://${urlHost}:${port}`, stop, closed };
+  return { server, host, port, url: formatUiUrl(host, port), stop, closed };
 }

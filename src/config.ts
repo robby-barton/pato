@@ -97,13 +97,35 @@ export function expandTilde(inputPath: string): string {
 }
 
 /**
- * Returns the default global runs directory:
- * ${XDG_STATE_HOME:-~/.local/state}/pato/runs (with `~` expanded).
+ * Returns the default Pato state directory:
+ * ${XDG_STATE_HOME:-~/.local/state}/pato (with `~` expanded).
  */
-export function getDefaultRunsDir(env: NodeJS.ProcessEnv = process.env): string {
+export function getDefaultStateDir(env: NodeJS.ProcessEnv = process.env): string {
   const xdgStateHome = env.XDG_STATE_HOME?.trim();
   const baseDir = xdgStateHome ? expandTilde(xdgStateHome) : join(homedir(), ".local", "state");
-  return resolve(baseDir, "pato", "runs");
+  return resolve(baseDir, "pato");
+}
+
+/** Returns the default global runs directory: `runs` under the default state directory. */
+export function getDefaultRunsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(getDefaultStateDir(env), "runs");
+}
+
+export interface ResolveStateDirOptions {
+  stateDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Resolves the Pato state directory with precedence:
+ * 1. stateDir option
+ * 2. PATO_STATE_DIR env var
+ * 3. default XDG state path
+ */
+export function resolveStateDir(options: ResolveStateDirOptions = {}): string {
+  const env = options.env ?? process.env;
+  const configured = options.stateDir?.trim() || env.PATO_STATE_DIR?.trim();
+  return configured ? resolve(expandTilde(configured)) : getDefaultStateDir(env);
 }
 
 export interface ResolveRunsDirOptions {
