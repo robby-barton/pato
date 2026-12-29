@@ -287,6 +287,42 @@ describe("API routes", () => {
   });
 });
 
+describe("GET /api/config", () => {
+  function startWithConfig(yaml?: string): UiServerHandle {
+    const runsDir = tempDir();
+    const globalConfigPath = join(runsDir, "config.yaml");
+    if (yaml !== undefined) writeFileSync(globalConfigPath, yaml);
+    return start({ runsDir, globalConfigPath });
+  }
+
+  test("reports auto_approve false by default", async () => {
+    expect(await getJson(startWithConfig(), "/api/config")).toEqual({
+      status: 200,
+      body: { auto_approve: false },
+    });
+  });
+
+  test("reports the global auto_approve setting without other config", async () => {
+    const handle = startWithConfig(
+      "engine:\n  auto_approve: true\n  worktree_root: /tmp/private\n",
+    );
+    expect(await getJson(handle, "/api/config")).toEqual({
+      status: 200,
+      body: { auto_approve: true },
+    });
+  });
+
+  test("is read-only and has no sub-routes", async () => {
+    const handle = startWithConfig();
+    const post = await get(handle, "/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    expect([post.status, post.headers.get("allow")]).toEqual([405, "GET"]);
+    expect((await get(handle, "/api/config/extra")).status).toBe(404);
+  });
+});
+
 test("maps unexpected errors to a generic 500", async () => {
   const notADirectory = join(tempDir(), "file");
   writeFileSync(notADirectory, "x");

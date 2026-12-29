@@ -20,7 +20,7 @@ import {
   STALE_ACTIVE_TASK_STATUSES,
   toSyncJson,
 } from "../cli.ts";
-import { expandTilde } from "../config.ts";
+import { type CliConfigOverrides, expandTilde, resolveAutoApprove } from "../config.ts";
 import { createDefaultAdapterRegistry } from "../engine/adapters/index.ts";
 import { branchExists, getCurrentBranch, getRepoRoot } from "../engine/git.ts";
 import { createInitialPlanningState, getPlanLogPath, runPlanner } from "../engine/planner.ts";
@@ -77,6 +77,7 @@ export const PlanBodySchema = z
     repo: z.string().trim().min(1).optional(),
     base: z.string().trim().min(1).optional(),
     thinking: ThinkingLevelSchema.optional(),
+    autoApprove: z.boolean().optional(),
   })
   .strict();
 
@@ -200,7 +201,7 @@ async function asActionFailure<T>(action: () => Promise<T>): Promise<T> {
  * Nothing awaits a background approve, so its failure is recorded in `state.json`. A run that
  * already started is also released from this server's PID, as `pato _daemon` does.
  */
-function recordApproveFailure({ runDir }: ResolvedUiRun, err: unknown): void {
+function recordApproveFailure(runDir: string, err: unknown): void {
   try {
     const statePath = join(runDir, "state.json");
     const state = readStateFile(statePath);
@@ -323,7 +324,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
       const release = locks.acquireRun(run.runId);
       void Promise.resolve()
         .then(() => handlers.approve(engineOptions(run)))
-        .catch((err) => recordApproveFailure(run, err))
+        .catch((err) => recordApproveFailure(run.runDir, err))
         .finally(release);
       return { status: 202, body: { ok: true, status: "started", run_id: run.runId } };
     },
@@ -517,24 +518,56 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
         }),
       );
 
-      const release = locks.acquireRun(runId);
-      void Promise.resolve()
-        .then(() =>
-          handlers.plan({
+      const cliOverrides: CliConfigOverrides = { thinking: body.thinking };
+      if (body.autoApprove !== undefined) cliOverrides.autoApprove = body.autoApprove;
+      const planThenApprove = async () => {
+        const paths = configPaths();
+        try {
+          await handlers.plan({
             runDir,
             runId,
             spec: body.prompt,
             repos,
             isSingleRepo: true,
-            ...configPaths(),
-            cliOverrides: { thinking: body.thinking },
+            ...paths,
+            cliOverrides,
             adapters,
             pid: process.pid,
             planLogPath,
-          }),
-        )
-        .catch((err) => recordPlanFailure(runDir, err))
-        .finally(release);
+          });
+        } catch (err) {
+          recordPlanFailure(runDir, err);
+          return;
+        }
+        try {
+          const autoApprove = resolveAutoApprove({
+            repoRoot: gitRoot,
+            isMultiRepo: false,
+            ...paths,
+            cliOverrides,
+          });
+          // The run may have been aborted while the planner was finishing.
+          if (
+            !autoApprove ||
+            readStateFile(join(runDir, "state.json")).status !== "awaiting_approval"
+          ) {
+            return;
+          }
+          await handlers.approve({
+            runId,
+            runsDir: runsRoot,
+            cwd,
+            adapters,
+            ...paths,
+            cliOverrides,
+          });
+        } catch (err) {
+          recordApproveFailure(runDir, err);
+        }
+      };
+
+      const release = locks.acquireRun(runId);
+      void Promise.resolve().then(planThenApprove).finally(release);
       return {
         status: 202,
         body: {

@@ -15,7 +15,7 @@ import { join } from "node:path";
 import type { MergeRunResult } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import type { ExecutePrResult } from "../src/engine/pr.ts";
-import { readStateFile } from "../src/engine/runner.ts";
+import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { type StateFileInput, StateFileSchema, type TasksFile } from "../src/schemas.ts";
 import type { UiActionHandlers } from "../src/ui/actions.ts";
 import { type StartUiServerOptions, startUiServer, type UiServerHandle } from "../src/ui/server.ts";
@@ -651,6 +651,8 @@ describe("plan", () => {
       JSON.stringify({ prompt, repo: join(repo, "README.md") }),
       JSON.stringify({ prompt, repo: plain }),
       JSON.stringify({ prompt, thinking: "extreme" }),
+      JSON.stringify({ prompt, autoApprove: "true" }),
+      JSON.stringify({ prompt, autoApprove: null }),
       JSON.stringify({ prompt, base: "no-such-branch" }),
     ]) {
       const res = await post(handle, "/api/runs/plan", body);
@@ -694,6 +696,33 @@ describe("plan", () => {
     // The lock is released, so the next action reaches the status precondition.
     const merge = await post(handle, `/api/runs/${runId}/merge`);
     expect(merge.body.error).toContain('status is "planning_failed"');
+  });
+
+  test("approves the planned run when autoApprove is requested", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const handlers = recordingHandlers(calls);
+    const { runsDir, handle } = await startPlanServer({
+      ...handlers,
+      plan: async (options) => {
+        const statePath = join(options.runDir, "state.json");
+        writeStateAtomic(statePath, {
+          ...readStateFile(statePath),
+          status: "awaiting_approval",
+          pid: null,
+        });
+        return {} as TasksFile;
+      },
+    });
+
+    const res = await post(handle, "/api/runs/plan", '{"prompt":"Ship it","autoApprove":true}');
+    expect(res).toMatchObject({ status: 202, body: { status: "planning" } });
+    await Bun.sleep(0);
+    expect(calls.map(([name]) => name)).toEqual(["approve"]);
+    expect(calls[0]![1]).toMatchObject({
+      runId: res.body.run_id,
+      runsDir,
+      cliOverrides: { autoApprove: true },
+    });
   });
 
   test("accepts an explicit repo and base without changing the run list routes", async () => {
