@@ -1,5 +1,18 @@
-import type { E2eGatesState, RepoTarget, StateFile, TasksFile } from "../schemas.ts";
-import { type CommandResult, runGit } from "./git.ts";
+import type {
+  E2eGatesState,
+  PrMetadata,
+  PrState,
+  RepoTarget,
+  StateFile,
+  TasksFile,
+} from "../schemas.ts";
+import {
+  type CommandResult,
+  cleanupRunRefs,
+  getTaskBranchName,
+  removeWorktree,
+  runGit,
+} from "./git.ts";
 import { writeStateAtomic } from "./runner.ts";
 
 // ============================================================================
@@ -187,6 +200,10 @@ export interface ExecutePrResult {
   /** Single-repo convenience URL (`default` alias, else the first new URL). */
   prUrl: string | null;
   prCreatedAt: string | null;
+  /** Structured metadata for `prUrl`. */
+  pr: PrMetadata | null;
+  /** Structured metadata for every entry of `prUrls` with a parseable PR number. */
+  prs: Record<string, PrMetadata>;
   /** True when any repo failed to push, open a PR, or cross-link. */
   hadFailures: boolean;
 }
@@ -419,6 +436,36 @@ export function extractPrUrlFromOutput(output: string): string | null {
 export function extractPullRequestUrl(output: string): string | null {
   const urls = (output.match(/https?:\/\/[^\s"'<>]+/g) ?? []).map(cleanUrlCandidate);
   return urls.find((url) => /\/pull\/\d+(?:[/?#]|$)/.test(url)) ?? null;
+}
+
+/** The `<n>` of a `.../pull/<n>` URL, or null. */
+export function extractPrNumberFromUrl(url: string): number | null {
+  const number = Number(/\/pull\/(\d+)(?:[/?#]|$)/.exec(url.trim())?.[1]);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+function derivePrMetadata(url: string, state: PrState): PrMetadata | null {
+  const number = extractPrNumberFromUrl(url);
+  return number === null ? null : { url, number, state };
+}
+
+/**
+ * Reads the run's PR metadata from state alone (never calls `gh`), deriving entries for
+ * legacy `pr_url` / `pr_urls` values, which are assumed to be open.
+ */
+export function resolveStoredPrMetadata(
+  state: Pick<StateFile, "pr" | "prs" | "pr_url" | "pr_urls">,
+): { pr: PrMetadata | null; prs: Record<string, PrMetadata> } {
+  const prs: Record<string, PrMetadata> = {};
+  for (const [alias, url] of Object.entries(state.pr_urls ?? {})) {
+    const derived = state.pr?.url === url ? state.pr : derivePrMetadata(url, "open");
+    if (derived !== null) {
+      prs[alias] = derived;
+    }
+  }
+  Object.assign(prs, state.prs);
+  const legacy = state.pr_url ? derivePrMetadata(state.pr_url, "open") : null;
+  return { pr: state.pr ?? prs.default ?? legacy, prs };
 }
 
 /**
@@ -786,6 +833,7 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
   const goal = extractRunGoal(runId, specContent, tasksFile);
   const title = buildPrTitle({ runId, specContent, tasksFile, titleOverride });
   const recordedUrls: Record<string, string> = { ...(state.pr_urls ?? {}) };
+  const stored = resolveStoredPrMetadata(state);
 
   const plans: PrPlanEntry[] = [];
   for (const { alias, repo } of targets) {
@@ -814,6 +862,7 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
       prUrls: recordedUrls,
       prUrl: state.pr_url ?? null,
       prCreatedAt: state.pr_created_at ?? null,
+      ...stored,
       hadFailures: false,
     };
   }
@@ -835,6 +884,17 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
   const prUrl = prUrls.default ?? succeeded[0]?.url ?? state.pr_url ?? null;
   let prCreatedAt = state.pr_created_at ?? null;
 
+  const prs = { ...stored.prs };
+  for (const [alias, url] of Object.entries(newUrls)) {
+    // A PR already on record keeps its state; `--draft` only describes newly recorded ones.
+    const prior = [stored.prs[alias], stored.pr].find((entry) => entry?.url === url);
+    const metadata = prior ?? derivePrMetadata(url, draft ? "draft" : "open");
+    if (metadata !== null) {
+      prs[alias] = metadata;
+    }
+  }
+  const pr = Object.values(prs).find((entry) => entry.url === prUrl) ?? stored.pr;
+
   if (succeeded.length > 0) {
     prCreatedAt = state.pr_created_at ?? now();
     try {
@@ -843,6 +903,8 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
         pr_url: prUrl,
         pr_urls: prUrls,
         pr_created_at: prCreatedAt,
+        pr,
+        prs,
       });
     } catch (error) {
       const recorded = succeeded.map((outcome) => `${outcome.alias} (${outcome.url})`).join(", ");
@@ -892,8 +954,321 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
     prUrls,
     prUrl,
     prCreatedAt,
+    pr,
+    prs,
     hadFailures: outcomes.some(
       (outcome) => outcome.status === "failed" || outcome.crossLinkError !== null,
     ),
+  };
+}
+
+// ============================================================================
+// Merging
+// ============================================================================
+
+export type PrMergeMethod = "squash" | "merge" | "rebase";
+
+/** Removes a repo's task worktrees and runner refs for a run. */
+export type CleanupPrWorktrees = (
+  repoRoot: string,
+  runId: string,
+  tasks: Array<{ taskId: string; worktreePath: string }>,
+) => Promise<void>;
+
+export interface ExecutePrMergeOptions {
+  runId: string;
+  state: StateFile;
+  statePath: string;
+  targets: PrTarget[];
+  /** Merge strategy (default `squash`). */
+  method?: PrMergeMethod;
+  /** Delete the remote and local feature branches (default true). */
+  deleteBranch?: boolean;
+  remote?: string;
+  runner?: PrCommandRunner;
+  cleanupWorktrees?: CleanupPrWorktrees;
+  /** Clock used for `merged_at`. */
+  now?: () => string;
+}
+
+export interface RepoPrMergeOutcome {
+  alias: string;
+  pr: PrMetadata;
+  mergeCommit: string;
+  /** Null when the merge commit could not be fetched. */
+  mergeBase: string | null;
+  /** True when the PR was already merged on GitHub. */
+  reconciled: boolean;
+}
+
+export interface ExecutePrMergeResult {
+  runId: string;
+  method: PrMergeMethod;
+  mergedAt: string;
+  mergeCommit: string;
+  mergeBase: string | null;
+  mergeCommits: Record<string, string>;
+  mergeBases: Record<string, string>;
+  pr: PrMetadata;
+  prs: Record<string, PrMetadata>;
+  outcomes: RepoPrMergeOutcome[];
+  /** True when every PR was already merged, so `gh pr merge` never ran. */
+  reconciled: boolean;
+  /** Non-fatal cleanup and fetch problems. */
+  warnings: string[];
+}
+
+interface PrView {
+  number: number;
+  url: string;
+  state: string;
+  mergeCommit: string | null;
+}
+
+/** Reads a PR by number or branch name; a string result describes why none could be read. */
+async function viewPr(
+  runner: PrCommandRunner,
+  selector: string,
+  slug: string,
+  cwd: string,
+): Promise<PrView | string> {
+  const args = ["pr", "view", selector, "--repo", slug, "--json", "number,url,state,mergeCommit"];
+  const res = await runner.runGh(args, cwd);
+  if (res.exitCode !== 0) {
+    return describeFailure(res);
+  }
+  try {
+    const { number, url, state, mergeCommit } = JSON.parse(res.stdout);
+    if (typeof number === "number" && typeof url === "string" && typeof state === "string") {
+      return { number, url, state, mergeCommit: mergeCommit?.oid ?? null };
+    }
+  } catch {
+    // Reported below with the other unusable responses.
+  }
+  return `unexpected output: ${redactCredentials(res.stdout.trim())}`;
+}
+
+async function resolveCommit(
+  runner: PrCommandRunner,
+  rev: string,
+  cwd: string,
+): Promise<string | null> {
+  const res = await runner.runGit(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], cwd);
+  return res.exitCode === 0 ? res.stdout.trim() || null : null;
+}
+
+const removeRunWorktrees: CleanupPrWorktrees = async (repoRoot, runId, tasks) => {
+  for (const { taskId, worktreePath } of tasks) {
+    await removeWorktree({ repoRoot, worktreePath, branch: getTaskBranchName(runId, taskId) });
+  }
+  await cleanupRunRefs(repoRoot, runId);
+};
+
+/**
+ * Merges each target repo's pull request on GitHub (or records one already merged there),
+ * fetches the result, cleans up the run's worktrees, and records the merge in `statePath`
+ * the way `pato merge` does. Every PR is located and checked before any is merged; a rerun
+ * after a partial failure reconciles the PRs that already landed.
+ */
+export async function executePrMerge(
+  options: ExecutePrMergeOptions,
+): Promise<ExecutePrMergeResult> {
+  const {
+    runId,
+    state,
+    statePath,
+    targets,
+    method = "squash",
+    deleteBranch = true,
+    remote = "origin",
+    runner = defaultPrCommandRunner,
+    cleanupWorktrees = removeRunWorktrees,
+    now = () => new Date().toISOString(),
+  } = options;
+  const reject = (reason: string) =>
+    new PrPreflightError(`Cannot merge pull requests for run "${runId}": ${reason}`);
+
+  if (state.status !== "completed") {
+    throw reject(`status is "${state.status}" (must be "completed")`);
+  }
+  const mergedRepos = Object.keys(state.merge_commits ?? {}).length;
+  if (state.merged_at !== null || state.merge_commit !== null || mergedRepos > 0) {
+    throw reject("run is already merged");
+  }
+  if (targets.length === 0) {
+    throw reject("no target repositories were found");
+  }
+
+  const isMultiRepo = Object.keys(state.repos ?? {}).length > 1 || targets.length > 1;
+  const stored = resolveStoredPrMetadata(state);
+  const authenticatedHosts = new Set<string>();
+  const plans: Array<PrTarget & { slug: string; view: PrView }> = [];
+
+  for (const { alias, repo } of targets) {
+    const pushUrl = await resolvePushUrl(runner, remote, repo.path);
+    const slug = pushUrl === null ? null : parseGitHubRepoSlug(pushUrl);
+    if (slug === null) {
+      throw reject(`repository "${alias}": git remote "${remote}" is not a GitHub remote`);
+    }
+    const host = ghHostOfSlug(slug);
+    if (!authenticatedHosts.has(host)) {
+      await assertGhAuthenticated(runner, host, repo.path);
+      authenticatedHosts.add(host);
+    }
+    // The run-wide `pr` cannot be attributed to a repo in a multi-repo run.
+    const recorded = stored.prs[alias] ?? (isMultiRepo ? null : stored.pr);
+    const selector = recorded ? String(recorded.number) : repo.feature_branch;
+    const view = await viewPr(runner, selector, slug, repo.path);
+    if (typeof view === "string") {
+      throw reject(
+        `no pull request found for repository "${alias}" (gh pr view ${selector}: ${view}). Open one with "pato pr" first.`,
+      );
+    }
+    if (view.state === "CLOSED") {
+      throw reject(`pull request ${view.url} is closed without being merged`);
+    }
+    plans.push({ alias, repo, slug, view });
+  }
+
+  const warnings: string[] = [];
+  const outcomes: RepoPrMergeOutcome[] = [];
+  for (const { alias, repo, slug, view } of plans) {
+    const { path, base_branch } = repo;
+    const reconciled = view.state === "MERGED";
+    let merged = view;
+    let preMergeBase: string | null = null;
+
+    if (!reconciled) {
+      // A rebase merge lands several commits, so its diff starts at the old base head.
+      if (method === "rebase") {
+        const fetched = await runner.runGit(["fetch", remote, base_branch], path);
+        preMergeBase =
+          fetched.exitCode === 0 ? await resolveCommit(runner, "FETCH_HEAD", path) : null;
+      }
+      const args = ["pr", "merge", String(view.number), "--repo", slug, `--${method}`];
+      if (deleteBranch) {
+        args.push("--delete-branch");
+      }
+      const res = await runner.runGh(args, path);
+      const after = await viewPr(runner, String(view.number), slug, path);
+      // A non-zero exit can follow a landed merge (for example, branch deletion failed).
+      if (typeof after === "string" || after.state !== "MERGED") {
+        const landed = outcomes.map((outcome) => outcome.pr.url).join(", ") || "(none)";
+        const reason =
+          res.exitCode !== 0
+            ? `gh pr merge failed (${describeFailure(res)})`
+            : "gh pr merge succeeded but the pull request is not reported as merged yet";
+        throw new Error(
+          `Failed to merge ${view.url} for run "${runId}": ${reason}. Already merged: ${landed}`,
+        );
+      }
+      if (res.exitCode !== 0) {
+        warnings.push(`gh pr merge for ${view.url} reported ${describeFailure(res)}`);
+      }
+      merged = after;
+    }
+
+    const mergeCommit = merged.mergeCommit;
+    if (mergeCommit === null) {
+      throw new Error(`GitHub reports no merge commit for ${merged.url}; retry shortly`);
+    }
+    await runner.runGit(["fetch", remote, base_branch], path);
+    if ((await resolveCommit(runner, mergeCommit, path)) === null) {
+      await runner.runGit(["fetch", remote, mergeCommit], path);
+    }
+    const parent = await resolveCommit(runner, `${mergeCommit}^1`, path);
+    if (parent === null) {
+      warnings.push(`Could not fetch merge commit ${mergeCommit} into ${path}`);
+    }
+    outcomes.push({
+      alias,
+      pr: { url: merged.url, number: merged.number, state: "merged" },
+      mergeCommit,
+      mergeBase: preMergeBase ?? parent,
+      reconciled,
+    });
+  }
+
+  const tasks = { ...state.tasks };
+  const repoPathOf = (alias: string) =>
+    (targets.find((t) => t.alias === alias) ?? (targets.length === 1 ? targets[0] : undefined))
+      ?.repo.path;
+  for (const repoPath of new Set(targets.map((target) => target.repo.path))) {
+    const owned = Object.entries(state.tasks).flatMap(([taskId, task]) =>
+      task.worktree !== null && repoPathOf(task.repo ?? "default") === repoPath
+        ? [{ taskId, worktreePath: task.worktree }]
+        : [],
+    );
+    try {
+      await cleanupWorktrees(repoPath, runId, owned);
+      for (const { taskId } of owned) {
+        tasks[taskId] = { ...state.tasks[taskId]!, worktree: null };
+      }
+    } catch (error) {
+      warnings.push(`Failed to clean up worktrees in ${repoPath}: ${errorMessage(error)}`);
+    }
+  }
+
+  if (deleteBranch) {
+    for (const { repo } of targets) {
+      const { path, base_branch, feature_branch } = repo;
+      const ref = `refs/heads/${feature_branch}`;
+      const exists = await runner.runGit(["show-ref", "--verify", "--quiet", ref], path);
+      if (feature_branch === base_branch || exists.exitCode !== 0) {
+        continue;
+      }
+      // Forced: squash and rebase merges leave the branch unmerged as far as git can tell.
+      const res = await runner.runGit(["branch", "-D", feature_branch], path);
+      if (res.exitCode !== 0) {
+        warnings.push(
+          `Failed to delete feature branch "${feature_branch}": ${describeFailure(res)}`,
+        );
+      }
+    }
+  }
+
+  const primary = outcomes.find((outcome) => outcome.alias === "default") ?? outcomes[0]!;
+  const { mergeCommit, mergeBase, pr } = primary;
+  const mergeCommits: Record<string, string> = {};
+  const mergeBases: Record<string, string> = {};
+  const prs = { ...stored.prs };
+  const prUrls = { ...state.pr_urls };
+  for (const outcome of outcomes) {
+    prUrls[outcome.alias] = outcome.pr.url;
+    mergeCommits[outcome.alias] = outcome.mergeCommit;
+    if (outcome.mergeBase !== null) {
+      mergeBases[outcome.alias] = outcome.mergeBase;
+    }
+    prs[outcome.alias] = outcome.pr;
+  }
+  const mergedAt = now();
+  writeStateAtomic(statePath, {
+    ...state,
+    tasks,
+    merged_at: mergedAt,
+    merge_commit: mergeCommit,
+    merge_base: mergeBase,
+    ...(state.repos !== undefined || isMultiRepo
+      ? { merge_commits: mergeCommits, merge_bases: mergeBases }
+      : {}),
+    pr,
+    prs,
+    pr_url: pr.url,
+    pr_urls: prUrls,
+  });
+
+  return {
+    runId,
+    method,
+    mergedAt,
+    mergeCommit,
+    mergeBase,
+    mergeCommits,
+    mergeBases,
+    pr,
+    prs,
+    outcomes,
+    reconciled: outcomes.every((outcome) => outcome.reconciled),
+    warnings,
   };
 }
