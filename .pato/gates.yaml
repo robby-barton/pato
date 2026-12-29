@@ -12,8 +12,15 @@ gates:
   "extensions/**":
     - "bun run lint"
     - "bunx tsc --noEmit"
+  "web/**":
+    - "bun run lint"
+    - "bun run ui:typecheck"
+    - "bun run ui:build"
+    - "bun test"
 
 e2e_gates:
   - "bun run lint"
   - "bunx tsc --noEmit"
+  - "bun run ui:typecheck"
+  - "bun run ui:build"
   - "bun test"
