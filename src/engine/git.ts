@@ -145,6 +145,11 @@ export interface MergeFeatureBranchResult {
    * should surface this rather than treating the merge itself as failed.
    */
   branchDeleteError?: string;
+  /**
+   * Set when a squash merge had nothing to commit because the base branch already
+   * holds the result; `mergeCommit` is then the unchanged base branch head.
+   */
+  alreadyIntegrated?: boolean;
 }
 
 export interface CommitDiffSummaryOptions {
@@ -838,6 +843,7 @@ export async function checkMergePreflight(options: MergePreflightOptions): Promi
  * Merges `featureBranch` into `baseBranch` inside `repoRoot`, either as a standard
  * `--no-ff` merge commit or (with `squash: true`) a squash merge + commit, then
  * deletes `featureBranch` unless `keepBranch` is true or it is the base branch.
+ * A squash merge that changes nothing succeeds without creating a commit.
  * On failure the repository is restored to its pre-merge `HEAD` and left clean
  * without `MERGE_HEAD` / `SQUASH_MSG` artifacts before throwing `GitError`.
  */
@@ -954,6 +960,8 @@ export async function mergeFeatureBranch(
     throw new GitError(code, `${summary}${detail ? `: ${detail}` : ""}${rollbackNote}`, res);
   };
 
+  let alreadyIntegrated = false;
+
   const isConflictFailure = async (res: CommandResult): Promise<boolean> => {
     if (looksLikeConflict(res)) {
       return true;
@@ -1001,14 +1009,28 @@ export async function mergeFeatureBranch(
       );
     }
 
-    const commitRes = await runGit(["commit", "-m", message], repoRoot);
-    if (commitRes.exitCode !== 0) {
-      await failMerge(
-        "MERGE_FAILED",
-        `Failed to commit squash merge of "${featureBranch}" into "${baseBranch}"`,
-        commitRes,
-        true,
-      );
+    // `git commit` fails when nothing is staged, e.g. a conflict was resolved by keeping
+    // the base version or the changes reached the base branch some other way.
+    // Submodule ignore settings must not hide a staged gitlink update: treating one as
+    // nothing to commit would delete the only branch that holds it.
+    const stagedRes = await runGit(
+      ["diff", "--cached", "--quiet", "--ignore-submodules=none"],
+      repoRoot,
+    );
+    if (stagedRes.exitCode === 0) {
+      alreadyIntegrated = true;
+      // Left behind, it would read as a pending squash merge on the next pre-flight.
+      rmSync(await resolveGitPath(repoRoot, "SQUASH_MSG"), { force: true });
+    } else {
+      const commitRes = await runGit(["commit", "-m", message], repoRoot);
+      if (commitRes.exitCode !== 0) {
+        await failMerge(
+          "MERGE_FAILED",
+          `Failed to commit squash merge of "${featureBranch}" into "${baseBranch}"`,
+          commitRes,
+          true,
+        );
+      }
     }
   }
 
@@ -1031,9 +1053,12 @@ export async function mergeFeatureBranch(
     }
   }
 
-  return branchDeleteError
-    ? { mergeCommit, branchDeleted, branchDeleteError }
-    : { mergeCommit, branchDeleted };
+  return {
+    mergeCommit,
+    branchDeleted,
+    ...(branchDeleteError ? { branchDeleteError } : {}),
+    ...(alreadyIntegrated ? { alreadyIntegrated } : {}),
+  };
 }
 
 export interface WorktreeListEntry {

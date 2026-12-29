@@ -3,14 +3,20 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { runCli } from "../src/cli.ts";
+import { basename, join, resolve } from "node:path";
+import { getUsageText, runCli } from "../src/cli.ts";
+import {
+  AdapterRegistry,
+  type AgentRunOptions,
+  type AgentRunResult,
+} from "../src/engine/adapters/index.ts";
 import {
   branchExists,
   getCurrentBranch,
@@ -176,9 +182,18 @@ async function merge(
 
 async function createConflictRepo(
   featureBranch: string,
+  gate?: string,
 ): Promise<{ repoRoot: string; baseHead: string }> {
   const repoRoot = await initRepo();
   writeFileSync(join(repoRoot, "shared.txt"), "base\n", "utf-8");
+  if (gate !== undefined) {
+    mkdirSync(join(repoRoot, ".pato"));
+    writeFileSync(
+      join(repoRoot, ".pato", "gates.yaml"),
+      `gates:\n  "**/*":\n    - ${JSON.stringify(gate)}\n`,
+      "utf-8",
+    );
+  }
   await git(repoRoot, ["add", "-A"]);
   await git(repoRoot, ["commit", "-m", "add shared file"]);
 
@@ -192,6 +207,54 @@ async function createConflictRepo(
   await git(repoRoot, ["add", "-A"]);
   await git(repoRoot, ["commit", "-m", "main modifies shared"]);
   return { repoRoot, baseHead: await getHeadSha(repoRoot) };
+}
+
+function writeMultiRunFixture(
+  runId: string,
+  repoRoots: Record<string, string>,
+  featureBranch: string,
+): string {
+  const runDir = join(runsDir, runId);
+  mkdirSync(runDir, { recursive: true });
+  const repos = Object.fromEntries(
+    Object.entries(repoRoots).map(([alias, path]) => [
+      alias,
+      { path, base_branch: "main", feature_branch: featureBranch },
+    ]),
+  );
+  const tasks = Object.keys(repoRoots).map((alias, index) => ({
+    id: `t${index + 1}`,
+    title: `Change ${alias}`,
+    repo: alias,
+    depends_on: [],
+    files: [],
+    instructions: "Change it.",
+    acceptance_criteria: [],
+  }));
+  writeFileSync(
+    join(runDir, "tasks.json"),
+    JSON.stringify({
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repos,
+      tasks,
+    }),
+    "utf-8",
+  );
+  const statePath = join(runDir, "state.json");
+  writeStateAtomic(statePath, {
+    run_id: runId,
+    repos,
+    status: "completed",
+    stage: "done",
+    error: null,
+    pid: null,
+    started_at: "2026-12-29T00:00:00.000Z",
+    updated_at: "2026-12-29T00:00:00.000Z",
+    tasks: {},
+  });
+  return statePath;
 }
 
 function gitPathMarker(repoRoot: string, name: string): string {
@@ -747,4 +810,399 @@ describe("pato merge", () => {
     expect(await branchExists(repoRoot, featureBranch)).toBe(false);
     expect(readFileSync(join(repoRoot, "legacy.txt"), "utf-8")).toBe("legacy\n");
   });
+});
+
+describe("pato merge conflict hint", () => {
+  test("suggests pato sync and pato merge --resolve after rolling back", async () => {
+    for (const squash of [false, true]) {
+      const runId = `20261229-1000-merge-hint-${squash ? "squash" : "nff"}`;
+      const featureBranch = `feat/${runId}`;
+      const { repoRoot, baseHead } = await createConflictRepo(featureBranch);
+      writeRunFixture({ runId, repoRoot, featureBranch });
+
+      const result = await merge(runId, squash ? ["--squash"] : [], repoRoot);
+
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("Rolled back to pre-merge state");
+      expect(result.err).toContain(`pato sync ${runId}`);
+      expect(result.err).toContain(`pato merge --resolve ${runId}${squash ? " --squash" : ""}`);
+      expect(await getHeadSha(repoRoot)).toBe(baseHead);
+      expect((await git(repoRoot, ["status", "--porcelain"])).stdout.trim()).toBe("");
+    }
+  });
+
+  test("explains how to reach pato merge --resolve after a partial multi-repo merge", async () => {
+    for (const flags of [[], ["--squash"], ["--keep-branch"], ["--squash", "--keep-branch"]]) {
+      const runId = `20261229-1000-merge-hint-partial${flags.join("")}`;
+      const featureBranch = `feat/${runId}`;
+      const api = await initRepo();
+      await addFeatureCommits(api, featureBranch, { "feature.txt": "feature\n" });
+      const { repoRoot: web, baseHead: webHead } = await createConflictRepo(featureBranch);
+      const statePath = writeMultiRunFixture(runId, { api, web }, featureBranch);
+
+      const result = await merge(runId, flags, api);
+
+      const keepBranch = flags.includes("--keep-branch");
+      const resolveCommand = ["pato merge --resolve", runId, ...flags].join(" ");
+      const apiHead = await getHeadSha(api);
+      expect(result.code).toBe(1);
+      expect(result.err).toContain(`Already merged repositories: api (${apiHead})`);
+      expect(result.err).toContain(`pato sync ${runId} --repo web`);
+      expect(result.err).toContain(`"${resolveCommand}"`);
+      expect(await getHeadSha(web)).toBe(webHead);
+      expect(readStateFile(statePath).merged_at).toBeNull();
+
+      const restore = `git -C ${api} branch ${featureBranch} ${apiHead}`;
+      if (keepBranch) {
+        expect(result.err).not.toContain("do not rerun it yet");
+        expect(result.err).not.toContain("git -C");
+      } else {
+        expect(result.err).toContain("do not rerun it yet");
+        expect(result.err).toContain(restore);
+        expect((await git(api, restore.split(" ").slice(3))).exitCode).toBe(0);
+      }
+
+      // Following the advice finishes the run.
+      const io = createIoCapture();
+      const adapters = new AdapterRegistry([
+        {
+          name: "pi",
+          async run({ cwd }: AgentRunOptions): Promise<AgentRunResult> {
+            writeFileSync(join(cwd, "shared.txt"), "resolved\n", "utf-8");
+            await git(cwd, ["add", "shared.txt"]);
+            return { exitCode: 0, timedOut: false, rawOutput: "done" };
+          },
+        },
+      ]);
+      const code = await runCli(["merge", runId, "--resolve", ...flags], {
+        cwd: api,
+        globalConfigPath: join(runsDir, "no-config.yaml"),
+        adapters,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+      expect(io.getErr()).not.toContain("Error:");
+      expect(code).toBe(0);
+      expect(await getHeadSha(api)).toBe(apiHead);
+      expect(readStateFile(statePath).merge_commits).toEqual({
+        api: apiHead,
+        web: await getHeadSha(web),
+      });
+    }
+  });
+
+  test("documents --resolve in the usage text", () => {
+    expect(getUsageText()).toContain("merge <run-id> [--squash] [--resolve]");
+  });
+});
+
+describe("pato merge --resolve", () => {
+  const originalGatesConfig = process.env.PATO_GATES_CONFIG;
+  let worktreeRoot = "";
+  let globalConfigPath = "";
+  let agentCalls: AgentRunOptions[] = [];
+
+  beforeEach(() => {
+    delete process.env.PATO_GATES_CONFIG;
+    worktreeRoot = createTempDir("pato-merge-worktrees-");
+    globalConfigPath = join(createTempDir("pato-merge-config-"), "config.yaml");
+    writeFileSync(globalConfigPath, `engine:\n  worktree_root: ${JSON.stringify(worktreeRoot)}\n`);
+    agentCalls = [];
+  });
+
+  afterEach(() => {
+    if (originalGatesConfig === undefined) {
+      delete process.env.PATO_GATES_CONFIG;
+    } else {
+      process.env.PATO_GATES_CONFIG = originalGatesConfig;
+    }
+  });
+
+  type Resolver = (options: AgentRunOptions) => Promise<void>;
+
+  const resolveShared: Resolver = async ({ cwd }) => {
+    writeFileSync(join(cwd, "shared.txt"), "resolved\n", "utf-8");
+    expect((await git(cwd, ["add", "shared.txt"])).exitCode).toBe(0);
+  };
+  const giveUp: Resolver = async () => {};
+
+  /** Passes only when the gate sees the resolved content. */
+  const RESOLVED_GATE = 'test "$(cat shared.txt)" = resolved';
+
+  async function mergeResolving(
+    runId: string,
+    flags: string[] = [],
+    resolver: Resolver = resolveShared,
+  ) {
+    const io = createIoCapture();
+    const adapters = new AdapterRegistry([
+      {
+        name: "pi",
+        async run(options: AgentRunOptions): Promise<AgentRunResult> {
+          agentCalls.push(options);
+          await resolver(options);
+          return { exitCode: 0, timedOut: false, rawOutput: "done" };
+        },
+      },
+    ]);
+    const code = await runCli(["merge", runId, "--resolve", ...flags], {
+      cwd: runsDir,
+      globalConfigPath,
+      adapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    return { code, out: io.getOut(), err: io.getErr() };
+  }
+
+  async function revParse(repoRoot: string, ref: string): Promise<string> {
+    return (await git(repoRoot, ["rev-parse", "--verify", ref])).stdout.trim();
+  }
+
+  async function expectNoLeftovers(repoRoot: string): Promise<void> {
+    const list = (await git(repoRoot, ["worktree", "list", "--porcelain"])).stdout;
+    expect(list.match(/^worktree /gm)).toHaveLength(1);
+    expect(readdirSync(worktreeRoot)).toEqual([]);
+    expect((await git(repoRoot, ["status", "--porcelain"])).stdout.trim()).toBe("");
+    expect(existsSync(gitPathMarker(repoRoot, "MERGE_HEAD"))).toBe(false);
+  }
+
+  for (const squash of [false, true]) {
+    for (const startOnFeature of [false, true]) {
+      const mode = squash ? "squash" : "no-ff";
+      const start = startOnFeature ? "feature" : "main";
+      test(`resolves, verifies gates, and merges (${mode}, checkout on ${start})`, async () => {
+        const runId = `20261229-1001-merge-resolve-${mode}-${start}`;
+        const featureBranch = `feat/${runId}`;
+        const marker = join(createTempDir("pato-merge-gate-"), "ran");
+        const { repoRoot, baseHead } = await createConflictRepo(
+          featureBranch,
+          `${RESOLVED_GATE} && echo ran >> ${marker}`,
+        );
+        if (startOnFeature) {
+          await git(repoRoot, ["checkout", featureBranch]);
+        }
+        const statePath = writeRunFixture({ runId, repoRoot, featureBranch });
+
+        const result = await mergeResolving(runId, squash ? ["--squash"] : []);
+
+        expect(result.err).toBe("");
+        expect(result.code).toBe(0);
+        expect(result.out).toContain("resolved conflicts and synced");
+        expect(result.out).toContain(`${mode} merge`);
+        expect(agentCalls).toHaveLength(1);
+        expect(readFileSync(marker, "utf-8")).toBe("ran\n");
+
+        const head = await getHeadSha(repoRoot);
+        expect(await getCurrentBranch(repoRoot)).toBe("main");
+        expect(await revParse(repoRoot, "refs/heads/main")).toBe(head);
+        expect(readFileSync(join(repoRoot, "shared.txt"), "utf-8")).toBe("resolved\n");
+        const parents = (await git(repoRoot, ["log", "-1", "--pretty=%P"])).stdout
+          .trim()
+          .split(/\s+/);
+        expect(parents).toHaveLength(squash ? 1 : 2);
+        expect(parents[0]).toBe(baseHead);
+        expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+
+        const state = readStateFile(statePath);
+        expect(state.merged_at).not.toBeNull();
+        expect(state.merge_commit).toBe(head);
+        await expectNoLeftovers(repoRoot);
+      });
+    }
+  }
+
+  for (const squash of [false, true]) {
+    const mode = squash ? "squash" : "no-ff";
+    test(`records the merge when the resolver keeps the base version (${mode})`, async () => {
+      const runId = `20261229-1005-merge-resolve-keep-base-${mode}`;
+      const featureBranch = `feat/${runId}`;
+      const { repoRoot, baseHead } = await createConflictRepo(
+        featureBranch,
+        'test "$(cat shared.txt)" = "main change"',
+      );
+      const statePath = writeRunFixture({ runId, repoRoot, featureBranch });
+
+      const result = await mergeResolving(runId, squash ? ["--squash"] : [], async ({ cwd }) => {
+        writeFileSync(join(cwd, "shared.txt"), "main change\n", "utf-8");
+        expect((await git(cwd, ["add", "shared.txt"])).exitCode).toBe(0);
+      });
+
+      expect(result.err).toBe("");
+      expect(result.code).toBe(0);
+      expect(agentCalls).toHaveLength(1);
+      expect(await getHeadSha(repoRoot)).toBe(baseHead);
+      expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+      const state = readStateFile(statePath);
+      expect(state.merged_at).not.toBeNull();
+      expect(state.merge_commit).toBe(baseHead);
+      expect(existsSync(gitPathMarker(repoRoot, "SQUASH_MSG"))).toBe(false);
+      await expectNoLeftovers(repoRoot);
+    });
+  }
+
+  test("treats a squash with nothing left to commit as already integrated", async () => {
+    const runId = "20261229-1006-merge-squash-integrated";
+    const featureBranch = `feat/${runId}`;
+    const repoRoot = await initRepo();
+    await addFeatureCommits(repoRoot, featureBranch, { "feature.txt": "feature\n" });
+    // The same change reaches main separately, so the branches diverge but do not differ.
+    writeFileSync(join(repoRoot, "feature.txt"), "feature\n", "utf-8");
+    await git(repoRoot, ["add", "-A"]);
+    await git(repoRoot, ["commit", "-m", "same change on main"]);
+    const baseHead = await getHeadSha(repoRoot);
+    const statePath = writeRunFixture({ runId, repoRoot, featureBranch });
+
+    const result = await merge(runId, ["--squash"], repoRoot);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("already integrated: no new commit");
+    expect(await getHeadSha(repoRoot)).toBe(baseHead);
+    expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+    expect(existsSync(gitPathMarker(repoRoot, "SQUASH_MSG"))).toBe(false);
+    expect((await git(repoRoot, ["status", "--porcelain"])).stdout.trim()).toBe("");
+    const state = readStateFile(statePath);
+    expect(state.merged_at).not.toBeNull();
+    expect(state.merge_commit).toBe(baseHead);
+  });
+
+  test("commits a squashed submodule update even when diffs ignore submodules", async () => {
+    const runId = "20261229-1007-merge-squash-submodule";
+    const featureBranch = `feat/${runId}`;
+    const repoRoot = await initRepo();
+    // An uninitialized submodule: a gitlink in the index plus an empty directory.
+    mkdirSync(join(repoRoot, "sub"));
+    const setSubmodule = async (sha: string) => {
+      await git(repoRoot, ["update-index", "--add", "--cacheinfo", `160000,${sha},sub`]);
+      await git(repoRoot, ["commit", "-m", `point sub at ${sha}`]);
+    };
+    await setSubmodule("1".repeat(40));
+    await git(repoRoot, ["checkout", "-b", featureBranch]);
+    await setSubmodule("2".repeat(40));
+    await git(repoRoot, ["checkout", "main"]);
+    await git(repoRoot, ["config", "diff.ignoreSubmodules", "all"]);
+    const baseHead = await getHeadSha(repoRoot);
+    const statePath = writeRunFixture({ runId, repoRoot, featureBranch });
+
+    const result = await merge(runId, ["--squash"], repoRoot);
+
+    expect(result.code).toBe(0);
+    expect(result.out).not.toContain("already integrated");
+    const head = await getHeadSha(repoRoot);
+    expect(head).not.toBe(baseHead);
+    expect((await git(repoRoot, ["ls-tree", "HEAD", "sub"])).stdout).toContain("2".repeat(40));
+    expect(await branchExists(repoRoot, featureBranch)).toBe(false);
+    expect(readStateFile(statePath).merge_commit).toBe(head);
+  });
+
+  const failures: Array<{ name: string; gate: string; resolver: Resolver; message: string }> = [
+    {
+      name: "the resolver fails",
+      gate: "true",
+      resolver: giveUp,
+      message: "Conflict resolution failed",
+    },
+    {
+      name: "post-resolution gates fail",
+      gate: "false",
+      resolver: resolveShared,
+      message: "Post-sync gates failed",
+    },
+  ];
+  for (const failure of failures) {
+    for (const startOnFeature of [false, true]) {
+      const start = startOnFeature ? "feature" : "main";
+      test(`rolls back when ${failure.name} (checkout on ${start})`, async () => {
+        const runId = `20261229-1002-merge-resolve-fail-${start}`;
+        const featureBranch = `feat/${runId}`;
+        const { repoRoot, baseHead } = await createConflictRepo(featureBranch, failure.gate);
+        const featureHead = await revParse(repoRoot, featureBranch);
+        if (startOnFeature) {
+          await git(repoRoot, ["checkout", featureBranch]);
+        }
+        const statePath = writeRunFixture({ runId, repoRoot, featureBranch });
+
+        const result = await mergeResolving(runId, [], failure.resolver);
+
+        expect(result.code).toBe(1);
+        expect(result.err).toContain('failed in repository "default"');
+        expect(result.err).toContain(failure.message);
+        expect(result.err).toContain("No base branch was merged or modified.");
+        expect(await revParse(repoRoot, "refs/heads/main")).toBe(baseHead);
+        expect(await revParse(repoRoot, featureBranch)).toBe(featureHead);
+        expect(await getCurrentBranch(repoRoot)).toBe(startOnFeature ? featureBranch : "main");
+        const state = readStateFile(statePath);
+        expect(state.merged_at).toBeNull();
+        expect(state.merge_commit).toBeNull();
+        await expectNoLeftovers(repoRoot);
+      });
+    }
+  }
+
+  async function createCleanRepo(featureBranch: string): Promise<string> {
+    const repoRoot = await initRepo();
+    await addFeatureCommits(repoRoot, featureBranch, { "feature.txt": "feature\n" });
+    return repoRoot;
+  }
+
+  test("merges a multi-repo run with one clean and one conflicting repo", async () => {
+    const runId = "20261229-1003-merge-resolve-multi";
+    const featureBranch = `feat/${runId}`;
+    const api = await createCleanRepo(featureBranch);
+    const { repoRoot: web } = await createConflictRepo(featureBranch, RESOLVED_GATE);
+    const statePath = writeMultiRunFixture(runId, { api, web }, featureBranch);
+
+    const result = await mergeResolving(runId);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("across 2 repositories");
+    expect(agentCalls).toHaveLength(1);
+    expect(readFileSync(join(api, "feature.txt"), "utf-8")).toBe("feature\n");
+    expect(readFileSync(join(web, "shared.txt"), "utf-8")).toBe("resolved\n");
+    const state = readStateFile(statePath);
+    expect(state.merged_at).not.toBeNull();
+    expect(state.merge_commits).toEqual({
+      api: await getHeadSha(api),
+      web: await getHeadSha(web),
+    });
+    await expectNoLeftovers(api);
+    await expectNoLeftovers(web);
+  });
+
+  for (const failure of failures) {
+    test(`merges no multi-repo base branch when ${failure.name} in the last repo`, async () => {
+      const runId = "20261229-1004-merge-resolve-multi-fail";
+      const featureBranch = `feat/${runId}`;
+      const docs = await createCleanRepo(featureBranch);
+      const { repoRoot: api } = await createConflictRepo(featureBranch, RESOLVED_GATE);
+      const { repoRoot: web } = await createConflictRepo(featureBranch, failure.gate);
+      // `api` is synced first and must be restored; it starts on the feature branch.
+      await git(api, ["checkout", featureBranch]);
+      const repos = [docs, api, web];
+      const snapshot = async (repoRoot: string) => ({
+        refs: (await git(repoRoot, ["for-each-ref"])).stdout,
+        branch: await getCurrentBranch(repoRoot),
+      });
+      const before = await Promise.all(repos.map(snapshot));
+      const statePath = writeMultiRunFixture(runId, { docs, api, web }, featureBranch);
+
+      const result = await mergeResolving(runId, [], async (options) => {
+        const resolver = basename(options.cwd).includes("-web-") ? failure.resolver : resolveShared;
+        await resolver(options);
+      });
+
+      expect(result.code).toBe(1);
+      expect(result.err).toContain('failed in repository "web"');
+      expect(result.err).toContain(failure.message);
+      expect(result.err).toContain(`Repository "api": Rolled back "${featureBranch}"`);
+      expect(await Promise.all(repos.map(snapshot))).toEqual(before);
+      const state = readStateFile(statePath);
+      expect(state.merged_at).toBeNull();
+      expect(state.merge_commit).toBeNull();
+      expect(state.merge_commits).toBeUndefined();
+      for (const repoRoot of repos) {
+        await expectNoLeftovers(repoRoot);
+      }
+    });
+  }
 });
