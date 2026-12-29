@@ -18,7 +18,7 @@ Read only the repository files needed to understand the existing architecture, c
 Follow the orchestrator's required output format/schema, and include these elements on every task:
 - **Title & Goal:** One clear sentence describing what the task delivers.
 - **Dependencies & Files:** Explicit \`depends_on\` list and the exact production + test file paths to create or edit.
-- **Approach & Constraints:** Emit an \`approach_and_constraints\` array of 3–5 concise bullets (max 6 items, max 300 characters each — do NOT write pseudocode) covering:
+- **Approach & Constraints:** Emit an \`approach_and_constraints\` array of 3–5 concise bullets (max 6 items, max 800 characters each — do NOT write pseudocode) covering:
   - **Reuse:** Name the exact existing repository helpers, types, modules, and logging/error conventions the builder must reuse instead of reinventing.
   - **Simplest mechanism:** Describe the direct, straightforward implementation strategy in 1–2 sentences and explicitly state what NOT to build (e.g., no speculative history analyzers, custom parsers, or generic frameworks).
   - **LOC budget:** State a soft production-code ceiling (default ~150–300 LOC excluding tests).

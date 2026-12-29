@@ -466,7 +466,7 @@ describe("task approach_and_constraints", () => {
         [],
         ["  Reuse the existing helper  "],
         ["one", "two", "three", "four", "five", "six"],
-        ["x".repeat(300)],
+        ["x".repeat(800)],
       ]) {
         const parsed = parse({ approach_and_constraints: items });
         expect(parsed.success).toBe(true);
@@ -487,7 +487,7 @@ describe("task approach_and_constraints", () => {
         [42],
         [""],
         ["   "],
-        ["x".repeat(301)],
+        ["x".repeat(801)],
         ["one", "two", "three", "four", "five", "six", "seven"],
       ]) {
         expect(parse({ approach_and_constraints: invalid }).success).toBe(false);

@@ -171,7 +171,7 @@ export const TaskSchema = z.object({
       z
         .string()
         .min(1)
-        .max(300)
+        .max(800)
         .refine((s) => s.trim().length > 0, {
           message: "approach_and_constraints items must be non-empty",
         }),

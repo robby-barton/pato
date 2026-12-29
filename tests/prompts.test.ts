@@ -635,7 +635,7 @@ describe("approach and constraints", () => {
       "`approach_and_constraints`",
       "3–5 concise bullets",
       "max 6 items",
-      "max 300 characters",
+      "max 800 characters",
       "Reuse",
       "Simplest mechanism",
       "what NOT to build",
