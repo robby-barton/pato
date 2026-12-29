@@ -2,8 +2,12 @@
 import type {
   AbortRunResponse,
   ApproveRunResponse,
+  CreateRunPrRequest,
+  CreateRunPrResponse,
   FilterableLogRole,
   HealthResponse,
+  MergeRunPrRequest,
+  MergeRunPrResponse,
   MergeRunRequest,
   MergeRunResponse,
   PlanRunRequest,
@@ -128,6 +132,22 @@ export function mergeRun(
   signal?: AbortSignal,
 ): Promise<MergeRunResponse> {
   return postJson(`${runPath(runId)}/merge`, options, signal);
+}
+
+export function createRunPr(
+  runId: string,
+  options?: CreateRunPrRequest,
+  signal?: AbortSignal,
+): Promise<CreateRunPrResponse> {
+  return postJson(`${runPath(runId)}/pr`, options, signal);
+}
+
+export function mergeRunPr(
+  runId: string,
+  options?: MergeRunPrRequest,
+  signal?: AbortSignal,
+): Promise<MergeRunPrResponse> {
+  return postJson(`${runPath(runId)}/pr/merge`, options, signal);
 }
 
 export function abortRun(runId: string, signal?: AbortSignal): Promise<AbortRunResponse> {

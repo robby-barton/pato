@@ -10,6 +10,8 @@ import {
   executeAbortRun,
   executeApproveRun,
   executeMergeRun,
+  executePrMergeRun,
+  executePrRun,
   executeSyncRun,
   generateRunId,
   isPidAlive,
@@ -78,6 +80,24 @@ export const PlanBodySchema = z
   })
   .strict();
 
+export const PrCreateBodySchema = z
+  .object({
+    draft: z.boolean(),
+    title: z.string().trim().min(1),
+    remote: z.string().trim().min(1),
+  })
+  .partial()
+  .strict();
+
+export const PrMergeBodySchema = z
+  .object({
+    method: z.enum(["squash", "merge", "rebase"]),
+    deleteBranch: z.boolean(),
+    remote: z.string().trim().min(1),
+  })
+  .partial()
+  .strict();
+
 export const PruneBodySchema = z
   .object({
     dryRun: z.boolean(),
@@ -123,6 +143,8 @@ export const parseMergeBody = (raw: string) => parseBody(MergeBodySchema, raw);
 export const parseSyncBody = (raw: string) => parseBody(SyncBodySchema, raw);
 export const parsePruneBody = (raw: string) => parseBody(PruneBodySchema, raw);
 export const parsePlanBody = (raw: string) => parseBody(PlanBodySchema, raw);
+export const parsePrCreateBody = (raw: string) => parseBody(PrCreateBodySchema, raw);
+export const parsePrMergeBody = (raw: string) => parseBody(PrMergeBodySchema, raw);
 
 export interface UiActionHandlers {
   approve: typeof executeApproveRun;
@@ -131,6 +153,8 @@ export interface UiActionHandlers {
   abort: typeof executeAbortRun;
   prune: (options: PruneOptions) => Promise<PruneResult>;
   plan: typeof runPlanner;
+  createPr: typeof executePrRun;
+  mergePr: typeof executePrMergeRun;
 }
 
 export interface UiActionDispatcherOptions {
@@ -243,6 +267,8 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     prune: async (pruneOptions) =>
       executePrunePlan(await buildPrunePlan(pruneOptions), { isPidAlive }),
     plan: runPlanner,
+    createPr: executePrRun,
+    mergePr: executePrMergeRun,
     ...options.actions,
   };
   const locks = new ActionLockManager();
@@ -271,6 +297,18 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     } finally {
       release();
     }
+  };
+
+  /** Pull requests can only be opened or merged for a completed run that is not merged yet. */
+  const resolvePrRun = (action: string, rawRunId: string): ResolvedUiRun => {
+    const run = resolveUiRun(runsRoot, rawRunId);
+    if (run.state.status !== "completed") {
+      throw invalidState(action, run.runId, `status is "${run.state.status}"`);
+    }
+    if (isMerged(run.state)) {
+      throw invalidState(action, run.runId, "run is already merged");
+    }
+    return run;
   };
 
   return {
@@ -353,6 +391,79 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
             merge_bases: result.mergeBases,
             squash: result.squash,
             repos,
+            warnings: result.warnings,
+          },
+        };
+      });
+    },
+
+    async createPr(rawRunId: string, rawBody: string): Promise<UiActionResponse> {
+      const body = parsePrCreateBody(rawBody);
+      const run = resolvePrRun("open a pull request for", rawRunId);
+      return withRunLock(run.runId, async () => {
+        const result = await asActionFailure(() =>
+          handlers.createPr({ ...engineOptions(run), ...body }),
+        );
+        if (result.hadFailures) {
+          // Includes the URLs that did open, so a partial failure does not hide them.
+          const details = result.outcomes.map(
+            ({ alias, url, error, crossLinkError }) =>
+              `${alias}: ${[url, error ?? crossLinkError].filter(Boolean).join(" - ")}`,
+          );
+          throw new UiApiError(
+            409,
+            "ACTION_FAILED",
+            `Pull request creation failed for run "${run.runId}": ${details.join("; ")}`,
+          );
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            run_id: run.runId,
+            pr: result.pr,
+            prs: result.prs,
+            pr_url: result.prUrl,
+            pr_urls: result.prUrls,
+            pr_created_at: result.prCreatedAt,
+            outcomes: result.outcomes.map(({ alias, status, url, pushed, crossLinked }) => ({
+              alias,
+              status,
+              url,
+              pushed,
+              cross_linked: crossLinked,
+            })),
+          },
+        };
+      });
+    },
+
+    async mergePr(rawRunId: string, rawBody: string): Promise<UiActionResponse> {
+      const body = parsePrMergeBody(rawBody);
+      const run = resolvePrRun("merge the pull request of", rawRunId);
+      return withRunLock(run.runId, async () => {
+        const result = await asActionFailure(() =>
+          handlers.mergePr({ ...engineOptions(run), ...body }),
+        );
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            run_id: run.runId,
+            pr: result.pr,
+            prs: result.prs,
+            pr_url: result.pr.url,
+            pr_urls: Object.fromEntries(
+              Object.entries(result.prs).map(([alias, pr]) => [alias, pr.url]),
+            ),
+            merged_at: result.mergedAt,
+            merge_commit: result.mergeCommit,
+            merge_commits: result.mergeCommits,
+            merge_base: result.mergeBase,
+            merge_bases: result.mergeBases,
+            method: result.method,
+            reconciled: result.reconciled,
+            cleaned_worktrees: result.cleanedWorktrees,
             warnings: result.warnings,
           },
         };

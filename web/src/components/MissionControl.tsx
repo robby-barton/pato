@@ -1,6 +1,7 @@
 import { XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { NewPlanDialog } from "@/components/NewPlanDialog";
+import { PrLinkBadge, PrSummaryBadge } from "@/components/PrBadge";
 import { PruneRunsDialog } from "@/components/PruneRunsDialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
@@ -88,6 +89,7 @@ export function RunCard({ run }: { run: UiRunSummary }) {
           <div className="flex flex-wrap items-center gap-1">
             <span className="mr-auto font-mono font-semibold">{run.short_id}</span>
             <StatusStageBadges run={run} />
+            {run.pr && <PrSummaryBadge pr={run.pr} />}
           </div>
           <p className="line-clamp-2 wrap-anywhere" title={run.goal}>
             {run.goal}
@@ -134,6 +136,8 @@ function RunRow({ run }: { run: UiRunSummary }) {
       <TableCell>
         <div className="flex flex-col items-start gap-1">
           <StatusStageBadges run={run} />
+          {/* The row navigates on click, which must not also happen when following the PR. */}
+          {run.pr && <PrLinkBadge pr={run.pr} onClick={(event) => event.stopPropagation()} />}
         </div>
       </TableCell>
       <TableCell className="whitespace-normal">

@@ -1,5 +1,6 @@
 import { ArrowLeft, ChevronRight } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
+import { PrLinkBadge } from "@/components/PrBadge";
 import { RunActionBar } from "@/components/RunActionBar";
 import { RunDiffView } from "@/components/RunDiffView";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -9,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { resolveRunPr } from "@/lib/actions-utils";
 import { fetchRunDetail, fetchRunLogs } from "@/lib/api";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
 import type { E2eGatesState, ReposMap, UiLogSummary, UiRunDetail } from "@/lib/types";
@@ -33,6 +35,7 @@ interface RunHeaderProps {
 export function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
   const { state } = detail;
   const plannerModel = extractPlannerModel(logs);
+  const pr = resolveRunPr(detail);
   const errors = new Set([state.planning_error, state.error].filter(Boolean));
   const times = [
     ["Started", state.started_at],
@@ -58,6 +61,7 @@ export function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
           <Badge variant="secondary" title="Stage">
             {formatStatusLabel(state.stage)}
           </Badge>
+          {pr && <PrLinkBadge pr={pr} />}
           {plannerModel && (
             <Badge variant="outline" className="max-w-full font-mono" title={plannerModel}>
               <span className="truncate">planner: {plannerModel}</span>

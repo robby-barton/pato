@@ -3,6 +3,7 @@ import {
   ApiError,
   abortRun,
   approveRun,
+  createRunPr,
   extractApiErrorMessage,
   fetchHealth,
   fetchRunDetail,
@@ -11,6 +12,7 @@ import {
   fetchRuns,
   fetchTaskLogs,
   mergeRun,
+  mergeRunPr,
   planRun,
   pruneRuns,
   syncRunAction,
@@ -199,17 +201,37 @@ describe("api mutations", () => {
     }
   });
 
+  test("createRunPr and mergeRunPr POST their options to the PR endpoints", async () => {
+    stubFetch(() => Response.json({ ok: true }));
+    const { signal } = new AbortController();
+    const create = { draft: true, title: "Add search", remote: "fork" };
+    const merge = { method: "rebase", deleteBranch: false, remote: "upstream" } as const;
+
+    expect(await createRunPr("a/1", create, signal)).toMatchObject({ ok: true });
+    expect(await mergeRunPr("m#3", merge, signal)).toMatchObject({ ok: true });
+
+    expect(sent()).toEqual([
+      post("/api/runs/a%2F1/pr", create),
+      post("/api/runs/m%233/pr/merge", merge),
+    ]);
+    for (const { init } of calls) expect(init?.signal).toBe(signal);
+  });
+
   test("sends an empty JSON object when options are omitted", async () => {
     stubFetch(() => Response.json({ ok: true }));
 
     await syncRunAction("run-1");
     await mergeRun("run-1");
     await pruneRuns();
+    await createRunPr("run-1");
+    await mergeRunPr("run-1");
 
     expect(sent()).toEqual([
       post("/api/runs/run-1/sync", {}),
       post("/api/runs/run-1/merge", {}),
       post("/api/runs/prune", {}),
+      post("/api/runs/run-1/pr", {}),
+      post("/api/runs/run-1/pr/merge", {}),
     ]);
   });
 
@@ -224,6 +246,8 @@ describe("api mutations", () => {
       () => mergeRun("r"),
       () => abortRun("r"),
       () => pruneRuns(),
+      () => createRunPr("r"),
+      () => mergeRunPr("r"),
     ]) {
       const error = await mutate().catch((err: unknown) => err);
       expect(error).toBeInstanceOf(ApiError);

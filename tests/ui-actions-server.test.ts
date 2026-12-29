@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MergeRunResult } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
+import type { ExecutePrResult } from "../src/engine/pr.ts";
 import { readStateFile } from "../src/engine/runner.ts";
 import { type StateFileInput, StateFileSchema, type TasksFile } from "../src/schemas.ts";
 import type { UiActionHandlers } from "../src/ui/actions.ts";
@@ -28,6 +29,8 @@ const MUTATIONS = [
   `/api/runs/${RUN_ID}/sync`,
   `/api/runs/${RUN_ID}/merge`,
   `/api/runs/${RUN_ID}/abort`,
+  `/api/runs/${RUN_ID}/pr`,
+  `/api/runs/${RUN_ID}/pr/merge`,
 ];
 
 const tempDirs: string[] = [];
@@ -126,6 +129,44 @@ function recordingHandlers(calls: Array<[string, unknown]>): UiActionHandlers {
     }),
     prune: record("prune", {}),
     plan: record("plan", {}),
+    createPr: record("createPr", prResult()),
+    mergePr: record("mergePr", prMergeResult()),
+  };
+}
+
+const PR_URL = "https://github.com/acme/app/pull/12";
+
+function prResult(): ExecutePrResult {
+  const pr = { url: PR_URL, number: 12, state: "open" as const };
+  return {
+    dryRun: false,
+    plans: [],
+    outcomes: [],
+    prUrls: { default: PR_URL },
+    prUrl: PR_URL,
+    prCreatedAt: "2026-03-03T00:00:00.000Z",
+    pr,
+    prs: { default: pr },
+    hadFailures: false,
+  };
+}
+
+function prMergeResult(): Awaited<ReturnType<UiActionHandlers["mergePr"]>> {
+  const pr = { url: PR_URL, number: 12, state: "merged" as const };
+  return {
+    runId: RUN_ID,
+    method: "merge",
+    mergedAt: "2026-03-04T00:00:00.000Z",
+    mergeCommit: "aaa1111",
+    mergeBase: "bbb2222",
+    mergeCommits: {},
+    mergeBases: {},
+    pr,
+    prs: { default: pr },
+    outcomes: [],
+    reconciled: false,
+    cleanedWorktrees: 4,
+    warnings: [],
   };
 }
 
@@ -200,7 +241,7 @@ describe("request validation", () => {
     const calls: Array<[string, unknown]> = [];
     const handle = start(runsDir, { actions: recordingHandlers(calls) });
 
-    for (const action of ["approve", "sync", "merge", "abort"]) {
+    for (const action of ["approve", "sync", "merge", "abort", "pr", "pr/merge"]) {
       for (const id of ["%2e%2e", "a%2fb", "a%5cb", "a%00"]) {
         const path = `/api/runs/${id}/${action}`;
         expect({ path, status: await rawPostStatus(handle, path) }).toEqual({ path, status: 400 });
@@ -247,6 +288,8 @@ describe("request validation", () => {
       `/api/runs/${RUN_ID}/nope`,
       `/api/runs/${RUN_ID}/toString`,
       `/api/runs/${RUN_ID}/merge/extra`,
+      `/api/runs/${RUN_ID}/pr/other`,
+      `/api/runs/${RUN_ID}/pr/merge/extra`,
       "/api/health/extra",
     ]) {
       expect({ path, res: await post(handle, path) }).toEqual({
@@ -408,6 +451,89 @@ describe("actions", () => {
     expect(existsSync(aborted)).toBe(false);
     expect(existsSync(waiting)).toBe(true);
   });
+});
+
+describe("pull requests", () => {
+  const CREATE = `/api/runs/${RUN_ID}/pr`;
+  const MERGE = `/api/runs/${RUN_ID}/pr/merge`;
+
+  test("forwards validated options and returns the PR and merge metadata", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    const created = await post(handle, CREATE, '{"draft":true,"title":" Ship it "}');
+    expect(created).toMatchObject({
+      status: 200,
+      body: { ok: true, run_id: RUN_ID, pr: { url: PR_URL, number: 12, state: "open" } },
+    });
+    const merged = await post(handle, MERGE, '{"method":"merge","deleteBranch":false}');
+    expect(merged).toMatchObject({
+      status: 200,
+      body: {
+        ok: true,
+        run_id: RUN_ID,
+        pr: { url: PR_URL, number: 12, state: "merged" },
+        merged_at: "2026-03-04T00:00:00.000Z",
+        merge_commit: "aaa1111",
+        merge_base: "bbb2222",
+        method: "merge",
+        cleaned_worktrees: 4,
+      },
+    });
+
+    expect(calls.map(([name]) => name)).toEqual(["createPr", "mergePr"]);
+    expect(calls[0]![1]).toMatchObject({ runId: RUN_ID, draft: true, title: "Ship it" });
+    expect(calls[1]![1]).toMatchObject({ runId: RUN_ID, method: "merge", deleteBranch: false });
+  });
+
+  test("rejects unsupported or invalid fields with 400", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const [path, body] of [
+      [CREATE, '{"title":""}'],
+      [CREATE, '{"body":"text"}'],
+      [CREATE, '{"base":"main"}'],
+      [MERGE, '{"method":"fast-forward"}'],
+    ] as const) {
+      const res = await post(handle, path, body);
+      expect({ body, status: res.status }).toEqual({ body, status: 400 });
+      expect(res.body.error).toStartWith("Invalid request body");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test.each([CREATE, MERGE])(
+    "POST %s answers 409 for state, lock and engine errors",
+    async (path) => {
+      const runsDir = tempDir();
+      writeRun(runsDir);
+      const engine = Promise.withResolvers<never>();
+      const entered = Promise.withResolvers<void>();
+      const block = () => {
+        entered.resolve();
+        return engine.promise;
+      };
+      const handle = start(runsDir, { actions: { createPr: block, mergePr: block } });
+
+      const first = post(handle, path);
+      await entered.promise;
+      const conflict = await post(handle, path);
+      expect(conflict.status).toBe(409);
+      expect(conflict.body.error).toContain("Another action is in progress");
+      engine.reject(new Error("gh exploded"));
+      expect(await first).toEqual({ status: 409, body: { error: "gh exploded" } });
+
+      writeRun(runsDir, { merged_at: "2026-03-02T00:00:00.000Z" });
+      const merged = await post(handle, path);
+      expect(merged.status).toBe(409);
+      expect(merged.body.error).toContain("run is already merged");
+    },
+  );
 });
 
 async function git(repo: string, ...args: string[]): Promise<string> {

@@ -69,9 +69,12 @@ import {
 } from "./engine/logs-format.ts";
 import { createInitialPlanningState, getPlanLogPath, runPlanner } from "./engine/planner.ts";
 import {
+  type ExecutePrMergeResult,
   type ExecutePrResult,
   executePr,
+  executePrMerge,
   type PrCommandRunner,
+  type PrMergeMethod,
   type PrTarget,
   type RepoPrOutcome,
 } from "./engine/pr.ts";
@@ -225,6 +228,10 @@ const BOOLEAN_FLAGS = new Set([
   "--all",
   "--json",
   "--squash",
+  "--merge",
+  "--rebase",
+  "--delete-branch",
+  "--no-delete-branch",
   "--keep-branch",
   "--draft",
   "--dry-run",
@@ -3502,17 +3509,179 @@ async function handlePrune(
   return 0;
 }
 
-async function handlePr(
+/** Loads a run and selects the repositories its pull requests target. */
+async function loadPrRun(options: RunActionOptions) {
+  const { runId, paths, state } = loadRunByInput(options.runId, options);
+  const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
+  const { repos } = await resolveRunRepos(runId, state, tasksFile, options.cwd);
+
+  // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
+  // untouched repo that still has a feature branch.
+  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
+  const targets: PrTarget[] = [];
+  for (const [alias, repo] of Object.entries(repos)) {
+    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
+    if (isTouched || (await branchExists(repo.path, repo.feature_branch))) {
+      targets.push({ alias, repo });
+    }
+  }
+  return { runId, paths, state, tasksFile, targets };
+}
+
+/** Pushes a completed run's feature branches and opens (or reuses) their pull requests. */
+export async function executePrRun(
+  options: EngineRunActionOptions & {
+    draft?: boolean;
+    title?: string;
+    remote?: string;
+    dryRun?: boolean;
+    runner?: PrCommandRunner;
+  },
+): Promise<ExecutePrResult> {
+  const { runId, paths, state, tasksFile, targets } = await loadPrRun(options);
+  return executePr({
+    runId,
+    state,
+    statePath: paths.statePath,
+    targets,
+    specContent: existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null,
+    tasksFile,
+    remote: options.remote,
+    draft: options.draft,
+    dryRun: options.dryRun,
+    titleOverride: options.title,
+    runner: options.runner,
+  });
+}
+
+/** Merges a completed run's pull requests, cleans up its worktrees, and records the merge. */
+export async function executePrMergeRun(
+  options: EngineRunActionOptions & {
+    method?: PrMergeMethod;
+    deleteBranch?: boolean;
+    remote?: string;
+    runner?: PrCommandRunner;
+  },
+): Promise<ExecutePrMergeResult & { cleanedWorktrees: number }> {
+  const { runId, paths, state, targets } = await loadPrRun(options);
+  let cleanedWorktrees = 0;
+  const result = await executePrMerge({
+    runId,
+    state,
+    statePath: paths.statePath,
+    targets,
+    method: options.method,
+    deleteBranch: options.deleteBranch,
+    remote: options.remote,
+    runner: options.runner,
+    cleanupWorktrees: async (repoRoot, id, tasks) => {
+      for (const { taskId, worktreePath } of tasks) {
+        await removeWorktree({ repoRoot, worktreePath, branch: getTaskBranchName(id, taskId) });
+      }
+      const { removedWorktrees } = await cleanupRunRefs(repoRoot, id);
+      cleanedWorktrees += tasks.length + removedWorktrees;
+    },
+  });
+  for (const warning of result.warnings) {
+    options.warn?.(warning);
+  }
+  return { ...result, cleanedWorktrees };
+}
+
+function parsePrRemote(flags: Map<string, string | boolean>): string {
+  const remoteFlag = flags.get("--remote");
+  if (remoteFlag === undefined) {
+    return "origin";
+  }
+  const remote = typeof remoteFlag === "string" ? remoteFlag.trim() : "";
+  if (remote.length === 0) {
+    throw new Error("--remote must be a non-empty string");
+  }
+  return remote;
+}
+
+const PR_MERGE_METHODS: readonly PrMergeMethod[] = ["squash", "merge", "rebase"];
+const PR_MERGE_ONLY_FLAGS = [
+  ...PR_MERGE_METHODS.map((method) => `--${method}`),
+  "--delete-branch",
+  "--no-delete-branch",
+];
+const PR_CREATE_ONLY_FLAGS = ["--draft", "--title", "--dry-run"];
+
+function formatPrMergeResult(result: ExecutePrMergeResult & { cleanedWorktrees: number }): string {
+  const lines = [`Merged run "${result.runId}" through GitHub.`];
+  for (const { alias, pr, mergeCommit, reconciled } of result.outcomes) {
+    const label = result.outcomes.length > 1 || alias !== "default" ? `${alias}: ` : "";
+    const how = reconciled ? "reconciled: already merged on GitHub" : `${result.method} merge`;
+    lines.push(`  ${label}PR #${pr.number} ${pr.url} (${how})`);
+    lines.push(`  ${label}Merge commit: ${mergeCommit}`);
+  }
+  lines.push(`Merged at: ${result.mergedAt}`);
+  lines.push(`Cleaned up ${result.cleanedWorktrees} task worktree(s).`);
+  return `${lines.join("\n")}\n`;
+}
+
+async function handlePrMerge(
   args: string[],
   flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "runsDir" | "prCommandRunner">,
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
     throw new Error(
-      "Usage: pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
+      "Usage: pato pr merge <run-id> [--squash|--merge|--rebase] [--delete-branch|--no-delete-branch] [--remote <name>]",
     );
+  }
+  const createOnly = PR_CREATE_ONLY_FLAGS.find((flag) => flags.has(flag));
+  if (createOnly !== undefined) {
+    throw new Error(`${createOnly} is not supported by "pato pr merge"`);
+  }
+  // `pato merge` spells it `--keep-branch`; ignoring that here would delete the branch.
+  if (flags.has("--keep-branch")) {
+    throw new Error('--keep-branch is not supported by "pato pr merge"; use --no-delete-branch');
+  }
+  const methods = PR_MERGE_METHODS.filter((method) => flags.has(`--${method}`));
+  if (methods.length > 1) {
+    throw new Error("--squash, --merge, and --rebase are mutually exclusive");
+  }
+  if (flags.has("--delete-branch") && flags.has("--no-delete-branch")) {
+    throw new Error("--delete-branch and --no-delete-branch are mutually exclusive");
+  }
+
+  const result = await executePrMergeRun({
+    ...deps,
+    runId: rawRunId,
+    method: methods[0] ?? "squash",
+    deleteBranch: !flags.has("--no-delete-branch"),
+    remote: parsePrRemote(flags),
+    runner: deps.prCommandRunner,
+    warn: (message) => deps.stderr(`[warn] ${message}\n`),
+  });
+  deps.stdout(formatPrMergeResult(result));
+  return 0;
+}
+
+async function handlePr(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir" | "prCommandRunner">,
+): Promise<number> {
+  if (args[0] === "merge") {
+    return handlePrMerge(args.slice(1), flags, deps);
+  }
+
+  const rawRunId = args[0];
+  if (!rawRunId) {
+    throw new Error(
+      "Usage: pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]\n" +
+        "       pato pr merge <run-id> [options]",
+    );
+  }
+  const mergeOnly = PR_MERGE_ONLY_FLAGS.find((flag) => flags.has(flag));
+  if (mergeOnly !== undefined) {
+    throw new Error(`${mergeOnly} is only supported by "pato pr merge"`);
   }
 
   const titleFlag = flags.get("--title");
@@ -3525,54 +3694,21 @@ async function handlePr(
     titleOverride = trimmed;
   }
 
-  let remote = "origin";
-  const remoteFlag = flags.get("--remote");
-  if (remoteFlag !== undefined) {
-    const trimmed = typeof remoteFlag === "string" ? remoteFlag.trim() : "";
-    if (trimmed.length === 0) {
-      throw new Error("--remote must be a non-empty string");
-    }
-    remote = trimmed;
-  }
-
+  const remote = parsePrRemote(flags);
   const draft = flags.get("--draft") === true;
   const dryRun = flags.get("--dry-run") === true;
 
-  const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
-  const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
-  const { repos } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
-
-  // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
-  // untouched repo that still has a feature branch.
-  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
-  const targets: PrTarget[] = [];
-  for (const [alias, repo] of Object.entries(repos)) {
-    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
-    if (isTouched || (await branchExists(repo.path, repo.feature_branch))) {
-      targets.push({ alias, repo });
-    }
-  }
-  if (targets.length === 0) {
-    throw new Error(
-      `Cannot open pull requests for run "${runId}": no repositories with a feature branch`,
-    );
-  }
-
-  const specContent = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null;
+  const { runsRoot, runId, state } = loadRunByInput(rawRunId, deps);
   // Resolve the short ID before publishing anything so the rerun hint is ready regardless of how
   // the runs root behaves once branches are pushed and PRs are opened.
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
-  const result = await executePr({
+  const result = await executePrRun({
+    ...deps,
     runId,
-    state,
-    statePath: paths.statePath,
-    targets,
-    specContent,
-    tasksFile,
     remote,
     draft,
     dryRun,
-    titleOverride,
+    title: titleOverride,
     runner: deps.prCommandRunner,
   });
 

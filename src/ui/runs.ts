@@ -8,9 +8,11 @@ import { basename, join } from "node:path";
 import { resolveRunsDir } from "../config.ts";
 import { calculateWaves } from "../engine/dag.ts";
 import { branchExists, runGit } from "../engine/git.ts";
+import { resolveStoredPrMetadata } from "../engine/pr.ts";
 import { formatShortIds, RunIdError, resolveRunId } from "../engine/run-id.ts";
 import { readStateFile } from "../engine/runner.ts";
 import {
+  type PrMetadata,
   type ReposMap,
   type RepoTarget,
   type RunStage,
@@ -54,6 +56,7 @@ export interface UiRunSummary {
   started_at: string;
   updated_at: string;
   merged_at: string | null;
+  pr: PrMetadata | null;
 }
 
 export interface UiTasksFile extends Omit<TasksFile, "tasks"> {
@@ -66,6 +69,7 @@ export interface UiRunDetail {
   short_id: string;
   goal: string;
   display_status: UiDisplayStatus;
+  pr: PrMetadata | null;
   state: StateFile;
   tasks_file: UiTasksFile | null;
 }
@@ -167,6 +171,14 @@ function displayStatus(state: StateFile): UiDisplayStatus {
   return state.status === "completed" && state.merged_at !== null ? "merged" : state.status;
 }
 
+/** The run's PR as persisted in state.json; never asks `gh`, so reads work offline. */
+function storedPr(state: StateFile): PrMetadata | null {
+  const { pr } = resolveStoredPrMetadata(state);
+  // URL-only state predates PR metadata, so the run's merge is the only record of its state.
+  const isLegacy = !state.pr && !state.prs;
+  return pr && isLegacy && state.merged_at !== null ? { ...pr, state: "merged" } : pr;
+}
+
 /** Repo aliases for multi-repo or named-repo runs, otherwise the repo directory name. */
 function repoLabel(repos: ReposMap | undefined, repoRoot: string | undefined): string {
   const aliases = Object.keys(repos ?? {});
@@ -210,6 +222,7 @@ function summarizeRun(
     started_at: state.started_at,
     updated_at: state.updated_at,
     merged_at: state.merged_at,
+    pr: storedPr(state),
   };
 }
 
@@ -274,6 +287,7 @@ export function getUiRunDetail(runsRoot: string, rawRunId: string): UiRunDetail 
     short_id: shortId,
     goal: readGoal(runDir),
     display_status: displayStatus(state),
+    pr: storedPr(state),
     state,
     tasks_file: tasksFile ? serializeTasksFile(tasksFile, state) : null,
   };

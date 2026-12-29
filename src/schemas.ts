@@ -287,6 +287,14 @@ export const TaskStateSchema = z.object({
   review_history: z.array(ReviewAttemptRecordSchema).optional(),
 });
 
+export const PrStateSchema = z.enum(["open", "draft", "merged", "closed"]);
+
+export const PrMetadataSchema = z.object({
+  url: z.string().min(1),
+  number: z.number().int().positive(),
+  state: PrStateSchema,
+});
+
 export const StateFileSchema = z.object({
   run_id: z.string().min(1),
   repo_root: OptionalAbsolutePathSchema,
@@ -311,6 +319,8 @@ export const StateFileSchema = z.object({
   pr_url: z.string().nullable().optional(),
   pr_urls: z.record(z.string().min(1), z.string().min(1)).optional(),
   pr_created_at: z.string().nullable().optional(),
+  pr: PrMetadataSchema.nullable().optional(),
+  prs: z.record(z.string().min(1), PrMetadataSchema).optional(),
   tasks: z.record(z.string(), TaskStateSchema),
 });
 
@@ -323,6 +333,8 @@ export type E2eGateResult = z.infer<typeof E2eGateResultSchema>;
 export type RepoE2eGatesState = z.infer<typeof RepoE2eGatesStateSchema>;
 export type E2eGatesState = z.infer<typeof E2eGatesStateSchema>;
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+export type PrState = z.infer<typeof PrStateSchema>;
+export type PrMetadata = z.infer<typeof PrMetadataSchema>;
 export type ReviewAttemptRecord = z.infer<typeof ReviewAttemptRecordSchema>;
 export type TaskState = z.infer<typeof TaskStateSchema>;
 export type StateFile = z.infer<typeof StateFileSchema>;

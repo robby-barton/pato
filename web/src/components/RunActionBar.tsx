@@ -1,5 +1,15 @@
-import { GitMerge, Loader2, type LucideIcon, OctagonX, Play, RefreshCw, XIcon } from "lucide-react";
+import {
+  GitMerge,
+  GitPullRequest,
+  Loader2,
+  type LucideIcon,
+  OctagonX,
+  Play,
+  RefreshCw,
+  XIcon,
+} from "lucide-react";
 import { useState } from "react";
+import { FIELD_CLASSES } from "@/components/NewPlanDialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,11 +20,25 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { getAvailableRunActions, getErrorMessage } from "@/lib/actions-utils";
-import { abortRun, approveRun, mergeRun, syncRunAction } from "@/lib/api";
-import type { MergeRunResponse, SyncRunResponse, UiRunDetail } from "@/lib/types";
+import {
+  buildCreatePrRequest,
+  buildMergePrRequest,
+  getAvailableRunActions,
+  getErrorMessage,
+  PR_MERGE_METHODS,
+  resolveRunPr,
+} from "@/lib/actions-utils";
+import { abortRun, approveRun, createRunPr, mergeRun, mergeRunPr, syncRunAction } from "@/lib/api";
+import type {
+  CreateRunPrResponse,
+  MergeRunPrResponse,
+  MergeRunResponse,
+  PrMergeMethod,
+  SyncRunResponse,
+  UiRunDetail,
+} from "@/lib/types";
 
-type RunAction = "approve" | "sync" | "merge" | "abort";
+type RunAction = "approve" | "sync" | "merge" | "abort" | "createPr" | "mergePr";
 
 interface Feedback {
   variant: "success" | "error";
@@ -41,8 +65,45 @@ function mergeFeedback({ merge_commit, repos, warnings }: MergeRunResponse): Fee
   };
 }
 
+function createPrFeedback({ outcomes }: CreateRunPrResponse): Feedback {
+  const lines = outcomes.map(({ alias, status, url }) => `${alias}: ${status} ${url}`);
+  return { variant: "success", message: ["Pull request ready", ...lines].join("\n") };
+}
+
+function mergePrFeedback(res: MergeRunPrResponse): Feedback {
+  const title = res.reconciled
+    ? `PR #${res.pr.number} was already merged on GitHub — run reconciled`
+    : `PR #${res.pr.number} merged`;
+  return {
+    variant: "success",
+    message: [`${title} — commit ${res.merge_commit.slice(0, 7)}`, ...res.warnings].join("\n"),
+  };
+}
+
 function ActionIcon({ pending, icon: Icon }: { pending: boolean; icon: LucideIcon }) {
   return pending ? <Loader2 className="animate-spin" /> : <Icon />;
+}
+
+interface CheckboxFieldProps {
+  label: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}
+
+function CheckboxField({ label, checked, disabled, onChange }: CheckboxFieldProps) {
+  return (
+    <label className="flex items-center gap-2">
+      <input
+        type="checkbox"
+        className="size-4 accent-primary"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      {label}
+    </label>
+  );
 }
 
 interface ConfirmDialogProps {
@@ -106,8 +167,14 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
   const [abortOpen, setAbortOpen] = useState(false);
   const [squash, setSquash] = useState(false);
   const [resolve, setResolve] = useState(false);
+  const [createPrOpen, setCreatePrOpen] = useState(false);
+  const [draft, setDraft] = useState(false);
+  const [prTitle, setPrTitle] = useState("");
+  const [mergePrOpen, setMergePrOpen] = useState(false);
+  const [method, setMethod] = useState<PrMergeMethod>("squash");
+  const [deleteBranch, setDeleteBranch] = useState(true);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
-  const actions = getAvailableRunActions(detail.display_status);
+  const actions = getAvailableRunActions(detail.display_status, resolveRunPr(detail));
   const busy = inFlightAction !== null;
   const dialogError = feedback?.variant === "error" ? feedback.message : null;
 
@@ -146,6 +213,20 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
       return { variant: "success", message: ["Run aborted", ...res.warnings].join("\n") };
     });
 
+  const createPr = () =>
+    runAction("createPr", async () => {
+      const res = await createRunPr(detail.id, buildCreatePrRequest(draft, prTitle));
+      setCreatePrOpen(false);
+      return createPrFeedback(res);
+    });
+
+  const mergePr = () =>
+    runAction("mergePr", async () => {
+      const res = await mergeRunPr(detail.id, buildMergePrRequest(method, deleteBranch));
+      setMergePrOpen(false);
+      return mergePrFeedback(res);
+    });
+
   // Clears earlier feedback so that a dialog only ever shows its own errors.
   const openDialog = (setOpen: (open: boolean) => void) => {
     setFeedback(null);
@@ -171,6 +252,18 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
           <Button disabled={busy} onClick={() => openDialog(setMergeOpen)}>
             <ActionIcon pending={inFlightAction === "merge"} icon={GitMerge} />
             Merge
+          </Button>
+        )}
+        {actions.createPr && (
+          <Button variant="outline" disabled={busy} onClick={() => openDialog(setCreatePrOpen)}>
+            <ActionIcon pending={inFlightAction === "createPr"} icon={GitPullRequest} />
+            Create PR
+          </Button>
+        )}
+        {actions.mergePr && (
+          <Button disabled={busy} onClick={() => openDialog(setMergePrOpen)}>
+            <ActionIcon pending={inFlightAction === "mergePr"} icon={GitMerge} />
+            Merge PR
           </Button>
         )}
         {actions.abort && (
@@ -218,18 +311,77 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
               set: setResolve,
             },
           ].map(({ label, checked, set }) => (
-            <label key={label} className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                className="size-4 accent-primary"
-                checked={checked}
-                disabled={busy}
-                onChange={(event) => set(event.target.checked)}
-              />
-              {label}
-            </label>
+            <CheckboxField
+              key={label}
+              label={label}
+              checked={checked}
+              disabled={busy}
+              onChange={set}
+            />
           ))}
         </div>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={createPrOpen}
+        onOpenChange={setCreatePrOpen}
+        title={`Create PR for run ${detail.short_id}`}
+        description="Push the run's feature branch and open a pull request on GitHub."
+        confirmLabel="Create PR"
+        icon={GitPullRequest}
+        pending={inFlightAction === "createPr"}
+        error={dialogError}
+        onConfirm={createPr}
+      >
+        <CheckboxField
+          label="Open as draft (--draft)"
+          checked={draft}
+          disabled={busy}
+          onChange={setDraft}
+        />
+        <label className="block space-y-1">
+          <span>Title (optional)</span>
+          <input
+            type="text"
+            className={`${FIELD_CLASSES} h-8`}
+            placeholder="Leave blank to generate one"
+            value={prTitle}
+            disabled={busy}
+            onChange={(event) => setPrTitle(event.target.value)}
+          />
+        </label>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={mergePrOpen}
+        onOpenChange={setMergePrOpen}
+        title={`Merge PR for run ${detail.short_id}`}
+        description="Merge the run's pull request on GitHub and clean up its worktrees."
+        confirmLabel="Merge PR"
+        icon={GitMerge}
+        pending={inFlightAction === "mergePr"}
+        error={dialogError}
+        onConfirm={mergePr}
+      >
+        <label className="block space-y-1">
+          <span>Merge strategy</span>
+          <select
+            className={`${FIELD_CLASSES} h-8`}
+            value={method}
+            disabled={busy}
+            onChange={(event) => setMethod(event.target.value as PrMergeMethod)}
+          >
+            {PR_MERGE_METHODS.map(({ value, label }) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <CheckboxField
+          label="Delete remote branch (--delete-branch)"
+          checked={deleteBranch}
+          disabled={busy}
+          onChange={setDeleteBranch}
+        />
       </ConfirmDialog>
       <ConfirmDialog
         open={abortOpen}

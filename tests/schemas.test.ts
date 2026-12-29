@@ -546,3 +546,48 @@ describe("ReviewAttemptRecordSchema", () => {
     ]);
   });
 });
+
+describe("StateFileSchema PR metadata", () => {
+  const legacy = {
+    run_id: "run-1",
+    status: "completed",
+    pid: null,
+    started_at: "2026-01-01T00:00:00.000Z",
+    updated_at: "2026-01-01T00:00:00.000Z",
+    pr_url: "https://github.com/acme/api/pull/12",
+    tasks: {},
+  };
+  const pr = { url: "https://github.com/acme/api/pull/12", number: 12, state: "open" };
+
+  test("accepts legacy state without pr or prs", () => {
+    const parsed = StateFileSchema.parse(legacy);
+    expect(parsed.pr).toBeUndefined();
+    expect(parsed.prs).toBeUndefined();
+    expect(parsed.pr_url).toBe(legacy.pr_url);
+  });
+
+  test("accepts every PR state and a null pr", () => {
+    for (const state of ["open", "draft", "merged", "closed"]) {
+      const entry = { ...pr, state };
+      const parsed = StateFileSchema.parse({ ...legacy, pr: entry, prs: { api: entry } });
+      expect(parsed.pr).toEqual(entry as typeof parsed.pr);
+      expect(parsed.prs).toEqual({ api: entry } as typeof parsed.prs);
+    }
+    expect(StateFileSchema.parse({ ...legacy, pr: null }).pr).toBeNull();
+  });
+
+  test("rejects invalid PR entries", () => {
+    for (const invalid of [
+      { number: 0 },
+      { number: -1 },
+      { number: 1.5 },
+      { number: "12" },
+      { state: "OPEN" },
+      { url: "" },
+    ]) {
+      const entry = { ...pr, ...invalid };
+      expect(StateFileSchema.safeParse({ ...legacy, pr: entry }).success).toBe(false);
+      expect(StateFileSchema.safeParse({ ...legacy, prs: { api: entry } }).success).toBe(false);
+    }
+  });
+});

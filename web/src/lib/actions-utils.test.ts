@@ -1,17 +1,28 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildCreatePrRequest,
+  buildMergePrRequest,
   buildPlanRequest,
   buildPruneRequest,
   extractRecentRepoPaths,
   getAvailableRunActions,
   getErrorMessage,
   hasAvailableRunActions,
+  PR_MERGE_METHODS,
   type RunAvailableActions,
+  resolveRunPr,
   THINKING_LEVELS,
   validatePlanPrompt,
 } from "./actions-utils.ts";
 import { ApiError } from "./api.ts";
-import type { RepoTarget, ThinkingLevel, UiDisplayStatus } from "./types.ts";
+import type {
+  PrMergeMethod,
+  PrMetadata,
+  PrState,
+  RepoTarget,
+  ThinkingLevel,
+  UiDisplayStatus,
+} from "./types.ts";
 
 const repoAt = (path: string): RepoTarget => ({
   path,
@@ -24,7 +35,15 @@ const flags = (
   sync: boolean,
   merge: boolean,
   abort: boolean,
-): RunAvailableActions => ({ approve, sync, merge, abort });
+  createPr = false,
+  mergePr = false,
+): RunAvailableActions => ({ approve, sync, merge, abort, createPr, mergePr });
+
+const prAt = (number: number, state: PrState = "open"): PrMetadata => ({
+  url: `https://github.com/acme/app/pull/${number}`,
+  number,
+  state,
+});
 
 // A `Record` makes the typecheck fail when a new status is not covered here.
 const EXPECTED: Record<UiDisplayStatus, RunAvailableActions> = {
@@ -32,7 +51,7 @@ const EXPECTED: Record<UiDisplayStatus, RunAvailableActions> = {
   planning_failed: flags(false, false, false, false),
   awaiting_approval: flags(true, false, false, true),
   running: flags(false, false, false, true),
-  completed: flags(false, true, true, false),
+  completed: flags(false, true, true, false, true, false),
   partial_failure: flags(false, true, false, true),
   aborted: flags(false, false, false, false),
   merged: flags(false, false, false, false),
@@ -48,6 +67,71 @@ describe("actions-utils", () => {
     }
   });
 
+  test("getAvailableRunActions offers mergePr instead of createPr for an open or draft PR", () => {
+    for (const state of ["open", "draft"] as const) {
+      expect(getAvailableRunActions("completed", prAt(12, state))).toEqual(
+        flags(false, true, true, false, false, true),
+      );
+    }
+    for (const pr of [null, undefined, prAt(12, "closed"), prAt(12, "merged")]) {
+      expect(getAvailableRunActions("completed", pr)).toEqual(EXPECTED.completed);
+    }
+  });
+
+  test("getAvailableRunActions ignores the PR for runs that are not completed", () => {
+    for (const [status, expected] of Object.entries(EXPECTED)) {
+      if (status === "completed") continue;
+      for (const state of ["open", "draft", "merged"] as const) {
+        expect(getAvailableRunActions(status as UiDisplayStatus, prAt(12, state))).toEqual(
+          expected,
+        );
+      }
+    }
+  });
+
+  test("resolveRunPr prefers the run's PR, then the stored state, then the default repo", () => {
+    const state = { pr: prAt(2), prs: { default: prAt(4) } };
+    expect(resolveRunPr({ pr: prAt(1), prs: { default: prAt(3) }, state })).toEqual(prAt(1));
+    expect(resolveRunPr({ prs: { default: prAt(3) }, state })).toEqual(prAt(2));
+    expect(resolveRunPr({ prs: { web: prAt(5), default: prAt(3) } })).toEqual(prAt(3));
+    expect(resolveRunPr({ pr: null, state: { prs: { default: prAt(4) } } })).toEqual(prAt(4));
+    expect(resolveRunPr({ pr: null, state: {} })).toBeNull();
+    expect(resolveRunPr({})).toBeNull();
+  });
+
+  test("PR_MERGE_METHODS lists every merge method with its label, squash first", () => {
+    expect(PR_MERGE_METHODS.map(({ value, label }) => [value, label])).toEqual([
+      ["squash", "Squash"],
+      ["merge", "Merge commit"],
+      ["rebase", "Rebase"],
+    ] satisfies [PrMergeMethod, string][]);
+  });
+
+  test("buildCreatePrRequest trims the title, omits it when blank, and keeps draft", () => {
+    expect(buildCreatePrRequest(true, "  Add search \n")).toStrictEqual({
+      draft: true,
+      title: "Add search",
+    });
+    expect(buildCreatePrRequest(false, "Fix login")).toStrictEqual({
+      draft: false,
+      title: "Fix login",
+    });
+    for (const blank of ["", "   ", "\n\t "]) {
+      expect(buildCreatePrRequest(true, blank)).toStrictEqual({ draft: true });
+    }
+  });
+
+  test("buildMergePrRequest returns the method and the delete-branch choice", () => {
+    expect(buildMergePrRequest("rebase", false)).toStrictEqual({
+      method: "rebase",
+      deleteBranch: false,
+    });
+    expect(buildMergePrRequest("merge", true)).toStrictEqual({
+      method: "merge",
+      deleteBranch: true,
+    });
+  });
+
   test("hasAvailableRunActions is true when any single action is enabled", () => {
     expect(hasAvailableRunActions(flags(false, false, false, false))).toBe(false);
     for (const actions of [
@@ -55,6 +139,8 @@ describe("actions-utils", () => {
       flags(false, true, false, false),
       flags(false, false, true, false),
       flags(false, false, false, true),
+      flags(false, false, false, false, true, false),
+      flags(false, false, false, false, false, true),
     ]) {
       expect(hasAvailableRunActions(actions)).toBe(true);
     }

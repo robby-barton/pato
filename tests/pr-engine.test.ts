@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { CommandResult } from "../src/engine/git.ts";
@@ -10,6 +18,8 @@ import {
   buildPrTitle,
   defaultPrCommandRunner,
   executePr,
+  executePrMerge,
+  extractPrNumberFromUrl,
   extractPrUrlFromOutput,
   extractRunGoal,
   GH_NOT_FOUND_EXIT_CODE,
@@ -18,6 +28,7 @@ import {
   type PrTarget,
   type PrTasksFile,
   parseGitHubRepoSlug,
+  resolveStoredPrMetadata,
   runPrPreflight,
 } from "../src/engine/pr.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
@@ -2415,4 +2426,376 @@ describe("credentials in remote URLs and command output are never echoed", () =>
     expect(outcome.error).toContain("https://***@github.com/acme/api.git");
     expect(outcome.error).not.toContain(secret);
   });
+});
+
+// ============================================================================
+// Structured PR metadata
+// ============================================================================
+
+describe("stored PR metadata", () => {
+  test("extractPrNumberFromUrl only accepts pull request URLs", () => {
+    expect(extractPrNumberFromUrl("https://github.com/acme/api/pull/42")).toBe(42);
+    expect(extractPrNumberFromUrl("https://github.com/acme/api/pull/7/files")).toBe(7);
+    expect(extractPrNumberFromUrl("https://github.com/acme/api/issues/42")).toBeNull();
+    expect(extractPrNumberFromUrl("https://github.com/acme/api/pull/0")).toBeNull();
+  });
+
+  test("derives legacy URLs and prefers structured entries over them", () => {
+    const legacy = resolveStoredPrMetadata({ pr_url: "https://github.com/acme/api/pull/3" });
+    expect(legacy).toEqual({
+      pr: { url: "https://github.com/acme/api/pull/3", number: 3, state: "open" },
+      prs: {},
+    });
+
+    const draft = { url: "https://github.com/acme/api/pull/4", number: 4, state: "draft" as const };
+    const mixed = resolveStoredPrMetadata({
+      pr_urls: { api: draft.url, web: "https://github.com/acme/web/pull/5" },
+      prs: { api: draft },
+    });
+    expect(mixed.prs).toEqual({
+      api: draft,
+      web: { url: "https://github.com/acme/web/pull/5", number: 5, state: "open" },
+    });
+  });
+
+  test.each([
+    [true, "draft"],
+    [false, "open"],
+  ] as const)("executePr with draft=%p records state %s", async (draft, expected) => {
+    const root = createTempDir("pato-pr-meta-");
+    const state = makeState();
+    const statePath = setupStatePath(root, state);
+
+    const result = await executePr({
+      runId: "run-1",
+      state,
+      statePath,
+      targets: makeTargets(root),
+      draft,
+      runner: createMockRunner().runner,
+    });
+
+    const metadata = {
+      url: "https://github.com/acme/default/pull/1",
+      number: 1,
+      state: expected,
+    };
+    expect(result.pr).toEqual(metadata);
+    expect(result.prs).toEqual({ default: metadata });
+    expect(readStateFile(statePath).pr).toEqual(metadata);
+    expect(readStateFile(statePath).prs).toEqual({ default: metadata });
+  });
+
+  test("executePr keeps the recorded state when reusing a PR", async () => {
+    const root = createTempDir("pato-pr-meta-reuse-");
+    const draft = { url: "https://github.com/acme/api/pull/6", number: 6, state: "draft" as const };
+    const state = makeState({ pr_url: draft.url, pr_urls: { default: draft.url }, pr: draft });
+    const statePath = setupStatePath(root, state);
+
+    const result = await executePr({
+      runId: "run-1",
+      state,
+      statePath,
+      targets: makeTargets(root),
+      runner: createMockRunner().runner,
+    });
+
+    expect(result.pr).toEqual(draft);
+    expect(readStateFile(statePath).prs).toEqual({ default: draft });
+  });
+});
+
+// ============================================================================
+// executePrMerge
+// ============================================================================
+
+const MERGE_SHA = "a".repeat(40);
+const PARENT_SHA = "b".repeat(40);
+const OLD_BASE_SHA = "c".repeat(40);
+const PR_URL = "https://github.com/acme/default/pull/31";
+
+/** A mock GitHub holding one PR that `gh pr merge` flips to MERGED. */
+function createMergeRunner(initial: "OPEN" | "MERGED" | "CLOSED" | null = "OPEN") {
+  let prState = initial;
+  return createMockRunner({
+    git: (args) => {
+      if (args[0] !== "rev-parse") {
+        return undefined;
+      }
+      const rev = args.at(-1)!;
+      if (rev.startsWith("FETCH_HEAD")) {
+        return ok(OLD_BASE_SHA);
+      }
+      return ok(rev.includes("^1") ? PARENT_SHA : MERGE_SHA);
+    },
+    gh: (args) => {
+      if (args[0] !== "pr") {
+        return undefined;
+      }
+      if (args[1] === "merge") {
+        prState = "MERGED";
+        return ok("");
+      }
+      if (prState === null) {
+        return fail('no pull requests found for branch "feat/x"');
+      }
+      return ok(
+        JSON.stringify({
+          number: 31,
+          url: PR_URL,
+          state: prState,
+          mergeCommit: prState === "MERGED" ? { oid: MERGE_SHA } : null,
+        }),
+      );
+    },
+  });
+}
+
+async function mergeWithMock(
+  mock: ReturnType<typeof createMockRunner>,
+  stateOverrides: Partial<StateFileInput> = {},
+  options: { method?: "squash" | "merge" | "rebase"; deleteBranch?: boolean } = {},
+) {
+  const root = createTempDir("pato-pr-merge-");
+  const state = makeState(stateOverrides);
+  const statePath = setupStatePath(root, state);
+  const cleaned: string[] = [];
+  const promise = executePrMerge({
+    runId: "run-1",
+    state,
+    statePath,
+    targets: makeTargets(root),
+    runner: mock.runner,
+    cleanupWorktrees: async (repoRoot) => {
+      cleaned.push(repoRoot);
+    },
+    now: () => "2030-02-03T04:05:06.000Z",
+    ...options,
+  });
+  return { root, statePath, cleaned, promise };
+}
+
+describe("executePrMerge", () => {
+  test.each([
+    ["squash", true, PARENT_SHA],
+    ["merge", false, PARENT_SHA],
+    ["rebase", true, OLD_BASE_SHA],
+  ] as const)("--%s with deleteBranch=%p", async (method, deleteBranch, mergeBase) => {
+    const mock = createMergeRunner();
+    const run = await mergeWithMock(mock, { pr_url: PR_URL }, { method, deleteBranch });
+    const result = await run.promise;
+
+    expect(mock.ghCalls("merge")[0]!.args).toEqual([
+      "pr",
+      "merge",
+      "31",
+      "--repo",
+      "github.com/acme/default",
+      `--${method}`,
+      ...(deleteBranch ? ["--delete-branch"] : []),
+    ]);
+    expect(mock.calls.some((c) => c.tool === "git" && c.args[0] === "branch")).toBe(deleteBranch);
+    expect(result).toMatchObject({ mergeCommit: MERGE_SHA, mergeBase, reconciled: false });
+    const saved = readStateFile(run.statePath);
+    expect(saved.status).toBe("completed");
+    expect(saved.merged_at).toBe("2030-02-03T04:05:06.000Z");
+    expect(saved.merge_commit).toBe(MERGE_SHA);
+    expect(saved.merge_base).toBe(mergeBase);
+    expect(saved.pr).toEqual({ url: PR_URL, number: 31, state: "merged" });
+    expect(saved.prs).toEqual({ default: saved.pr! });
+    expect(saved.pr_urls).toEqual({ default: PR_URL });
+    expect(saved.merge_commits).toBeUndefined();
+  });
+
+  test("defaults to squash and looks up an unrecorded PR by branch", async () => {
+    const mock = createMergeRunner();
+    const run = await mergeWithMock(mock);
+    await run.promise;
+
+    expect(mock.ghCalls("view")[0]!.args).toEqual([
+      "pr",
+      "view",
+      "feat/x",
+      "--repo",
+      "github.com/acme/default",
+      "--json",
+      "number,url,state,mergeCommit",
+    ]);
+    expect(mock.ghCalls("merge")[0]!.args).toContain("--squash");
+    expect(mock.ghCalls("merge")[0]!.args).toContain("--delete-branch");
+    expect(readStateFile(run.statePath).pr_url).toBe(PR_URL);
+  });
+
+  test("reconciles an externally merged PR without calling gh pr merge", async () => {
+    const mock = createMergeRunner("MERGED");
+    const run = await mergeWithMock(mock, { pr_url: PR_URL }, { method: "rebase" });
+    const result = await run.promise;
+
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+    expect(result).toMatchObject({ reconciled: true, mergeBase: PARENT_SHA });
+    expect(run.cleaned).toEqual([join(run.root, "default")]);
+    const saved = readStateFile(run.statePath);
+    expect(saved.merge_commit).toBe(MERGE_SHA);
+    expect(saved.merged_at).toBe("2030-02-03T04:05:06.000Z");
+    expect(saved.pr?.state).toBe("merged");
+  });
+
+  test.each([
+    [null, "no pull request found"],
+    ["CLOSED", "is closed"],
+  ] as const)("fails without writing state when the PR is %p", async (prState, message) => {
+    const mock = createMergeRunner(prState);
+    const run = await mergeWithMock(mock);
+    const error = await captureRejection(run.promise);
+
+    expect(error.message).toContain(message);
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+    expect(readStateFile(run.statePath).merged_at).toBeNull();
+  });
+
+  test("does not record a merge that gh pr merge failed to make", async () => {
+    const mock = createMockRunner({
+      gh: (args) => {
+        if (args[1] === "merge") {
+          return fail("Pull request is not mergeable");
+        }
+        return args[1] === "view"
+          ? ok(JSON.stringify({ number: 31, url: PR_URL, state: "OPEN", mergeCommit: null }))
+          : undefined;
+      },
+    });
+    const run = await mergeWithMock(mock);
+    const error = await captureRejection(run.promise);
+
+    expect(error.message).toContain("Pull request is not mergeable");
+    expect(run.cleaned).toEqual([]);
+    expect(readStateFile(run.statePath).merged_at).toBeNull();
+  });
+
+  test.each([
+    [{ status: "running" as const }, 'status is "running"'],
+    [{ merged_at: "2026-01-02T00:00:00.000Z" }, "already merged"],
+  ])("rejects state %p before running any command", async (overrides, message) => {
+    const mock = createMergeRunner();
+    const run = await mergeWithMock(mock, overrides);
+    const error = await captureRejection(run.promise);
+
+    expect(error).toBeInstanceOf(PrPreflightError);
+    expect(error.message).toContain(message);
+    expect(mock.calls).toHaveLength(0);
+  });
+});
+
+describe("executePrMerge with real git", () => {
+  async function git(cwd: string, ...args: string[]): Promise<string> {
+    const res = await runGit(args, cwd);
+    if (res.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+    }
+    return res.stdout.trim();
+  }
+
+  async function commitFile(cwd: string, name: string): Promise<void> {
+    writeFileSync(join(cwd, name), `${name}\n`, "utf-8");
+    await git(cwd, "add", "-A");
+    await git(cwd, "commit", "-m", name);
+  }
+
+  async function configure(cwd: string): Promise<void> {
+    await git(cwd, "config", "user.email", "pato-test@example.com");
+    await git(cwd, "config", "user.name", "Pato Test");
+  }
+
+  test.each(["squash", "merge", "rebase"] as const)(
+    "%s: records a diffable range, removes the task worktree and local branch",
+    async (method) => {
+      const root = createTempDir("pato-pr-merge-real-");
+      const remote = join(root, "remote.git");
+      const repo = join(root, "repo");
+      const github = join(root, "github");
+      await git(root, "init", "--bare", "-b", "main", remote);
+      await git(root, "clone", remote, repo);
+      await configure(repo);
+      await git(repo, "checkout", "-b", "main");
+      await commitFile(repo, "base.txt");
+      await git(repo, "push", "origin", "main");
+      await git(repo, "checkout", "-b", "feat/x");
+      await commitFile(repo, "one.txt");
+      await commitFile(repo, "two.txt");
+      await git(repo, "push", "origin", "feat/x");
+      await git(repo, "checkout", "main");
+      const worktree = join(root, "run-1-t1");
+      await git(repo, "worktree", "add", "-b", "pato/run-1/t1", worktree, "feat/x");
+      // Stands in for GitHub: merges happen in a separate clone of the remote.
+      await git(root, "clone", remote, github);
+      await configure(github);
+
+      let mergedSha: string | null = null;
+      const mergeOnGithub = async () => {
+        if (method === "squash") {
+          await git(github, "merge", "--squash", "origin/feat/x");
+          await git(github, "commit", "-m", "squashed");
+        } else if (method === "merge") {
+          await git(github, "merge", "--no-ff", "origin/feat/x", "-m", "merged");
+        } else {
+          await git(github, "cherry-pick", "origin/main..origin/feat/x");
+        }
+        await git(github, "push", "origin", "main");
+        mergedSha = await getHeadSha(github);
+      };
+      const runner: PrCommandRunner = {
+        runGit: (args, cwd) =>
+          args[0] === "remote" && args[1] === "get-url"
+            ? Promise.resolve(ok("https://github.com/acme/repo.git\n"))
+            : defaultPrCommandRunner.runGit(args, cwd),
+        async runGh(args) {
+          if (args[0] === "auth") {
+            return ok();
+          }
+          if (args[1] === "merge") {
+            await mergeOnGithub();
+            return ok();
+          }
+          return ok(
+            JSON.stringify({
+              number: 31,
+              url: PR_URL,
+              state: mergedSha === null ? "OPEN" : "MERGED",
+              mergeCommit: mergedSha === null ? null : { oid: mergedSha },
+            }),
+          );
+        },
+      };
+      const state = makeState({
+        repos: { default: { path: repo, base_branch: "main", feature_branch: "feat/x" } },
+        tasks: { t1: taskState({ worktree }) },
+      });
+      const statePath = setupStatePath(root, state);
+
+      const result = await executePrMerge({
+        runId: "run-1",
+        state,
+        statePath,
+        targets: [{ alias: "default", repo: state.repos!.default! }],
+        method,
+        runner,
+      });
+
+      expect(result.warnings).toEqual([]);
+      const saved = readStateFile(statePath);
+      expect(saved.merge_commit).toBe(mergedSha!);
+      expect(saved.merge_commits).toEqual({ default: saved.merge_commit! });
+      expect(saved.merge_bases).toEqual({ default: saved.merge_base! });
+      const changed = await git(
+        repo,
+        "diff",
+        "--name-only",
+        `${saved.merge_base}..${saved.merge_commit}`,
+      );
+      expect(changed.split("\n")).toEqual(["one.txt", "two.txt"]);
+      expect(saved.tasks.t1!.worktree).toBeNull();
+      expect(existsSync(worktree)).toBe(false);
+      expect(await git(repo, "branch", "--format=%(refname:short)")).toBe("main");
+    },
+  );
 });

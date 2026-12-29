@@ -15,6 +15,7 @@ import { join, relative } from "node:path";
 import type { MergeRunResult } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import type { RunPlannerOptions } from "../src/engine/planner.ts";
+import type { ExecutePrResult } from "../src/engine/pr.ts";
 import { formatShortIds } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import { type StateFileInput, StateFileSchema, type TasksFile } from "../src/schemas.ts";
@@ -77,6 +78,8 @@ function forbiddenHandlers(calls: string[]): UiActionHandlers {
     abort: forbid("abort"),
     prune: forbid("prune"),
     plan: forbid("plan"),
+    createPr: forbid("createPr"),
+    mergePr: forbid("mergePr"),
   };
 }
 
@@ -94,6 +97,8 @@ const RUN_ACTIONS = {
   sync: (d: UiActionDispatcher, id: string) => d.sync(id, "{}"),
   merge: (d: UiActionDispatcher, id: string) => d.merge(id, "{}"),
   abort: (d: UiActionDispatcher, id: string) => d.abort(id),
+  createPr: (d: UiActionDispatcher, id: string) => d.createPr(id, "{}"),
+  mergePr: (d: UiActionDispatcher, id: string) => d.mergePr(id, "{}"),
 };
 
 const EMPTY_MERGE: MergeRunResult = {
@@ -184,6 +189,11 @@ describe("run ID and status validation", () => {
     ["merge", "a partially failed run", { status: "partial_failure" }],
     ["merge", "a merged run", { merge_commit: "abc1234" }],
     ["merge", "per-repo merge commits", { merge_commits: { api: "abc1234" } }],
+    ["createPr", "a partially failed run", { status: "partial_failure" }],
+    ["createPr", "a merged run", { merged_at: "2026-03-02T00:00:00.000Z" }],
+    ["createPr", "per-repo merge commits", { merge_commits: { api: "abc1234" } }],
+    ["mergePr", "a running run", { status: "running" }],
+    ["mergePr", "a merged run", { merge_commit: "abc1234" }],
     ["abort", "a completed run", { status: "completed" }],
     ["abort", "an aborted run", { status: "aborted" }],
   ];
@@ -350,6 +360,17 @@ describe("request bodies", () => {
     ["prune", '{"keep":-1}'],
     ["prune", '{"keep":1.5}'],
     ["prune", '{"dry_run":true}'],
+    ["createPr", "not json"],
+    ["createPr", '{"draft":"yes"}'],
+    ["createPr", '{"title":"  "}'],
+    ["createPr", '{"remote":""}'],
+    ["createPr", '{"body":"text"}'],
+    ["createPr", '{"base":"main"}'],
+    ["createPr", '{"dryRun":true}'],
+    ["mergePr", '{"method":"octopus"}'],
+    ["mergePr", '{"deleteBranch":"no"}'],
+    ["mergePr", '{"remote":" "}'],
+    ["mergePr", '{"squash":true}'],
   ] as const)("%s rejects %s with 400", async (action, body) => {
     const runsRoot = tempDir();
     writeRun(runsRoot);
@@ -628,5 +649,193 @@ describe("plan", () => {
     expect(readStateFile(statePath)).toMatchObject({ status: "aborted", pid: null });
     expect(readStateFile(statePath).planning_error).toBeNull();
     expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+});
+
+describe("pull requests", () => {
+  const API_URL = "https://github.com/acme/api/pull/12";
+  const WEB_URL = "https://github.com/acme/web/pull/34";
+  const prs = {
+    api: { url: API_URL, number: 12, state: "draft" as const },
+    web: { url: WEB_URL, number: 34, state: "open" as const },
+  };
+  const outcome = (alias: string, url: string | null) => ({
+    alias,
+    status: url === null ? ("failed" as const) : ("created" as const),
+    url,
+    pushed: url !== null,
+    error: null,
+    crossLinked: url !== null,
+    crossLinkError: null,
+  });
+  const created: ExecutePrResult = {
+    dryRun: false,
+    plans: [],
+    outcomes: [outcome("api", API_URL)],
+    prUrls: { api: API_URL, web: WEB_URL },
+    prUrl: API_URL,
+    prCreatedAt: "2026-03-03T00:00:00.000Z",
+    pr: prs.api,
+    prs,
+    hadFailures: false,
+  };
+
+  test("createPr forwards trimmed options and returns the PR metadata", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const received: unknown[] = [];
+    const dispatcher = dispatch(runsRoot, {
+      createPr: async (options) => {
+        received.push(options);
+        return created;
+      },
+    });
+
+    const response = await dispatcher.createPr(
+      RUN_ID,
+      '{"draft":true,"title":"  My title ","remote":" upstream "}',
+    );
+
+    expect(received).toEqual([
+      expect.objectContaining({
+        runId: RUN_ID,
+        runsDir: runsRoot,
+        draft: true,
+        title: "My title",
+        remote: "upstream",
+      }),
+    ]);
+    expect(response).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        run_id: RUN_ID,
+        pr: prs.api,
+        prs,
+        pr_url: API_URL,
+        pr_urls: { api: API_URL, web: WEB_URL },
+        pr_created_at: "2026-03-03T00:00:00.000Z",
+        outcomes: [
+          { alias: "api", status: "created", url: API_URL, pushed: true, cross_linked: true },
+        ],
+      },
+    });
+  });
+
+  test("createPr reports partial failures with every repo's result and unlocks", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const dispatcher = dispatch(runsRoot, {
+      createPr: async () => ({
+        ...created,
+        hadFailures: true,
+        outcomes: [
+          outcome("api", API_URL),
+          { ...outcome("web", null), error: "git push failed" },
+          { ...outcome("docs", WEB_URL), crossLinkError: "gh pr edit failed" },
+        ],
+      }),
+    });
+
+    const err = await apiError(dispatcher.createPr(RUN_ID, "{}"));
+
+    expect([err.status, err.code]).toEqual([409, "ACTION_FAILED"]);
+    expect(err.message).toBe(
+      `Pull request creation failed for run "${RUN_ID}": api: ${API_URL}; web: git push failed; docs: ${WEB_URL} - gh pr edit failed`,
+    );
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test("mergePr forwards options and returns the merge metadata", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const received: unknown[] = [];
+    const merged = {
+      api: { ...prs.api, state: "merged" as const },
+      web: { ...prs.web, state: "merged" as const },
+    };
+    const dispatcher = dispatch(runsRoot, {
+      mergePr: async (options) => {
+        received.push(options);
+        return {
+          runId: RUN_ID,
+          method: "rebase",
+          mergedAt: "2026-03-04T00:00:00.000Z",
+          mergeCommit: "aaa1111",
+          mergeBase: "bbb2222",
+          mergeCommits: { api: "aaa1111", web: "ccc3333" },
+          mergeBases: { api: "bbb2222", web: "ddd4444" },
+          pr: merged.api,
+          prs: merged,
+          outcomes: [],
+          reconciled: true,
+          cleanedWorktrees: 5,
+          warnings: ["branch kept"],
+        };
+      },
+    });
+
+    const response = await dispatcher.mergePr(
+      RUN_ID,
+      '{"method":"rebase","deleteBranch":false,"remote":"upstream"}',
+    );
+
+    expect(received).toEqual([
+      expect.objectContaining({
+        runId: RUN_ID,
+        method: "rebase",
+        deleteBranch: false,
+        remote: "upstream",
+      }),
+    ]);
+    expect(response).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        run_id: RUN_ID,
+        pr: merged.api,
+        prs: merged,
+        pr_url: API_URL,
+        pr_urls: { api: API_URL, web: WEB_URL },
+        merged_at: "2026-03-04T00:00:00.000Z",
+        merge_commit: "aaa1111",
+        merge_commits: { api: "aaa1111", web: "ccc3333" },
+        merge_base: "bbb2222",
+        merge_bases: { api: "bbb2222", web: "ddd4444" },
+        method: "rebase",
+        reconciled: true,
+        cleaned_worktrees: 5,
+        warnings: ["branch kept"],
+      },
+    });
+  });
+
+  test("an in-flight PR action blocks other mutations until it fails", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const engine = Promise.withResolvers<ExecutePrResult>();
+    const dispatcher = dispatch(runsRoot, { createPr: () => engine.promise });
+
+    const first = apiError(dispatcher.createPr(RUN_ID, "{}"));
+    for (const action of ["createPr", "mergePr", "merge"] as const) {
+      expect((await apiError(dispatcher[action](RUN_ID, "{}"))).code).toBe("CONFLICT");
+    }
+    engine.reject(new Error("gh exploded"));
+
+    expect(await first).toMatchObject({ code: "ACTION_FAILED", message: "gh exploded" });
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test("the default handlers run the PR engine's pre-flight checks", async () => {
+    const { runsRoot } = await initMergeableRun();
+    const dispatcher = dispatch(runsRoot);
+
+    const create = await apiError(dispatcher.createPr(RUN_ID, '{"remote":"upstream"}'));
+    expect(create.code).toBe("ACTION_FAILED");
+    expect(create.message).toContain('git remote "upstream" is not configured');
+
+    const merge = await apiError(dispatcher.mergePr(RUN_ID, '{"remote":"upstream"}'));
+    expect(merge.code).toBe("ACTION_FAILED");
+    expect(merge.message).toContain('git remote "upstream" is not a GitHub remote');
   });
 });

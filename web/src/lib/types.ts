@@ -20,6 +20,14 @@ export type FilterableLogRole =
 export type LogRole = FilterableLogRole | "other";
 export type LogFormat = "jsonl" | "text";
 export type ModelStatus = "detected" | "no_model_response" | "not_applicable";
+export type PrState = "open" | "draft" | "merged" | "closed";
+export type PrMergeMethod = "squash" | "merge" | "rebase";
+
+export interface PrMetadata {
+  url: string;
+  number: number;
+  state: PrState;
+}
 
 export interface RepoTarget {
   path: string;
@@ -45,6 +53,8 @@ export interface UiRunSummary {
   started_at: string;
   updated_at: string;
   merged_at: string | null;
+  pr?: PrMetadata | null;
+  prs?: Record<string, PrMetadata>;
 }
 
 export interface ReviewAttemptRecord {
@@ -105,6 +115,8 @@ export interface StateFile {
   pr_url?: string | null;
   pr_urls?: Record<string, string>;
   pr_created_at?: string | null;
+  pr?: PrMetadata | null;
+  prs?: Record<string, PrMetadata>;
   tasks: Record<string, TaskState>;
 }
 
@@ -138,6 +150,8 @@ export interface UiRunDetail {
   short_id: string;
   goal: string;
   display_status: UiDisplayStatus;
+  pr?: PrMetadata | null;
+  prs?: Record<string, PrMetadata>;
   state: StateFile;
   tasks_file: UiTasksFile | null;
 }
@@ -295,6 +309,59 @@ export interface MergeRunResponse {
   merge_bases?: Record<string, string>;
   squash: boolean;
   repos: MergeRunRepoResult[];
+  warnings: string[];
+}
+
+export interface CreateRunPrRequest {
+  draft?: boolean;
+  title?: string;
+  remote?: string;
+}
+
+export interface CreateRunPrOutcome {
+  alias: string;
+  status: "created" | "reused" | "failed";
+  url: string | null;
+  pushed: boolean;
+  error: string | null;
+  crossLinked: boolean;
+  crossLinkError: string | null;
+}
+
+export interface CreateRunPrResponse {
+  ok: true;
+  run_id: string;
+  pr: PrMetadata | null;
+  prs: Record<string, PrMetadata>;
+  pr_url: string | null;
+  pr_urls: Record<string, string>;
+  pr_created_at: string | null;
+  outcomes: CreateRunPrOutcome[];
+}
+
+export interface MergeRunPrRequest {
+  method?: PrMergeMethod;
+  deleteBranch?: boolean;
+  remote?: string;
+}
+
+export interface MergeRunPrResponse {
+  ok: true;
+  run_id: string;
+  pr: PrMetadata;
+  prs: Record<string, PrMetadata>;
+  pr_url: string;
+  pr_urls: Record<string, string>;
+  merged_at: string;
+  merge_commit: string;
+  merge_commits: Record<string, string>;
+  /** Null when the merge commit could not be fetched. */
+  merge_base: string | null;
+  merge_bases: Record<string, string>;
+  method: PrMergeMethod;
+  /** True when every PR was already merged on GitHub. */
+  reconciled: boolean;
+  cleaned_worktrees: number;
   warnings: string[];
 }
 

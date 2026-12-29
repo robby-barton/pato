@@ -254,16 +254,28 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
   {
     name: "pr",
     group: "Integration",
-    summary: "Push feature branches and open GitHub pull requests",
-    usage: "pato pr <run-id> [options]",
-    description: "Push the feature branches of a completed run and open pull requests via gh.",
+    summary: "Push feature branches and open or merge GitHub pull requests",
+    usage: "pato pr <run-id> [options]\n       pato pr merge <run-id> [options]",
+    description:
+      "Push the feature branches of a completed run and open pull requests via gh.\n" +
+      '"pato pr merge" merges them (or records ones already merged on GitHub), cleans up\n' +
+      "the run's worktrees, and marks the run merged.",
     options: [
-      { flag: "--draft", description: "Open draft pull requests" },
-      { flag: "--title", args: "<title>", description: "Override the pull request title" },
-      { flag: "--remote", args: "<name>", description: "Git remote to push to", default: "origin" },
-      { flag: "--dry-run", description: "Print the planned pushes and PRs without pushing" },
+      { flag: "--draft", description: "Open draft pull requests (not for pr merge)" },
+      { flag: "--title", args: "<title>", description: "Override the PR title (not for pr merge)" },
+      { flag: "--remote", args: "<name>", description: "GitHub git remote", default: "origin" },
+      { flag: "--dry-run", description: "Print planned pushes and PRs only (not for pr merge)" },
+      { flag: "--squash", description: "pr merge: squash and merge (the default method)" },
+      { flag: "--merge", description: "pr merge: create a merge commit" },
+      { flag: "--rebase", description: "pr merge: rebase and merge" },
+      { flag: "--delete-branch", description: "pr merge: delete the feature branch (default)" },
+      { flag: "--no-delete-branch", description: "pr merge: keep the feature branch" },
     ],
-    examples: ["pato pr 7ee25a7 --dry-run", 'pato pr 7ee25a7 --draft --title "Add OAuth login"'],
+    examples: [
+      "pato pr 7ee25a7 --dry-run",
+      'pato pr 7ee25a7 --draft --title "Add OAuth login"',
+      "pato pr merge 7ee25a7 --rebase --no-delete-branch",
+    ],
   },
   {
     name: "abort",
