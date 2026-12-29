@@ -92,6 +92,31 @@ describe("RunCard", () => {
   });
 });
 
+describe("pull request badges", () => {
+  const url = "https://github.com/acme/api/pull/78";
+  const run: UiRunSummary = { ...RUN, pr: { url, number: 78, state: "draft" } };
+
+  test("keeps the card a single link while showing the PR", () => {
+    const html = renderToStaticMarkup(createElement(RunCard, { run }));
+    expect(html.match(/<a |<button/g)).toHaveLength(1);
+    expect(html).toContain(">PR #78<");
+    expect(html).toContain(">Draft<");
+    expect(html).not.toContain(url);
+  });
+
+  test("links the PR once, from the table row", () => {
+    const html = renderToStaticMarkup(
+      createElement(RunsList, { runs: [run], onPruned: () => {}, onPlanCreated: () => {} }),
+    );
+    expect(html.split(`href="${url}" target="_blank" rel="noopener noreferrer"`)).toHaveLength(2);
+    expect(html.indexOf(`href="${url}"`)).toBeGreaterThan(html.indexOf("<table"));
+  });
+
+  test("shows no PR badge for a run without one", () => {
+    expect(listHtml).not.toContain("PR #");
+  });
+});
+
 describe("responsive runs layout", () => {
   test("shows a single-column card list below lg", () => {
     expectElement(listHtml, ["flex", "flex-col", "gap-2.5", "lg:hidden"]);

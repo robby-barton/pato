@@ -98,6 +98,56 @@ describe("RunHeader responsive markup", () => {
   });
 });
 
+describe("RunHeader pull request controls", () => {
+  function render(overrides: Partial<UiRunDetail>): string {
+    const props = { detail: { ...detail, ...overrides }, logs: [], onRefresh: () => {} };
+    return renderToStaticMarkup(createElement(RunHeader, props));
+  }
+
+  function buttonLabels(html: string): string[] {
+    return [...html.matchAll(/<button[^>]*>(?:<svg.*?<\/svg>)?([^<]*)<\/button>/g)].map(
+      (match) => match[1]!,
+    );
+  }
+
+  /** The external link and its visible text, if the header has one. */
+  function prLink(html: string) {
+    const [, attributes, content] = /<a ([^>]*)>(.*?)<\/a>/.exec(html) ?? [];
+    const text = content?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+    return attributes === undefined ? null : { attributes, text: text?.trim() };
+  }
+
+  function expectPrLink(html: string, url: string, text: string) {
+    const link = prLink(html);
+    expect(link?.attributes).toContain(`href="${url}" target="_blank" rel="noopener noreferrer"`);
+    expect(link?.text).toBe(text);
+  }
+
+  test("offers Create PR alongside Merge for a completed run without a PR", () => {
+    const html = render({ display_status: "completed" });
+    expect(buttonLabels(html)).toEqual(["Sync", "Merge", "Create PR"]);
+    expect(prLink(html)).toBeNull();
+  });
+
+  test.each([
+    ["open", 12, "Open"],
+    ["draft", 34, "Draft"],
+  ] as const)("links an %s PR and offers Merge PR instead of Create PR", (state, number, label) => {
+    const url = `https://github.com/acme/api/pull/${number}`;
+    const html = render({ display_status: "completed", pr: { url, number, state } });
+    expectPrLink(html, url, `PR #${number} ${label}`);
+    expect(buttonLabels(html)).toEqual(["Sync", "Merge", "Merge PR"]);
+  });
+
+  test("links a merged PR recorded in the run state without any actions", () => {
+    const url = "https://github.com/acme/api/pull/56";
+    const state = { ...detail.state, pr: { url, number: 56, state: "merged" as const } };
+    const html = render({ display_status: "merged", state });
+    expectPrLink(html, url, "PR #56 Merged");
+    expect(buttonLabels(html)).toEqual([]);
+  });
+});
+
 describe("E2eGates responsive markup", () => {
   test("caps result badges to the viewport on phones", () => {
     const gates: E2eGatesState = {
