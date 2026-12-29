@@ -39,8 +39,10 @@ import {
   getGitCommonDir,
   getRepoRoot,
   getTaskBranchName,
+  isWorkingTreeClean,
   mergeFeatureBranch,
   removeWorktree,
+  runGit,
 } from "./engine/git.ts";
 import {
   discoverRunLogs,
@@ -90,6 +92,7 @@ import {
 import {
   formatSyncSummary,
   type RepoSyncTarget,
+  type SyncRunOptions,
   type SyncRunResult,
   syncRun,
 } from "./engine/sync.ts";
@@ -220,6 +223,7 @@ const BOOLEAN_FLAGS = new Set([
   "--force",
   "--no-resolve",
   "--no-gates",
+  "--resolve",
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
@@ -1261,7 +1265,8 @@ export function getUsageText(): string {
     "  show <run-id>                                       Print the generated plan.md for a run",
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
-    "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
+    "  merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
+    "                                                        --resolve                                         Resolve merge conflicts with the AI resolver and re-run gates before merging",
     "  sync <run-id> [options]                             Update feature branches with their base branches in isolated worktrees",
     "                                                        --strategy <rebase|merge>                         How to bring in the base branch (default: rebase)",
     "                                                        --repo <alias>                                    Sync only one repo of a multi-repo run",
@@ -3397,15 +3402,195 @@ async function handlePr(
   return summary.hadFailures ? 1 : 0;
 }
 
+/** One checkout `pato merge` will merge, with every repo alias that points at it. */
+interface MergeTarget {
+  aliases: string[];
+  repo: RepoTarget;
+  canonicalRoot: string;
+  canonicalCommonDir: string;
+}
+
+/** A target `pato merge` has already merged in this invocation. */
+interface MergedBranch {
+  aliases: string[];
+  repo: RepoTarget;
+  result: Awaited<ReturnType<typeof mergeFeatureBranch>>;
+}
+
+/**
+ * Recovery advice for a conflict after other repositories were already merged. A rerun of
+ * `pato merge` needs a feature branch in every repository, so it explains how to restore
+ * the ones this merge deleted before offering `--resolve`.
+ */
+function partialMergeConflictHint(
+  runId: string,
+  failedAlias: string,
+  resolveCommand: string,
+  mergedBranches: MergedBranch[],
+): string {
+  const restoreCommands = mergedBranches
+    .filter(({ result }) => result.branchDeleted)
+    .map(
+      ({ repo, result }) =>
+        `\n  git -C ${shellQuoteArg(repo.path)} branch ${shellQuoteArg(repo.feature_branch)} ${result.mergeCommit}`,
+    );
+  const syncAdvice =
+    `\nHint: run "pato sync ${runId} --repo ${failedAlias}" to resolve the conflicts on the feature branch, ` +
+    `then merge it manually.`;
+  if (restoreCommands.length === 0) {
+    return (
+      `${syncAdvice}\nAlternatively, "${resolveCommand}" can finish the run while the already merged ` +
+      `repositories keep their feature branches; they are treated as already integrated.`
+    );
+  }
+  return (
+    `${syncAdvice}\nTo finish with "${resolveCommand}" instead, do not rerun it yet: it needs a feature branch ` +
+    `in every repository. First restore the ones this merge deleted, so those repositories are treated as ` +
+    `already integrated:${restoreCommands.join("")}`
+  );
+}
+
+/**
+ * `pato merge --resolve`: finds the targets whose merge would conflict and rebases their
+ * feature branches onto the base branch (resolving conflicts and re-running gates) so the
+ * merge that follows is clean. Never merges or modifies a base branch; throws when any
+ * repository cannot be checked or synced.
+ */
+async function resolveMergeConflicts(
+  options: Pick<
+    SyncRunOptions,
+    | "runId"
+    | "runDir"
+    | "baseConfig"
+    | "gatesConfigPath"
+    | "cliOverrides"
+    | "adapters"
+    | "specContent"
+    | "tasksFile"
+    | "isMultiRepo"
+    | "warn"
+  > & { mergeTargets: MergeTarget[]; stdout: (text: string) => void },
+): Promise<void> {
+  const { mergeTargets, stdout, ...syncOptions } = options;
+  const { runId, warn } = syncOptions;
+  const labelFor = (alias: string) =>
+    (mergeTargets.find((target) => target.aliases[0] === alias)?.aliases ?? [alias])
+      .map((name) => `"${name}"`)
+      .join(", ");
+  const toSyncTarget = ({ aliases, repo }: MergeTarget): RepoSyncTarget => ({
+    alias: aliases[0]!,
+    repo,
+  });
+
+  // A dry-run merge of the base into each feature branch conflicts exactly when the real
+  // merge would, and changes no refs or checkouts.
+  const probe = await syncRun({
+    ...syncOptions,
+    targets: mergeTargets.map(toSyncTarget),
+    strategy: "merge",
+    dryRun: true,
+    resolveConflicts: false,
+    runGates: false,
+  });
+  const unchecked = probe.repos.find((repo) => repo.status === "failed");
+  if (unchecked !== undefined) {
+    throw new Error(
+      `Cannot merge run "${runId}": failed to check repository ${labelFor(unchecked.alias)} for merge conflicts: ${unchecked.error ?? "unknown error"}\nNo repository was changed.`,
+    );
+  }
+  const conflictingAliases = new Set(
+    probe.repos.filter((repo) => repo.status === "conflict").map((repo) => repo.alias),
+  );
+  const conflicting = mergeTargets.filter((target) => conflictingAliases.has(target.aliases[0]!));
+  if (conflicting.length === 0) {
+    return;
+  }
+
+  // The sync refuses to move a checked-out branch. Pre-flight proved these trees are clean,
+  // so a primary checkout sitting on the feature branch can move to the base branch.
+  const switched: RepoTarget[] = [];
+  let synced = false;
+  try {
+    for (const { aliases, repo } of conflicting) {
+      if ((await getCurrentBranch(repo.path)) !== repo.feature_branch) {
+        continue;
+      }
+      const label = labelFor(aliases[0]!);
+      const checkout = await runGit(
+        ["checkout", "--no-overwrite-ignore", repo.base_branch],
+        repo.path,
+      );
+      if (checkout.exitCode !== 0) {
+        throw new Error(
+          `Cannot merge run "${runId}": failed to check out "${repo.base_branch}" in repository ${label}: ${(checkout.stderr || checkout.stdout).trim()}`,
+        );
+      }
+      switched.push(repo);
+      // Different ignore rules on the base branch can expose files as untracked.
+      if (!(await isWorkingTreeClean(repo.path))) {
+        throw new Error(
+          `Cannot merge run "${runId}": working tree of repository ${label} at ${repo.path} is not clean after checking out "${repo.base_branch}"`,
+        );
+      }
+    }
+
+    const result = await syncRun({
+      ...syncOptions,
+      targets: conflicting.map(toSyncTarget),
+      strategy: "rebase",
+      resolveConflicts: true,
+      runGates: true,
+      dryRun: false,
+      rollbackAllOnFailure: true,
+    });
+    if (!result.ok) {
+      // With `rollbackAllOnFailure` the sync stops at the first failure, so that repo is
+      // last; any repos before it describe their rollback.
+      const failed = result.repos.at(-1)!;
+      const lines = [
+        `Cannot merge run "${runId}": conflict resolution or gate verification failed in repository ${labelFor(failed.alias)}: ${failed.error ?? "unknown error"}`,
+        "No base branch was merged or modified.",
+        ...result.repos
+          .slice(0, -1)
+          .filter((repo) => repo.error !== undefined)
+          .map((repo) => `Repository ${labelFor(repo.alias)}: ${repo.error}`),
+      ];
+      if (result.syncLogPath !== null) {
+        lines.push(`Log: ${result.syncLogPath}`);
+      }
+      throw new Error(lines.join("\n"));
+    }
+    synced = true;
+    stdout(`${formatSyncSummary(result)}\n`);
+  } finally {
+    if (!synced) {
+      for (const repo of switched) {
+        const restore = await runGit(
+          ["checkout", "--no-overwrite-ignore", repo.feature_branch],
+          repo.path,
+        );
+        if (restore.exitCode !== 0) {
+          warn?.(
+            `Failed to switch ${repo.path} back to "${repo.feature_branch}": ${(restore.stderr || restore.stdout).trim()}`,
+          );
+        }
+      }
+    }
+  }
+}
+
 async function handleMerge(
   args: string[],
   flags: Map<string, string | boolean>,
-  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+  cliOverrides: CliConfigOverrides,
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const rawRunId = args[0];
   if (!rawRunId) {
-    throw new Error("Usage: pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]");
+    throw new Error(
+      "Usage: pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]",
+    );
   }
 
   const messageFlag = flags.get("--message");
@@ -3420,6 +3605,7 @@ async function handleMerge(
 
   const squash = flags.get("--squash") === true;
   const keepBranch = flags.get("--keep-branch") === true;
+  const resolveRequested = flags.get("--resolve") === true;
 
   const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
   // Hash the stored run_id so the short ID resolves via short-ID lookup; fall back to the
@@ -3459,7 +3645,12 @@ async function handleMerge(
   }
 
   const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
-  const { repos, isMultiRepo } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
+  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
+    runId,
+    state,
+    tasksFile,
+    deps.cwd,
+  );
   const hasReposMetadata = tasksFile.repos !== undefined || state.repos !== undefined;
 
   const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
@@ -3486,12 +3677,6 @@ async function handleMerge(
   // so merging one would delete a feature branch the other still needs. Only collapse
   // aliases that resolve to the exact same checkout with the same target branches;
   // reject any other combination before mutating either repository.
-  interface MergeTarget {
-    aliases: string[];
-    repo: RepoTarget;
-    canonicalRoot: string;
-    canonicalCommonDir: string;
-  }
   const targetsByCommonDir = new Map<string, MergeTarget>();
   const mergeTargets: MergeTarget[] = [];
   for (const [alias, repo] of targetRepoEntries) {
@@ -3558,12 +3743,42 @@ async function handleMerge(
   }
 
   const specContent = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null;
+
+  if (resolveRequested) {
+    // Config loading and each sync phase can report the same problem.
+    const warnings = new Set<string>();
+    const warn = (message: string) => {
+      if (!warnings.has(message)) {
+        warnings.add(message);
+        deps.stderr(`[warn] ${message}\n`);
+      }
+    };
+    await resolveMergeConflicts({
+      runId,
+      runDir: paths.runDir,
+      mergeTargets,
+      baseConfig: loadRunConfig({
+        repoRoot: primaryRepoRoot,
+        runDir: paths.runDir,
+        isMultiRepo,
+        globalConfigPath: deps.globalConfigPath,
+        gatesConfigPath: deps.gatesConfigPath,
+        cliOverrides,
+        warn,
+      }),
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      cliOverrides,
+      adapters: deps.adapters,
+      specContent,
+      tasksFile,
+      isMultiRepo,
+      warn,
+      stdout: deps.stdout,
+    });
+  }
+
   const mergedCommits: Record<string, string> = {};
-  const mergedBranches: Array<{
-    aliases: string[];
-    repo: RepoTarget;
-    result: Awaited<ReturnType<typeof mergeFeatureBranch>>;
-  }> = [];
+  const mergedBranches: MergedBranch[] = [];
 
   for (const target of mergeTargets) {
     const { repo } = target;
@@ -3589,10 +3804,19 @@ async function handleMerge(
         Object.entries(mergedCommits)
           .map(([mergedAlias, sha]) => `${mergedAlias} (${sha})`)
           .join(", ") || "(none)";
+      let hint = "";
+      if (!resolveRequested && err instanceof GitError && err.code === "MERGE_CONFLICT") {
+        const resolveCommand = `pato merge --resolve ${runId}${squash ? " --squash" : ""}${keepBranch ? " --keep-branch" : ""}`;
+        hint =
+          mergedBranches.length === 0
+            ? `\nHint: run "${resolveCommand}" to resolve the conflicts and merge, ` +
+              `or "pato sync ${runId}" to only update the feature branch first.`
+            : partialMergeConflictHint(runId, target.aliases[0]!, resolveCommand, mergedBranches);
+      }
       throw new Error(
         `Failed to merge run "${runId}" in repository ${aliasLabel}: ${detail}\n` +
           `Already merged repositories: ${alreadyMerged}\n` +
-          `Failed repository: ${target.aliases.join(", ")} (${detail})`,
+          `Failed repository: ${target.aliases.join(", ")} (${detail})${hint}`,
       );
     }
   }
@@ -3626,12 +3850,14 @@ async function handleMerge(
           ? "kept (deletion failed)"
           : "kept";
   const mergeKind = squash ? "squash merge" : "no-ff merge";
+  const mergeKindFor = (result: Awaited<ReturnType<typeof mergeFeatureBranch>>): string =>
+    result.alreadyIntegrated ? `${mergeKind}, already integrated: no new commit` : mergeKind;
 
   if (mergedBranches.length === 1) {
     const { repo, result } = mergedBranches[0]!;
     const branchStatus = branchStatusFor(result);
     deps.stdout(
-      `Merged run "${runId}": ${repo.feature_branch} into ${repo.base_branch} (${mergeKind}).\n` +
+      `Merged run "${runId}": ${repo.feature_branch} into ${repo.base_branch} (${mergeKindFor(result)}).\n` +
         `Merge commit:   ${result.mergeCommit}\n` +
         `Merged at:      ${mergedAt}\n` +
         `Feature branch: ${repo.feature_branch} (${branchStatus})\n`,
@@ -3639,7 +3865,7 @@ async function handleMerge(
   } else {
     const repoLines = mergedBranches.map(({ aliases, repo, result }) => {
       const branchStatus = branchStatusFor(result);
-      return `  ${aliases.join(", ")}: ${repo.feature_branch} into ${repo.base_branch} (${mergeKind}) - merge commit ${result.mergeCommit}, feature branch ${branchStatus}`;
+      return `  ${aliases.join(", ")}: ${repo.feature_branch} into ${repo.base_branch} (${mergeKindFor(result)}) - merge commit ${result.mergeCommit}, feature branch ${branchStatus}`;
     });
     deps.stdout(
       `Merged run "${runId}" across ${mergedBranches.length} repositories (${mergeKind}).\n` +
@@ -4372,7 +4598,7 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
       case "retry":
         return await handleRetry(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "merge":
-        return await handleMerge(restArgs, parsed.flags, deps);
+        return await handleMerge(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "sync":
         return await handleSync(
           restArgs,

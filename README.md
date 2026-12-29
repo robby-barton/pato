@@ -106,7 +106,9 @@ Without `--foreground`, planning runs in the background: `pato plan` returns whi
 Once the run has completed, pick one of two alternative workflows:
 
 - **Merge locally:** `pato merge <run-id>` merges the feature branch into the base branch and
-  deletes the local feature branch afterwards. Add `--keep-branch` to keep it.
+  deletes the local feature branch afterwards. Add `--keep-branch` to keep it. If the base branch
+  has moved and the merge conflicts, add `--resolve` to resolve the conflicts and re-run the gates
+  before merging (see [Merge conflicts](#merge-conflicts-pato-merge---resolve)).
 - **Open pull requests:** `pato pr <run-id>` pushes each feature branch and opens a GitHub pull
   request for it. It needs the local feature branches, so do not run `pato merge` (without
   `--keep-branch`) first. See [Pull requests](#pull-requests-pato-pr).
@@ -136,7 +138,8 @@ clear error listing candidate runs.
 | `pato logs [<run-id>] [options]` | Inspect agent and daemon logs (see below) |
 | `pato resume <run-id> [--foreground]` | Reset stale tasks and restart the daemon |
 | `pato retry <run-id> <task-id> [--skip-review] [--foreground]` | Retry a blocked task |
-| `pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up |
+| `pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up (`--resolve` handles conflicts) |
+| `pato sync <run-id> [options]` | Update feature branches with their base branches (see below) |
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
 | `pato abort <run-id>` | Stop the daemon and clean up worktrees |
 | `pato prune [options]` | Remove finished runs, their logs, worktrees, and `pato/*` branches (see below) |
@@ -145,6 +148,67 @@ Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|
 and `-h, --help`.
 
 Run `pato --help` for the authoritative, up-to-date usage text.
+
+### Merge conflicts (`pato merge --resolve`)
+
+Without `--resolve`, a conflicting `pato merge` rolls the repository back to its pre-merge state and
+suggests `pato sync <run-id>` or `pato merge --resolve <run-id>`.
+
+In a multi-repo run, repositories merged before the conflicting one stay merged. The hint then
+suggests `pato sync <run-id> --repo <alias>` and a manual merge. `pato merge --resolve <run-id>` can
+also finish the run, but only while every repository has a feature branch: unless `--keep-branch`
+kept them, first restore the deleted branches with the `git branch` commands printed in the hint.
+
+With `--resolve`, `pato merge` first checks every repository of the run for conflicts, before any
+base branch is changed. Each conflicting feature branch is rebased onto its base branch in an
+isolated temporary worktree, where the AI resolver fixes the conflicts and the repository's
+`.pato/gates.yaml` gates must pass. The merge then proceeds as usual, so `--resolve` works with
+`--squash`, `--keep-branch`, `--message`, and multi-repo runs. Repositories without conflicts are
+merged as they are. A squash that would add nothing (for example, when a conflict is resolved by
+keeping the base version) creates no commit and records the base branch head. Working trees must be
+clean; if a conflicting repository's checkout is on the
+feature branch, it is switched to the base branch for the sync (and switched back on failure).
+
+If resolution or gate verification fails in any repository, no base branch is merged, feature
+branches already rebased by this command are restored, the run is left unmerged, and the error names
+the failed repository. Agent and sync logs are available through `pato logs`.
+
+```bash
+pato merge <run-id> --resolve             # resolve conflicts, verify, then merge
+pato merge <run-id> --resolve --squash    # same, landing a single squash commit
+```
+
+### Syncing branches (`pato sync`)
+
+`pato sync` brings a run's feature branches up to date with their base branches without merging
+them. It works in an isolated temporary worktree, so your checkout never holds conflict state, and a
+branch moves only after conflict resolution and gates succeed; otherwise it is left unchanged.
+Branches that already contain their base branch are reported as up to date and skipped. Nothing is
+pushed.
+
+| Flag | Effect |
+| --- | --- |
+| `--strategy <rebase\|merge>` | How to bring in the base branch (default: `rebase`). |
+| `--repo <alias>` | Sync only one repository of a multi-repo run. |
+| `--no-resolve` | Don't invoke the AI resolver; abort on conflicts and list the conflicted files. |
+| `--no-gates` | Skip re-running `.pato/gates.yaml` after syncing. |
+| `--dry-run`, `-n` | Report whether each repository is behind or would conflict, without changing branches. |
+| `--json` | Print per-repository status (`up_to_date`, `synced`, `resolved`, `conflict`, `failed`), resolved files, and gate results. |
+
+**Guardrails.** Runs that are `planning`, `running`, `building`, or `reviewing`, that have an active
+task, or that have a live daemon or agent process are refused. A feature branch that is checked out
+(or being rebased) in any worktree is not updated; switch that checkout to another branch first.
+
+After conflicts are resolved, or after any sync that changed a branch, the repository's gates are
+re-run in the temporary worktree (unless `--no-gates`). The command exits `1` if any repository ends
+in `conflict` or `failed`. Results are appended to the run's `logs/sync.log` (except for dry runs),
+which `pato logs` shows along with the resolver's agent logs.
+
+```bash
+pato sync <run-id> --dry-run              # would anything conflict?
+pato sync <run-id>                        # rebase, resolving conflicts if needed
+pato sync <run-id> --strategy merge --repo api
+```
 
 ### Pull requests (`pato pr`)
 
