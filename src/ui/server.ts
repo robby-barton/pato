@@ -52,6 +52,8 @@ const RUN_ACTIONS: Record<string, RunAction> = {
   sync: (dispatcher, runId, body) => dispatcher.sync(runId, body),
   merge: (dispatcher, runId, body) => dispatcher.merge(runId, body),
   abort: (dispatcher, runId) => dispatcher.abort(runId),
+  pr: (dispatcher, runId, body) => dispatcher.createPr(runId, body),
+  "pr/merge": (dispatcher, runId, body) => dispatcher.mergePr(runId, body),
 };
 
 /** Handlers for `POST /api/runs/<action>`. */
@@ -110,9 +112,8 @@ function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
   if (resource !== "runs" || rest.length > 0) return undefined;
   if (sub === undefined) return Object.hasOwn(COLLECTION_ACTIONS, id ?? "") ? "POST" : "GET";
   if (sub === "logs") return "GET";
-  if (task !== undefined) return undefined;
-  if (sub === "diff") return "GET";
-  return Object.hasOwn(RUN_ACTIONS, sub) ? "POST" : undefined;
+  if (sub === "diff") return task === undefined ? "GET" : undefined;
+  return Object.hasOwn(RUN_ACTIONS, segments.slice(3).join("/")) ? "POST" : undefined;
 }
 
 function isJsonContentType(header: string | null): boolean {
@@ -144,10 +145,11 @@ async function handleApiPost(
   }
   const body = await readJsonObjectBody(req);
   if (apiRouteMethod(segments) !== "POST") return jsonError(404, "Not found");
-  const [, , id = "", action] = segments;
+  const [, , id = ""] = segments;
+  const action = segments.slice(3).join("/");
   // `POST` routes without an action are the collection actions.
   const result =
-    action === undefined
+    action === ""
       ? await COLLECTION_ACTIONS[id]!(dispatcher, body)
       : await RUN_ACTIONS[action]!(dispatcher, id, body);
   return Response.json(result.body, { status: result.status });
