@@ -182,3 +182,56 @@ export interface TaskLogsResponse {
   task: string;
   logs: UiTaskLogDetail[];
 }
+
+export interface UiRepoDiff {
+  repo: string;
+  path: string;
+  base_branch: string;
+  feature_branch: string;
+  available: boolean;
+  diff: string;
+  reason?: string;
+}
+
+export interface RunDiffResponse {
+  run_id: string;
+  diffs: UiRepoDiff[];
+}
+
+export type EventStreamStatus = "connecting" | "live" | "reconnecting";
+
+/** Payloads of the `GET /api/events` server-sent events. */
+export interface SseConnectedEvent {
+  run_id: string | null;
+  timestamp: string;
+}
+
+export interface SseRunsChangedEvent {
+  run_id: string | null;
+}
+
+export interface SseRunUpdatedEvent {
+  run_id: string;
+  run: UiRunSummary;
+}
+
+export interface SseLogAppendedEvent {
+  run_id: string;
+  filename: string;
+  task: string | null;
+  role: LogRole;
+  attempt: number | null;
+  format: LogFormat;
+  size: number;
+  offset: number;
+  mtime: string;
+  truncated: boolean;
+  entries: UiLogEntry[];
+}
+
+/** One received event, discriminated by its SSE event name. */
+export type UiSseEvent =
+  | { type: "connected"; data: SseConnectedEvent }
+  | { type: "runs_changed"; data: SseRunsChangedEvent }
+  | { type: "run_updated"; data: SseRunUpdatedEvent }
+  | { type: "log_appended"; data: SseLogAppendedEvent };

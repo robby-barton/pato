@@ -1,14 +1,17 @@
 import { ArrowLeft, ChevronRight } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
+import { RunDiffView } from "@/components/RunDiffView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { TaskCard } from "@/components/TaskCard";
 import { TaskInspectorDrawer } from "@/components/TaskInspectorDrawer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchRunDetail, fetchRunLogs } from "@/lib/api";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
 import type { E2eGatesState, ReposMap, UiLogSummary, UiRunDetail } from "@/lib/types";
+import type { SubscribeEvents } from "@/lib/use-event-stream";
 import { buildWaveColumns, extractPlannerModel, extractTaskModels } from "@/lib/waves-utils";
 
 /** Branch targets per repo; legacy single-repo runs record them only in tasks.json. */
@@ -107,7 +110,13 @@ function E2eGates({ gates }: { gates: E2eGatesState }) {
   );
 }
 
-function Pipeline({ detail, logs }: { detail: UiRunDetail; logs: UiLogSummary[] }) {
+interface PipelineProps {
+  detail: UiRunDetail;
+  logs: UiLogSummary[];
+  subscribe: SubscribeEvents;
+}
+
+function Pipeline({ detail, logs, subscribe }: PipelineProps) {
   // Held as an ID so that the inspector always shows the latest fetched task.
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const columns = buildWaveColumns(detail);
@@ -154,6 +163,7 @@ function Pipeline({ detail, logs }: { detail: UiRunDetail; logs: UiLogSummary[] 
         runId={detail.id}
         task={selectedTask ?? null}
         onClose={() => setSelectedId(null)}
+        subscribe={subscribe}
       />
     </section>
   );
@@ -163,13 +173,28 @@ interface RunControlRoomProps {
   runId: string;
   refreshKey: number;
   onRefresh: () => void;
+  subscribe: SubscribeEvents;
 }
 
-export function RunControlRoom({ runId, refreshKey, onRefresh }: RunControlRoomProps) {
+export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunControlRoomProps) {
   const [data, setData] = useState<{ detail: UiRunDetail; logs: UiLogSummary[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [liveKey, setLiveKey] = useState(0);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `refreshKey` triggers a re-fetch.
+  // `log_appended` is left to the task inspector, so log lines never re-render the run or diff.
+  useEffect(
+    () =>
+      subscribe((event) => {
+        // A (re)connect also re-fetches, to catch up on changes the stream never sent.
+        const updated =
+          event.type === "run_updated" &&
+          (event.data.run_id === runId || event.data.run.short_id === runId);
+        if (updated || event.type === "connected") setLiveKey((key) => key + 1);
+      }),
+    [subscribe, runId],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the two keys trigger a re-fetch.
   useEffect(() => {
     const controller = new AbortController();
     Promise.all([
@@ -188,7 +213,7 @@ export function RunControlRoom({ runId, refreshKey, onRefresh }: RunControlRoomP
         if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
       });
     return () => controller.abort();
-  }, [runId, refreshKey]);
+  }, [runId, refreshKey, liveKey]);
 
   return (
     <div className="space-y-4">
@@ -212,7 +237,18 @@ export function RunControlRoom({ runId, refreshKey, onRefresh }: RunControlRoomP
         <>
           <RunHeader detail={data.detail} logs={data.logs} />
           <E2eGates gates={data.detail.state.e2e_gates} />
-          <Pipeline detail={data.detail} logs={data.logs} />
+          <Tabs defaultValue="pipeline">
+            <TabsList aria-label="Run view">
+              <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
+              <TabsTrigger value="diff">Diff</TabsTrigger>
+            </TabsList>
+            <TabsContent value="pipeline">
+              <Pipeline detail={data.detail} logs={data.logs} subscribe={subscribe} />
+            </TabsContent>
+            <TabsContent value="diff">
+              <RunDiffView runId={runId} refreshKey={refreshKey} />
+            </TabsContent>
+          </Tabs>
         </>
       ) : (
         error === null && <p className="text-center text-muted-foreground">Loading run…</p>

@@ -96,28 +96,34 @@ function describeLine(line: string): Pick<UiLogEntry, "type" | "timestamp"> {
   return { type: "text", timestamp: null };
 }
 
+/**
+ * Stateful JSONL parser shared by full log reads and live tailing: feed complete lines in
+ * order, then `flush()` once the log ends. Entry indexes count from the first line fed.
+ */
+export function createUiJsonlParser() {
+  const formatter = createJsonlFormatter({ color: false });
+  let index = 0;
+  const toEntries = (type: string, timestamp: string | null, texts: string[]): UiLogEntry[] =>
+    texts.map((text) => ({ index: index++, type, timestamp, text }));
+
+  return {
+    parseLine(line: string): UiLogEntry[] {
+      const { type, timestamp } = describeLine(line);
+      return toEntries(type, timestamp, formatter.formatLine(line));
+    },
+    flush: (): UiLogEntry[] => toEntries("partial", null, formatter.flush()),
+  };
+}
+
 function parseEntries(content: string, format: LogFormat): UiLogEntry[] {
   const lines = content.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
 
-  const entries: UiLogEntry[] = [];
-  const add = (type: string, timestamp: string | null, texts: string[]): void => {
-    for (const text of texts) {
-      entries.push({ index: entries.length, type, timestamp, text });
-    }
-  };
-
   if (format === "text") {
-    add("text", null, lines);
-    return entries;
+    return lines.map((text, index) => ({ index, type: "text", timestamp: null, text }));
   }
-  const formatter = createJsonlFormatter({ color: false });
-  for (const line of lines) {
-    const { type, timestamp } = describeLine(line);
-    add(type, timestamp, formatter.formatLine(line));
-  }
-  add("partial", null, formatter.flush());
-  return entries;
+  const parser = createUiJsonlParser();
+  return [...lines.flatMap((line) => parser.parseLine(line)), ...parser.flush()];
 }
 
 export function listUiRunLogs(

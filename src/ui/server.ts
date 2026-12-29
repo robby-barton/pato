@@ -5,6 +5,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createUiEventsResponse } from "./events.ts";
 import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
 import { getUiRunDetail, getUiRunDiff, listUiRuns, resolveUiRunsRoot, UiApiError } from "./runs.ts";
 
@@ -51,11 +52,17 @@ function isTraversalSegment(segment: string): boolean {
   return segment === ".." || /[/\\\0]/.test(segment);
 }
 
-async function handleApi(runsRoot: string, segments: string[], url: URL): Promise<Response> {
+async function handleApi(
+  runsRoot: string,
+  segments: string[],
+  url: URL,
+  openEvents: (runId: string | undefined) => Response,
+): Promise<Response> {
   const [, resource, id, sub, task, ...rest] = segments;
   const query = (name: string) => url.searchParams.get(name) ?? undefined;
 
   if (resource === "health" && id === undefined) return Response.json({ ok: true });
+  if (resource === "events" && id === undefined) return openEvents(query("runId"));
   if (resource === "runs" && rest.length === 0) {
     if (id === undefined) return Response.json({ runs: listUiRuns(runsRoot) });
     if (sub === undefined) return Response.json(getUiRunDetail(runsRoot, id));
@@ -101,6 +108,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
   const staticDir =
     options.staticDir ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/ui");
   const runsRoot = resolveUiRunsRoot(options);
+  const streams = new AbortController();
 
   const handle = async (req: Request & { params?: Record<string, string> }): Promise<Response> => {
     const url = new URL(req.url);
@@ -120,9 +128,15 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     if (!allowed.includes(req.method)) {
       return jsonError(405, "Method not allowed", { Allow: allowed.join(", ") });
     }
+    const openEvents = (runId: string | undefined): Response => {
+      const response = createUiEventsResponse(runsRoot, runId, { signal: streams.signal });
+      // Bun closes idle connections after 10s by default.
+      server.timeout(req, 0);
+      return response;
+    };
     try {
       return isApi
-        ? await handleApi(runsRoot, segments, url)
+        ? await handleApi(runsRoot, segments, url, openEvents)
         : serveStatic(staticDir, segments.join("/"));
     } catch (err) {
       if (err instanceof UiApiError) return jsonError(err.status, err.message);
@@ -151,6 +165,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     if (stopped) return;
     stopped = true;
     signal?.removeEventListener("abort", stop);
+    streams.abort();
     server.stop(true);
     markClosed();
   };

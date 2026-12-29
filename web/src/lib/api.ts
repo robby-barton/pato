@@ -2,6 +2,7 @@
 import type {
   FilterableLogRole,
   HealthResponse,
+  RunDiffResponse,
   RunLogsResponse,
   RunsListResponse,
   TaskLogsResponse,
@@ -48,6 +49,15 @@ export function fetchRuns(signal?: AbortSignal): Promise<RunsListResponse> {
 
 export function fetchRunDetail(runId: string, signal?: AbortSignal): Promise<UiRunDetail> {
   return requestJson(runPath(runId), signal);
+}
+
+export function fetchRunDiff(
+  runId: string,
+  repo?: string,
+  signal?: AbortSignal,
+): Promise<RunDiffResponse> {
+  const suffix = repo === undefined ? "" : `?${new URLSearchParams({ repo })}`;
+  return requestJson(`${runPath(runId)}/diff${suffix}`, signal);
 }
 
 export function fetchRunLogs(runId: string, signal?: AbortSignal): Promise<RunLogsResponse> {

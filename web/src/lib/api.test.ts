@@ -3,6 +3,7 @@ import {
   ApiError,
   fetchHealth,
   fetchRunDetail,
+  fetchRunDiff,
   fetchRunLogs,
   fetchRuns,
   fetchTaskLogs,
@@ -65,6 +66,22 @@ describe("api", () => {
       "/api/runs/r/logs/t?role=gate",
       "/api/runs/r/logs/t?attempt=2",
     ]);
+  });
+
+  test("requests the run diff, optionally for one repo, with encoding and the signal", async () => {
+    stubFetch(() => Response.json({ run_id: "run-1", diffs: [] }));
+    const { signal } = new AbortController();
+
+    expect(await fetchRunDiff("run-1")).toEqual({ run_id: "run-1", diffs: [] });
+    await fetchRunDiff("run-1", "web");
+    await fetchRunDiff("r/1", "api&docs", signal);
+
+    expect(calls.map((call) => call.url)).toEqual([
+      "/api/runs/run-1/diff",
+      "/api/runs/run-1/diff?repo=web",
+      "/api/runs/r%2F1/diff?repo=api%26docs",
+    ]);
+    expect(calls[2]?.init?.signal).toBe(signal);
   });
 
   test("throws ApiError with the status and server message", async () => {

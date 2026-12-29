@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchRuns } from "@/lib/api";
+import { mergeRunSummary } from "@/lib/events-utils";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
 import { runRouteHash } from "@/lib/router";
 import {
@@ -24,6 +25,7 @@ import {
   type RunGroupKey,
 } from "@/lib/runs-utils";
 import type { UiRunSummary } from "@/lib/types";
+import type { SubscribeEvents } from "@/lib/use-event-stream";
 
 type Filter = "all" | RunGroupKey;
 
@@ -166,13 +168,28 @@ function RunsList({ runs }: { runs: UiRunSummary[] }) {
 interface MissionControlProps {
   refreshKey: number;
   onRefresh: () => void;
+  subscribe: SubscribeEvents;
 }
 
-export function MissionControl({ refreshKey, onRefresh }: MissionControlProps) {
+export function MissionControl({ refreshKey, onRefresh, subscribe }: MissionControlProps) {
   const [runs, setRuns] = useState<UiRunSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [liveKey, setLiveKey] = useState(0);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `refreshKey` triggers a re-fetch.
+  useEffect(
+    () =>
+      subscribe((event) => {
+        if (event.type === "run_updated") {
+          setRuns((current) => current && mergeRunSummary(current, event.data.run));
+        } else if (event.type === "runs_changed" || event.type === "connected") {
+          // A (re)connect also re-fetches, to catch up on changes the stream never sent.
+          setLiveKey((key) => key + 1);
+        }
+      }),
+    [subscribe],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the two keys trigger a re-fetch.
   useEffect(() => {
     const controller = new AbortController();
     fetchRuns(controller.signal)
@@ -184,7 +201,7 @@ export function MissionControl({ refreshKey, onRefresh }: MissionControlProps) {
         if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
       });
     return () => controller.abort();
-  }, [refreshKey]);
+  }, [refreshKey, liveKey]);
 
   return (
     <div className="space-y-4">

@@ -186,31 +186,44 @@ function countTasks(tasks: StateFile["tasks"]): UiTaskCounts {
   return counts;
 }
 
+function summarizeRun(
+  runDir: string,
+  state: StateFile,
+  shortId: string,
+  tasksFile: TasksFile | null,
+): UiRunSummary {
+  const repos = state.repos ?? tasksFile?.repos;
+  const repoRoot = state.repo_root ?? tasksFile?.repo_root;
+  return {
+    id: state.run_id,
+    short_id: shortId,
+    goal: readGoal(runDir),
+    status: state.status,
+    display_status: displayStatus(state),
+    stage: state.stage,
+    repos: repos ?? null,
+    repo_label: repoLabel(repos, repoRoot),
+    repo_root: repoRoot ?? null,
+    wave_count: tasksFile ? computeWaves(tasksFile.tasks).length : 0,
+    task_counts: countTasks(state.tasks),
+    started_at: state.started_at,
+    updated_at: state.updated_at,
+    merged_at: state.merged_at,
+  };
+}
+
 export function listUiRuns(runsRoot: string): UiRunSummary[] {
   const { runs, shortIds } = readStoredRuns(runsRoot);
   return runs
-    .map(({ runDir, state }): UiRunSummary => {
-      const tasksFile = readTasksFileSafe(runDir);
-      const repos = state.repos ?? tasksFile?.repos;
-      const repoRoot = state.repo_root ?? tasksFile?.repo_root;
-      return {
-        id: state.run_id,
-        short_id: shortIds.get(state.run_id)!,
-        goal: readGoal(runDir),
-        status: state.status,
-        display_status: displayStatus(state),
-        stage: state.stage,
-        repos: repos ?? null,
-        repo_label: repoLabel(repos, repoRoot),
-        repo_root: repoRoot ?? null,
-        wave_count: tasksFile ? computeWaves(tasksFile.tasks).length : 0,
-        task_counts: countTasks(state.tasks),
-        started_at: state.started_at,
-        updated_at: state.updated_at,
-        merged_at: state.merged_at,
-      };
-    })
+    .map(({ runDir, state }) =>
+      summarizeRun(runDir, state, shortIds.get(state.run_id)!, readTasksFileSafe(runDir)),
+    )
     .sort((a, b) => b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
+}
+
+export function getUiRunSummary(runsRoot: string, rawRunId: string): UiRunSummary {
+  const { runDir, state, shortId, tasksFile } = resolveUiRun(runsRoot, rawRunId);
+  return summarizeRun(runDir, state, shortId, tasksFile);
 }
 
 export function resolveUiRun(runsRoot: string, rawRunId: string): ResolvedUiRun {

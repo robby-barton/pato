@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { fetchHealth } from "@/lib/api";
 import type { Route } from "@/lib/router";
+import type { EventStreamStatus } from "@/lib/types";
 
 const HEALTH = {
   checking: { label: "Checking API", dot: "bg-slate-400" },
@@ -10,13 +11,29 @@ const HEALTH = {
   offline: { label: "API offline", dot: "bg-red-400" },
 };
 
+const STREAM: Record<EventStreamStatus, { label: string; dot: string }> = {
+  connecting: { label: "Connecting", dot: "bg-slate-400" },
+  live: { label: "Live", dot: "bg-emerald-400" },
+  reconnecting: { label: "Reconnecting", dot: "bg-amber-400" },
+};
+
+function Indicator({ label, dot }: { label: string; dot: string }) {
+  return (
+    <output className="flex items-center gap-2">
+      <span className={`size-2 rounded-full ${dot}`} />
+      {label}
+    </output>
+  );
+}
+
 interface AppHeaderProps {
   route: Route;
   refreshKey: number;
   onRefresh: () => void;
+  streamStatus: EventStreamStatus;
 }
 
-export function AppHeader({ route, refreshKey, onRefresh }: AppHeaderProps) {
+export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHeaderProps) {
   const [health, setHealth] = useState<keyof typeof HEALTH>("checking");
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `refreshKey` triggers a recheck.
@@ -46,10 +63,10 @@ export function AppHeader({ route, refreshKey, onRefresh }: AppHeaderProps) {
           </span>
         </nav>
       )}
-      <output className="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-        <span className={`size-2 rounded-full ${HEALTH[health].dot}`} />
-        {HEALTH[health].label}
-      </output>
+      <div className="ml-auto flex shrink-0 items-center gap-4 text-xs text-muted-foreground">
+        <Indicator {...STREAM[streamStatus]} />
+        <Indicator {...HEALTH[health]} />
+      </div>
       <Button variant="outline" size="sm" onClick={onRefresh}>
         <RefreshCw />
         Refresh

@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchTaskLogs } from "@/lib/api";
+import { mergeLogAppended } from "@/lib/events-utils";
 import { formatBytes, formatStatusLabel, formatTimestamp } from "@/lib/format";
 import {
   classifyLogEntry,
@@ -23,7 +24,8 @@ import {
   filterTaskLogs,
   type StructuredLogEntry,
 } from "@/lib/logs-utils";
-import type { LogRole, UiTaskItem, UiTaskLogDetail } from "@/lib/types";
+import type { LogRole, SseLogAppendedEvent, UiTaskItem, UiTaskLogDetail } from "@/lib/types";
+import type { SubscribeEvents } from "@/lib/use-event-stream";
 
 const BLOCK = "rounded-md p-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
 const ERROR = "bg-red-500/10 text-red-300";
@@ -118,7 +120,13 @@ function FilterTabs({ label, value, options, onChange }: FilterTabsProps) {
   );
 }
 
-function Inspector({ runId, task }: { runId: string; task: UiTaskItem }) {
+interface InspectorProps {
+  runId: string;
+  task: UiTaskItem;
+  subscribe: SubscribeEvents;
+}
+
+function Inspector({ runId, task, subscribe }: InspectorProps) {
   const [logs, setLogs] = useState<UiTaskLogDetail[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -128,16 +136,31 @@ function Inspector({ runId, task }: { runId: string; task: UiTaskItem }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: `reloadKey` triggers a re-fetch.
   useEffect(() => {
     const controller = new AbortController();
+    // The response may predate appends received while it was in flight, so those are replayed.
+    let pending: SseLogAppendedEvent[] | null = [];
+    const unsubscribe = subscribe((event) => {
+      // A (re)connect re-fetches, to catch up on lines the stream never sent.
+      if (event.type === "connected") setReloadKey((key) => key + 1);
+      if (event.type !== "log_appended") return;
+      pending?.push(event.data);
+      setLogs((current) => current && mergeLogAppended(current, task.id, event.data));
+    });
     setError(null);
     fetchTaskLogs(runId, task.id, {}, controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted) setLogs(res.logs);
+        if (controller.signal.aborted) return;
+        const replay = pending ?? [];
+        pending = null;
+        setLogs(replay.reduce((logs, data) => mergeLogAppended(logs, task.id, data), res.logs));
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
       });
-    return () => controller.abort();
-  }, [runId, task.id, reloadKey]);
+    return () => {
+      controller.abort();
+      unsubscribe();
+    };
+  }, [runId, task.id, reloadKey, subscribe]);
 
   const { state } = task;
   const verdicts = extractReviewVerdicts(state, logs ?? []);
@@ -259,13 +282,14 @@ interface TaskInspectorDrawerProps {
   /** The inspected task; `null` keeps the drawer closed. */
   task: UiTaskItem | null;
   onClose: () => void;
+  subscribe: SubscribeEvents;
 }
 
-export function TaskInspectorDrawer({ runId, task, onClose }: TaskInspectorDrawerProps) {
+export function TaskInspectorDrawer({ runId, task, onClose, subscribe }: TaskInspectorDrawerProps) {
   return (
     <Sheet open={task !== null} onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-3xl">
-        {task && <Inspector key={task.id} runId={runId} task={task} />}
+        {task && <Inspector key={task.id} runId={runId} task={task} subscribe={subscribe} />}
       </SheetContent>
     </Sheet>
   );
