@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { getUsageText, isPidAlive, type RunSummary, runCli } from "../src/cli.ts";
+import { prepareDag, renderPlanMarkdown } from "../src/engine/dag.ts";
 import { runGit } from "../src/engine/git.ts";
 import { computeRunHash } from "../src/engine/run-id.ts";
 import { createInitialState, readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
@@ -961,6 +962,68 @@ describe("pato show", () => {
     expect(out).not.toContain(startedAt);
     expect(out.endsWith(`\n\n${planText}`)).toBe(true);
     expect(io.getErr()).toBe("");
+  });
+
+  async function showRenderedPlan(runId: string, approach?: string[]): Promise<string> {
+    const repoRoot = createTempDir("pato-bg-repo-");
+    const prepared = prepareDag([
+      {
+        id: "t1",
+        title: "Do thing",
+        repo: "default",
+        depends_on: [],
+        files: ["thing.ts"],
+        instructions: "Implement the thing",
+        acceptance_criteria: ["The thing works"],
+        ...(approach !== undefined ? { approach_and_constraints: approach } : {}),
+      },
+    ]);
+    const planMd = renderPlanMarkdown(
+      {
+        run_id: runId,
+        base_branch: "main",
+        feature_branch: `feat/${runId}`,
+        tasks: prepared.tasks,
+      },
+      prepared,
+    );
+    createRunFixture({ runId, status: "awaiting_approval", repoRoot, planMd });
+
+    const io = createIoCapture();
+    const code = await runCli(["show", runId], {
+      cwd: repoRoot,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(code).toBe(0);
+    expect(io.getErr()).toBe("");
+    return io.getOut();
+  }
+
+  test("displays Approach & Constraints right above Acceptance Criteria", async () => {
+    const out = await showRenderedPlan("show-approach-run", [
+      "Reuse the existing renderer",
+      "Stay within 25 LOC",
+    ]);
+
+    expect(out).toContain(
+      [
+        "- **Approach & Constraints:**",
+        "  - Reuse the existing renderer",
+        "  - Stay within 25 LOC",
+        "- **Acceptance Criteria:**",
+        "  - The thing works",
+      ].join("\n"),
+    );
+  });
+
+  test("omits Approach & Constraints for a legacy run without it", async () => {
+    const out = await showRenderedPlan("show-legacy-run");
+
+    expect(out).not.toContain("Approach & Constraints");
+    expect(out).toContain(
+      "- **Files:** `thing.ts`\n- **Acceptance Criteria:**\n  - The thing works",
+    );
   });
 
   test("prints an in-progress message and exits 0 for a planning run", async () => {

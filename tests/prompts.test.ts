@@ -7,6 +7,7 @@ import {
   buildReviewerPrompt,
   DEFAULT_MAX_DIFF_CHARS,
   DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
+  formatApproachAndConstraints,
   SYSTEM_PROMPTS,
   truncatePromptContext,
 } from "../src/prompts.ts";
@@ -582,5 +583,120 @@ describe("prompt context truncation", () => {
     expect(prompt).toContain(
       "lines of previous attempt output (full previous attempt output: `/tmp/run/logs/t3.builder.1.jsonl`)",
     );
+  });
+});
+
+describe("approach and constraints", () => {
+  const constrainedTask: Task = {
+    ...task,
+    approach_and_constraints: ["Reuse parseWidget", "Do not build a replay engine"],
+  };
+  const section =
+    "### Approach & Constraints\n\n- Reuse parseWidget\n- Do not build a replay engine";
+  const aboveCriteria = `${section}\n\n## Acceptance Criteria\n\n- It works`;
+  const exoticRule =
+    "Never reject over exotic Git/OS edge cases (e.g., `diff.ignoreSubmodules=all`, symlinks to FIFOs, root-owned container files, or narrow TOCTOU races) unless the task spec explicitly requires them.";
+
+  test("formatApproachAndConstraints renders trimmed bullets and drops blank items", () => {
+    expect(
+      formatApproachAndConstraints(["  Reuse parseWidget ", "  ", "Do not build a replay engine"]),
+    ).toBe(section);
+  });
+
+  test("formatApproachAndConstraints returns an empty string without usable items", () => {
+    for (const items of [undefined, [], ["", "  \n\t "]]) {
+      expect(formatApproachAndConstraints(items)).toBe("");
+    }
+  });
+
+  test("planner prompt examples are valid JSON containing the field", () => {
+    const options = {
+      runId: "run-1",
+      baseBranch: "main",
+      featureBranch: "feat/run-1",
+      spec: "Spec",
+    };
+    const repos: ReposMap = {
+      api: { path: "/tmp/repos/api", base_branch: "main", feature_branch: "feat/run-1" },
+    };
+
+    for (const prompt of [buildPlannerPrompt(options), buildPlannerPrompt({ ...options, repos })]) {
+      const example = JSON.parse(prompt.match(/```json\n([\s\S]*?)\n```/)![1]!);
+      expect(example.tasks[0].approach_and_constraints).toEqual(["..."]);
+      expect(prompt).toContain(
+        '"approach_and_constraints": ["..."],\n      "acceptance_criteria": ["..."]',
+      );
+    }
+  });
+
+  test("system prompts describe how each role handles the field", () => {
+    for (const term of [
+      "senior software architect",
+      "`approach_and_constraints`",
+      "3–5 concise bullets",
+      "max 6 items",
+      "max 300 characters",
+      "Reuse",
+      "Simplest mechanism",
+      "what NOT to build",
+      "~150–300 LOC excluding tests",
+      "Guardrails / non-goals",
+    ]) {
+      expect(SYSTEM_PROMPTS.planner).toContain(term);
+    }
+    expect(SYSTEM_PROMPTS.builder).toContain("Treat `Approach & Constraints` as binding");
+
+    const [blocking] = SYSTEM_PROMPTS.reviewer.split("## Non-Blocking");
+    expect(SYSTEM_PROMPTS.reviewer).toContain("code reviewer");
+    expect(blocking).toContain("Major unnecessary complexity");
+    expect(blocking).toContain("`Approach & Constraints`");
+    expect(blocking).toContain("Never reject purely for minor LOC budget overruns");
+    expect(SYSTEM_PROMPTS.reviewer).toContain(exoticRule);
+  });
+
+  test("builder injects the section above the criteria on first and retry attempts", () => {
+    for (const attempt of [1, 2]) {
+      const prompt = buildBuilderPrompt({ task: constrainedTask, spec: "Spec", attempt });
+      expect(prompt).toContain(aboveCriteria);
+    }
+  });
+
+  test("reviewer injects the section above the criteria in every review mode", () => {
+    const first = buildReviewerPrompt({ ...baseOptions, task: constrainedTask });
+    expect(first).toContain(aboveCriteria);
+    expect(first).toContain("major unnecessary complexity violating `Approach & Constraints`");
+    expect(first).not.toContain(exoticRule);
+
+    for (const deltaDiff of ["+const fixed = true;", undefined]) {
+      const retry = buildReviewerPrompt({
+        ...baseOptions,
+        task: constrainedTask,
+        attempt: 2,
+        previousReviewIssues: ["Broken error handling"],
+        deltaDiff,
+        deltaFallbackReason: deltaDiff === undefined ? "ref is unreachable" : undefined,
+      });
+      expect(retry).toContain(aboveCriteria);
+      expect(retry).toContain(exoticRule);
+    }
+  });
+
+  test("builder and reviewer omit the section when absent or empty", () => {
+    for (const items of [undefined, [], ["   "]]) {
+      const plain: Task = { ...task, approach_and_constraints: items };
+      for (const attempt of [1, 2]) {
+        expect(buildBuilderPrompt({ task: plain, spec: "Spec", attempt })).not.toContain(
+          "### Approach & Constraints",
+        );
+        expect(
+          buildReviewerPrompt({
+            ...baseOptions,
+            task: plain,
+            attempt,
+            previousReviewIssues: ["Broken error handling"],
+          }),
+        ).not.toContain("### Approach & Constraints");
+      }
+    }
   });
 });

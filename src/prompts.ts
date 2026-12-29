@@ -18,7 +18,7 @@ Read only the repository files needed to understand the existing architecture, c
 Follow the orchestrator's required output format/schema, and include these elements on every task:
 - **Title & Goal:** One clear sentence describing what the task delivers.
 - **Dependencies & Files:** Explicit \`depends_on\` list and the exact production + test file paths to create or edit.
-- **Approach & Constraints (3–5 bullets max — do NOT write pseudocode):**
+- **Approach & Constraints:** Emit an \`approach_and_constraints\` array of 3–5 concise bullets (max 6 items, max 300 characters each — do NOT write pseudocode) covering:
   - **Reuse:** Name the exact existing repository helpers, types, modules, and logging/error conventions the builder must reuse instead of reinventing.
   - **Simplest mechanism:** Describe the direct, straightforward implementation strategy in 1–2 sentences and explicitly state what NOT to build (e.g., no speculative history analyzers, custom parsers, or generic frameworks).
   - **LOC budget:** State a soft production-code ceiling (default ~150–300 LOC excluding tests).
@@ -67,7 +67,7 @@ Deterministic gates (typecheck, lint, formatting, build, and tests) have already
 - Missing or misimplemented requirements from the task specification or \`acceptance_criteria\`.
 - Realistic data loss, unsafe destructive operations (filesystem/git), or security vulnerabilities under normal usage.
 - Missing or ineffective tests for critical or non-trivial behavior introduced by the task (e.g., identical fixture values masking precedence bugs, or stubs bypassing the actual code path under test).
-- Major unnecessary complexity that directly violates \`Approach & Constraints\` and introduces bug surface (e.g., building a custom history analyzer instead of the specified simple loop). Do NOT reject purely for a minor LOC overrun.
+- Major unnecessary complexity that directly violates \`Approach & Constraints\` and introduces bug surface (e.g., ignoring mandated reuse, or building a custom history analyzer instead of the specified simple loop). Never reject purely for minor LOC budget overruns.
 
 ## Non-Blocking (do NOT reject for these)
 - Style, formatting, naming preferences, import order, or minor refactoring preferences when the code is clear and correct.
@@ -80,13 +80,22 @@ Deterministic gates (typecheck, lint, formatting, build, and tests) have already
 
 ## Review Mode
 - **Attempt 1 (Full Review):** Review the full task diff against the task spec, \`Approach & Constraints\`, and \`acceptance_criteria\`. Read only the surrounding files needed to verify correctness and integration.
-- **Attempt 2+ (Delta Verification & Anti-Rabbit-Hole Rule):** You will be given the prior attempt's \`issues\` and the incremental diff since that review. Verify ONLY that each prior issue is reasonably resolved without introducing obvious regressions. Do NOT re-audit untouched code, do NOT invent new second-order edge cases inside defensive code added to fix a prior issue, and do NOT open new scope. If the fix is sound for normal and realistic failure modes, approve it.
+- **Attempt 2+ (Delta Verification & Anti-Rabbit-Hole Rule):** You will be given the prior attempt's \`issues\` and the incremental diff since that review. Verify ONLY that each prior issue is reasonably resolved without introducing obvious regressions. Do NOT re-audit untouched code, do NOT invent new second-order edge cases inside defensive code added to fix a prior issue, and do NOT open new scope. Never reject over exotic Git/OS edge cases (e.g., \`diff.ignoreSubmodules=all\`, symlinks to FIFOs, root-owned container files, or narrow TOCTOU races) unless the task spec explicitly requires them. If the fix is sound for normal and realistic failure modes, approve it.
 
 If there are no blocking defects, return {"approved": true, "issues": []}.`,
 };
 
 export function getSystemPrompt(role: RoleName): string {
   return SYSTEM_PROMPTS[role];
+}
+
+/** Renders a task's `approach_and_constraints` bullets, or `""` when there are none. */
+export function formatApproachAndConstraints(items?: string[]): string {
+  const bullets = (items ?? []).map((item) => item.trim()).filter((item) => item.length > 0);
+  if (bullets.length === 0) {
+    return "";
+  }
+  return `### Approach & Constraints\n\n${bullets.map((bullet) => `- ${bullet}`).join("\n")}`;
 }
 
 export interface LoadedContextFile {
@@ -173,11 +182,11 @@ export function buildPlannerPrompt(options: BuildPlannerPromptOptions): string {
   if (hasRepos) {
     const exampleRepo = repoNames[0] ?? "default";
     sections.push(
-      `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "repos": ${JSON.stringify(options.repos)},\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "repo": ${JSON.stringify(exampleRepo)},\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
+      `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "repos": ${JSON.stringify(options.repos)},\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "repo": ${JSON.stringify(exampleRepo)},\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "approach_and_constraints": ["..."],\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
     );
   } else {
     sections.push(
-      `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
+      `Output ONLY valid JSON matching:\n\`\`\`json\n{\n  "run_id": "${options.runId}",\n  "base_branch": "${options.baseBranch}",\n  "feature_branch": "${options.featureBranch}",\n  "tasks": [\n    {\n      "id": "t1",\n      "title": "...",\n      "depends_on": [],\n      "files": ["..."],\n      "instructions": "...",\n      "approach_and_constraints": ["..."],\n      "acceptance_criteria": ["..."]\n    }\n  ]\n}\n\`\`\``,
     );
   }
 
@@ -366,6 +375,11 @@ export function buildBuilderPrompt(options: BuildBuilderPromptOptions): string {
 
   if (task.files.length > 0) {
     sections.push(`## Target Files\n\n${task.files.map((f) => `- \`${f}\``).join("\n")}`);
+  }
+
+  const approachSection = formatApproachAndConstraints(task.approach_and_constraints);
+  if (approachSection) {
+    sections.push(approachSection);
   }
 
   if (task.acceptance_criteria.length > 0) {
@@ -561,16 +575,21 @@ export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string
 
   if (isDeltaVerification) {
     sections.push(
-      `## Retry Review Scope (Attempt ${attempt} — Delta Verification)\n\nThis is retry attempt ${attempt}. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.\n\nDo not re-audit untouched code or hunt for new issues outside the changed lines.\n\nPreviously reported issues:\n\n${previousReviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+      `## Retry Review Scope (Attempt ${attempt} — Delta Verification)\n\nThis is retry attempt ${attempt}. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.\n\nNever reject over exotic Git/OS edge cases (e.g., \`diff.ignoreSubmodules=all\`, symlinks to FIFOs, root-owned container files, or narrow TOCTOU races) unless the task spec explicitly requires them.\n\nDo not re-audit untouched code or hunt for new issues outside the changed lines.\n\nPreviously reported issues:\n\n${previousReviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
     );
   } else {
     const heading = attempt <= 1 ? "Attempt 1 (Full Review)" : "Full Review";
     sections.push(
-      `## Review Mode: ${heading}\n\nReview the full diff against the task spec and \`acceptance_criteria\`. Block only on correctness defects (bugs, spec or acceptance-criteria violations, data loss, security or error-handling defects, missing critical tests); never on style, minor refactors, non-goals, or contrived edge cases.`,
+      `## Review Mode: ${heading}\n\nReview the full diff against the task spec and \`acceptance_criteria\`. Block only on correctness defects (bugs, spec or acceptance-criteria violations, data loss, security or error-handling defects, missing critical tests) or major unnecessary complexity violating \`Approach & Constraints\`; never on minor LOC budget overruns, style, minor refactors, non-goals, or contrived edge cases.`,
     );
   }
 
   sections.push(`## Task Instructions\n\n${task.instructions.trim()}`);
+
+  const approachSection = formatApproachAndConstraints(task.approach_and_constraints);
+  if (approachSection) {
+    sections.push(approachSection);
+  }
 
   if (task.acceptance_criteria.length > 0) {
     sections.push(

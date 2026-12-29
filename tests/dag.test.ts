@@ -18,6 +18,9 @@ function makeTask(id: string, opts: Partial<Omit<Task, "id">> = {}): Task {
     files: opts.files ?? [],
     instructions: opts.instructions ?? `Implement ${id}`,
     acceptance_criteria: opts.acceptance_criteria ?? [`${id} works`],
+    ...(opts.approach_and_constraints !== undefined
+      ? { approach_and_constraints: opts.approach_and_constraints }
+      : {}),
   };
 }
 
@@ -188,6 +191,59 @@ describe("calculateWaves & prepareDag", () => {
     const downstream = getDownstreamTaskIds(tasks, "t1").sort();
     expect(downstream).toEqual(["t2", "t3", "t4"]);
     expect(getDownstreamTaskIds(tasks, "t5")).toEqual([]);
+  });
+
+  test("prepareDag clones approach_and_constraints and leaves it absent on legacy tasks", () => {
+    const items = ["Reuse cloneTasks", "Keep it under 25 LOC"];
+    const tasks = [makeTask("t1", { approach_and_constraints: items }), makeTask("t2")];
+
+    const prepared = prepareDag(tasks);
+
+    expect(prepared.tasks[0]!.approach_and_constraints).toEqual(items);
+    expect(prepared.tasks[0]!.approach_and_constraints).not.toBe(items);
+    expect(prepared.tasks[1]!.approach_and_constraints).toBeUndefined();
+    expect(Object.hasOwn(prepared.tasks[1]!, "approach_and_constraints")).toBe(false);
+  });
+
+  test("renderPlanMarkdown places Approach & Constraints directly above Acceptance Criteria", () => {
+    const prepared = prepareDag([
+      makeTask("t1", {
+        approach_and_constraints: ["Reuse the renderer", "No new frameworks"],
+        acceptance_criteria: ["Plan shows bullets"],
+      }),
+    ]);
+    const tasksFile: TasksFile = {
+      run_id: "approach-run",
+      base_branch: "main",
+      feature_branch: "feat/approach-run",
+      tasks: prepared.tasks,
+    };
+
+    expect(renderPlanMarkdown(tasksFile, prepared)).toContain(
+      [
+        "- **Files:** none",
+        "- **Approach & Constraints:**",
+        "  - Reuse the renderer",
+        "  - No new frameworks",
+        "- **Acceptance Criteria:**",
+        "  - Plan shows bullets",
+      ].join("\n"),
+    );
+  });
+
+  test("renderPlanMarkdown omits Approach & Constraints when absent or empty", () => {
+    const prepared = prepareDag([makeTask("t1"), makeTask("t2", { approach_and_constraints: [] })]);
+    const tasksFile: TasksFile = {
+      run_id: "no-approach-run",
+      base_branch: "main",
+      feature_branch: "feat/no-approach-run",
+      tasks: prepared.tasks,
+    };
+
+    const md = renderPlanMarkdown(tasksFile, prepared);
+    expect(md).not.toContain("Approach & Constraints");
+    expect(md).toContain("- **Files:** none\n- **Acceptance Criteria:**\n  - t1 works");
+    expect(md).toContain("- **Files:** none\n- **Acceptance Criteria:**\n  - t2 works");
   });
 
   test("renderPlanMarkdown renders waves and auto-serialization notes", () => {

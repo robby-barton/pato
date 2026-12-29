@@ -166,6 +166,18 @@ export const TaskSchema = z.object({
   files: z.array(z.string()).default([]),
   instructions: z.string().min(1),
   acceptance_criteria: z.array(z.string()).default([]),
+  approach_and_constraints: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .max(300)
+        .refine((s) => s.trim().length > 0, {
+          message: "approach_and_constraints items must be non-empty",
+        }),
+    )
+    .max(6)
+    .optional(),
   repo: z.string().min(1).default("default"),
 });
 

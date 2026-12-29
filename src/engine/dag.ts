@@ -41,6 +41,9 @@ function cloneTasks(tasks: Task[]): Task[] {
     depends_on: [...new Set(task.depends_on)],
     files: [...task.files],
     acceptance_criteria: [...task.acceptance_criteria],
+    ...(task.approach_and_constraints !== undefined
+      ? { approach_and_constraints: [...task.approach_and_constraints] }
+      : {}),
   }));
 }
 
@@ -354,6 +357,12 @@ export function renderPlanMarkdown(tasksFile: TasksFile, prepared: PreparedDag):
         lines.push(`- **Repo:** \`${task.repo ?? "default"}\``);
       }
       lines.push(`- **Files:** ${files}`);
+      if (task.approach_and_constraints?.length) {
+        lines.push("- **Approach & Constraints:**");
+        for (const item of task.approach_and_constraints) {
+          lines.push(`  - ${item}`);
+        }
+      }
       if (task.acceptance_criteria.length > 0) {
         lines.push("- **Acceptance Criteria:**");
         for (const criterion of task.acceptance_criteria) {

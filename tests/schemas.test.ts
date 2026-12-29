@@ -14,8 +14,11 @@ import {
   RunStateSchema,
   RunStatusSchema,
   StateFileSchema,
+  TaskSchema,
   TaskStateSchema,
   type TasksFile,
+  TasksFileBaseSchema,
+  TasksFileSchema,
   type ThinkingLevel,
   ThinkingLevelSchema,
 } from "../src/schemas.ts";
@@ -435,6 +438,62 @@ describe("StateFileSchema PR metadata fields", () => {
       }).success,
     ).toBe(false);
   });
+});
+
+describe("task approach_and_constraints", () => {
+  const task = { id: "t1", title: "Task 1", instructions: "Do the thing" };
+  const tasksFile = { run_id: "run-1", base_branch: "main", feature_branch: "pato/run-1" };
+  const schemas = [
+    {
+      name: "TaskSchema",
+      parse: (extra: object) => {
+        const result = TaskSchema.safeParse({ ...task, ...extra });
+        return { success: result.success, task: result.data };
+      },
+    },
+    ...Object.entries({ TasksFileBaseSchema, TasksFileSchema }).map(([name, schema]) => ({
+      name,
+      parse: (extra: object) => {
+        const result = schema.safeParse({ ...tasksFile, tasks: [{ ...task, ...extra }] });
+        return { success: result.success, task: result.data?.tasks[0] };
+      },
+    })),
+  ];
+
+  for (const { name, parse } of schemas) {
+    test(`${name} accepts valid arrays without altering them`, () => {
+      for (const items of [
+        [],
+        ["  Reuse the existing helper  "],
+        ["one", "two", "three", "four", "five", "six"],
+        ["x".repeat(300)],
+      ]) {
+        const parsed = parse({ approach_and_constraints: items });
+        expect(parsed.success).toBe(true);
+        expect(parsed.task?.approach_and_constraints).toEqual(items);
+      }
+    });
+
+    test(`${name} leaves the field undefined on legacy input`, () => {
+      const parsed = parse({});
+      expect(parsed.success).toBe(true);
+      expect(parsed.task?.approach_and_constraints).toBeUndefined();
+    });
+
+    test(`${name} rejects invalid values`, () => {
+      for (const invalid of [
+        "not an array",
+        null,
+        [42],
+        [""],
+        ["   "],
+        ["x".repeat(301)],
+        ["one", "two", "three", "four", "five", "six", "seven"],
+      ]) {
+        expect(parse({ approach_and_constraints: invalid }).success).toBe(false);
+      }
+    });
+  }
 });
 
 describe("ReviewAttemptRecordSchema", () => {
