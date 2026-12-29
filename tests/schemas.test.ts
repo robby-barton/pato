@@ -591,3 +591,25 @@ describe("StateFileSchema PR metadata", () => {
     }
   });
 });
+
+describe("engine.auto_approve schemas", () => {
+  test.each([
+    ["GlobalConfigInputSchema", GlobalConfigInputSchema],
+    ["RepoGatesConfigSchema", RepoGatesConfigSchema],
+  ])("%s accepts booleans, leaves omission undefined, and rejects non-booleans", (_, schema) => {
+    expect(schema.parse({ engine: { auto_approve: true } }).engine?.auto_approve).toBe(true);
+    expect(schema.parse({ engine: { auto_approve: false } }).engine?.auto_approve).toBe(false);
+    expect(schema.parse({ engine: {} }).engine?.auto_approve).toBeUndefined();
+    expect(schema.safeParse({ engine: { auto_approve: "true" } }).success).toBe(false);
+    expect(schema.safeParse({ engine: { auto_approve: 1 } }).success).toBe(false);
+  });
+
+  test("ResolvedConfigSchema defaults an omitted auto_approve to false", () => {
+    const engine = ResolvedConfigSchema.shape.engine.parse({
+      max_concurrent_agents: 2,
+      max_concurrent_gates: 1,
+      worktree_root: "/tmp/worktrees",
+    });
+    expect(engine.auto_approve).toBe(false);
+  });
+});

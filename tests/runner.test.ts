@@ -99,6 +99,7 @@ function makeTestConfig(
       max_concurrent_agents: overrides?.maxAgents ?? 4,
       max_concurrent_gates: overrides?.maxGates ?? 2,
       worktree_root: worktreeRoot,
+      auto_approve: false,
     },
     defaults: {
       harness: "mock",

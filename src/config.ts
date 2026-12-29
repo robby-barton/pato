@@ -22,6 +22,8 @@ export interface CliConfigOverrides {
   maxGates?: number;
   /** Thinking level applied to every role; overrides global and repo-local per-role values */
   thinking?: ThinkingLevel;
+  /** Approve the plan without waiting for manual approval */
+  autoApprove?: boolean;
 }
 
 export interface LoadConfigOptions {
@@ -41,6 +43,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   max_concurrent_agents: 10,
   max_concurrent_gates: 4,
   worktree_root: "/tmp/pato-worktrees",
+  auto_approve: false,
 };
 
 export const DEFAULT_DEFAULTS_CONFIG: DefaultsConfig = {
@@ -190,6 +193,32 @@ export function resolveRunsDir(options: ResolveRunsDirOptions = {}): string {
   }
 
   return getDefaultRunsDir(env);
+}
+
+// Like RunsDirConfigSchema: validate only the auto_approve setting.
+const AutoApproveConfigSchema = z
+  .object({
+    engine: z
+      .object({
+        auto_approve: z.boolean().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+/**
+ * Returns engine.auto_approve from the global config YAML, or false when the file
+ * is missing, unreadable, or the setting is invalid.
+ */
+export function resolveGlobalAutoApprove(options: { globalConfigPath?: string } = {}): boolean {
+  const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
+  try {
+    const result = AutoApproveConfigSchema.safeParse(readYamlFile(globalConfigPath));
+    return result.success && result.data.engine?.auto_approve === true;
+  } catch {
+    return false;
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -427,6 +456,9 @@ export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
   if (options.cliOverrides?.maxGates !== undefined) {
     engine.max_concurrent_gates = options.cliOverrides.maxGates;
   }
+  if (options.cliOverrides?.autoApprove !== undefined) {
+    engine.auto_approve = options.cliOverrides.autoApprove;
+  }
 
   // Merge defaults: built-in -> global -> repo-local
   let defaults = deepMerge(
@@ -508,6 +540,43 @@ export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
   );
 }
 
+export interface ResolveAutoApproveOptions {
+  /** Repository root whose .pato/gates.yaml applies to single-repo runs */
+  repoRoot?: string;
+  /** Multi-repo runs ignore repo-local config */
+  isMultiRepo?: boolean;
+  globalConfigPath?: string;
+  gatesConfigPath?: string;
+  cliOverrides?: CliConfigOverrides;
+}
+
+/**
+ * Resolves engine.auto_approve without loading the full config, with precedence:
+ * built-in -> global -> repo-local (single-repo only) -> CLI override.
+ */
+export function resolveAutoApprove(options: ResolveAutoApproveOptions): boolean {
+  if (options.cliOverrides?.autoApprove !== undefined) {
+    return options.cliOverrides.autoApprove;
+  }
+
+  const globalInput = loadGlobalConfigFile(
+    options.globalConfigPath ?? getDefaultGlobalConfigPath(),
+  );
+  const repoInput: RepoGatesConfig =
+    !options.isMultiRepo && options.repoRoot
+      ? loadRepoGatesFile(
+          options.gatesConfigPath ?? getDefaultGatesConfigPath(options.repoRoot),
+          () => {},
+        )
+      : {};
+
+  return (
+    repoInput.engine?.auto_approve ??
+    globalInput.engine?.auto_approve ??
+    DEFAULT_ENGINE_CONFIG.auto_approve
+  );
+}
+
 export interface ResolveRepoConfigOptions {
   /** Override path to repo-local gates YAML (defaults to <repoRoot>/.pato/gates.yaml) */
   gatesConfigPath?: string;
@@ -536,6 +605,9 @@ function applyCliEngineOverrides(
   }
   if (cliOverrides.maxGates !== undefined) {
     next.max_concurrent_gates = cliOverrides.maxGates;
+  }
+  if (cliOverrides.autoApprove !== undefined) {
+    next.auto_approve = cliOverrides.autoApprove;
   }
   return next;
 }
