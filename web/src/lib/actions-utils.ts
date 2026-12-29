@@ -1,9 +1,15 @@
 /** Pure helpers for the run action bar and dialogs. */
 import type {
+  CreateRunPrRequest,
+  MergeRunPrRequest,
   PlanRunRequest,
+  PrMergeMethod,
+  PrMetadata,
   PruneRunsRequest,
+  StateFile,
   ThinkingLevel,
   UiDisplayStatus,
+  UiRunDetail,
   UiRunSummary,
 } from "./types.ts";
 
@@ -12,6 +18,8 @@ export interface RunAvailableActions {
   sync: boolean;
   merge: boolean;
   abort: boolean;
+  createPr: boolean;
+  mergePr: boolean;
 }
 
 const NO_ACTIONS: RunAvailableActions = {
@@ -19,18 +27,25 @@ const NO_ACTIONS: RunAvailableActions = {
   sync: false,
   merge: false,
   abort: false,
+  createPr: false,
+  mergePr: false,
 };
 
 /** Mirrors the status preconditions of the backend mutation endpoints. */
-export function getAvailableRunActions(displayStatus: UiDisplayStatus): RunAvailableActions {
+export function getAvailableRunActions(
+  displayStatus: UiDisplayStatus,
+  pr: PrMetadata | null = null,
+): RunAvailableActions {
   switch (displayStatus) {
     case "awaiting_approval":
       return { ...NO_ACTIONS, approve: true, abort: true };
     case "planning":
     case "running":
       return { ...NO_ACTIONS, abort: true };
-    case "completed":
-      return { ...NO_ACTIONS, sync: true, merge: true };
+    case "completed": {
+      const activePr = pr?.state === "open" || pr?.state === "draft";
+      return { ...NO_ACTIONS, sync: true, merge: true, createPr: !activePr, mergePr: activePr };
+    }
     case "partial_failure":
       return { ...NO_ACTIONS, sync: true, abort: true };
     case "merged":
@@ -42,6 +57,32 @@ export function getAvailableRunActions(displayStatus: UiDisplayStatus): RunAvail
 
 export function hasAvailableRunActions(actions: RunAvailableActions): boolean {
   return Object.values(actions).some(Boolean);
+}
+
+/** The run's primary PR, from a list summary or a detail with its stored state. */
+export function resolveRunPr(
+  run: Pick<UiRunDetail, "pr" | "prs"> & { state?: Pick<StateFile, "pr" | "prs"> },
+): PrMetadata | null {
+  return run.pr ?? run.state?.pr ?? run.prs?.default ?? run.state?.prs?.default ?? null;
+}
+
+export const PR_MERGE_METHODS: readonly { value: PrMergeMethod; label: string }[] = [
+  { value: "squash", label: "Squash" },
+  { value: "merge", label: "Merge commit" },
+  { value: "rebase", label: "Rebase" },
+];
+
+/** A blank `title` is left out, so that the server generates one. */
+export function buildCreatePrRequest(draft: boolean, title: string): CreateRunPrRequest {
+  const override = title.trim();
+  return { draft, ...(override ? { title: override } : {}) };
+}
+
+export function buildMergePrRequest(
+  method: PrMergeMethod,
+  deleteBranch: boolean,
+): MergeRunPrRequest {
+  return { method, deleteBranch };
 }
 
 export function getErrorMessage(err: unknown): string {
