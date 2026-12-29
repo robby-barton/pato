@@ -314,35 +314,37 @@ describe("reviewer system prompt", () => {
       "## Blocking Criteria",
       "Real bugs",
       "logic errors",
-      "race conditions",
       "`acceptance_criteria`",
-      "Data loss",
+      "Realistic data loss",
       "unsafe destructive operations",
       "security",
-      "error-handling",
+      "broken error handling",
       "Missing or ineffective tests",
     ]) {
       expect(blocking).toContain(term);
     }
     for (const term of [
-      "Style, formatting, naming, import order",
+      "Style, formatting, naming preferences, import order",
       "minor refactoring",
-      "Non-goals",
-      "speculative future-proofing",
-      "Contrived or implausible edge cases",
+      "non-goals",
+      "Speculative future-proofing",
+      "Adversarial, exotic, or second-order edge cases",
+      "Exotic Git topologies",
+      "Narrow TOCTOU race windows",
+      "Artificial naming collisions",
     ]) {
       expect(nonBlocking).toContain(term);
     }
   });
 
-  test("covers passed gates, review modes, and concise exploration", () => {
+  test("covers passed gates, review modes, and anti-rabbit-hole guidance", () => {
     expect(system).toContain("(typecheck, lint, formatting, and tests) have already passed");
-    expect(system).toContain("must not be re-run unless investigating a concrete defect");
+    expect(system).toContain("do not re-run them or flag anything a linter/formatter owns");
     expect(system).toContain("Attempt 1 (Full Review)");
-    expect(system).toContain("Attempt 2+ (Delta Verification)");
+    expect(system).toContain("Attempt 2+ (Delta Verification & Anti-Rabbit-Hole Rule)");
     expect(system).toContain("Do NOT re-audit untouched code");
-    expect(system).toContain("Read only the surrounding files strictly necessary");
-    expect(system).toContain("return the JSON verdict promptly");
+    expect(system).toContain("do NOT invent new second-order edge cases");
+    expect(system).toContain("Read only the surrounding files needed to verify correctness and integration");
   });
 });
 
