@@ -27,6 +27,7 @@ import {
   createDefaultAdapterRegistry,
   parseStructuredOutput,
 } from "./engine/adapters/index.ts";
+import type { SyncStrategy } from "./engine/conflict-resolver.ts";
 import { getDownstreamTaskIds, prepareDag, renderPlanMarkdown, validateDag } from "./engine/dag.ts";
 import {
   branchExists,
@@ -86,6 +87,12 @@ import {
   runOrchestrator,
   writeStateAtomic,
 } from "./engine/runner.ts";
+import {
+  formatSyncSummary,
+  type RepoSyncTarget,
+  type SyncRunResult,
+  syncRun,
+} from "./engine/sync.ts";
 import { formatLocalTimestamp } from "./engine/time.ts";
 import { buildReplanPrompt, getSystemPrompt, loadContextFiles } from "./prompts.ts";
 import {
@@ -181,6 +188,7 @@ const VALUE_FLAGS = new Set([
   "-n",
   "--older-than",
   "--keep",
+  "--strategy",
 ]);
 
 export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
@@ -210,6 +218,8 @@ const BOOLEAN_FLAGS = new Set([
   "--orphans",
   "--keep-branches",
   "--force",
+  "--no-resolve",
+  "--no-gates",
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
@@ -245,8 +255,8 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
       break;
     }
 
-    // `-n` is `--dry-run` for `prune`, but takes a value (`--tail`) everywhere else.
-    if (token === "-n" && positionals[0] === "prune") {
+    // `-n` is `--dry-run` for `prune` and `sync`, but takes a value (`--tail`) everywhere else.
+    if (token === "-n" && (positionals[0] === "prune" || positionals[0] === "sync")) {
       flags.set(token, true);
       continue;
     }
@@ -1252,6 +1262,13 @@ export function getUsageText(): string {
     "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
     "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
     "  merge <run-id> [--squash] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
+    "  sync <run-id> [options]                             Update feature branches with their base branches in isolated worktrees",
+    "                                                        --strategy <rebase|merge>                         How to bring in the base branch (default: rebase)",
+    "                                                        --repo <alias>                                    Sync only one repo of a multi-repo run",
+    "                                                        --no-resolve                                      Abort on conflicts and report them instead of running the AI resolver",
+    "                                                        --no-gates                                        Skip re-running .pato/gates.yaml after syncing",
+    "                                                        --dry-run/-n                                      Report whether each repo is behind or would conflict, without changing branches",
+    "                                                        --json                                            Print a machine-readable summary",
     "  pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]  Push feature branches and open GitHub pull requests via gh",
     "  logs [<run-id>] [options]                           Show agent and daemon logs for a run (newest active run by default)",
     "                                                        --role/-r <role>                                  Only this stage: planner, builder, investigator, reviewer, gate, daemon",
@@ -3634,6 +3651,195 @@ async function handleMerge(
   return 0;
 }
 
+/** `building` and `reviewing` are not in `RunStatusSchema`, so statuses are matched as stored. */
+const UNSYNCABLE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "planning",
+  "running",
+  "building",
+  "reviewing",
+]);
+
+/** Reads the run state, refusing runs whose branches may still be changed by an agent. */
+function readSyncableState(runId: string, statePath: string): StateFile {
+  const refuse = (reason: string) =>
+    new Error(
+      `Cannot sync run "${runId}": ${reason}. Active runs and runs with a live daemon or agent PID cannot be synced.`,
+    );
+
+  const { status } = JSON.parse(readFileSync(statePath, "utf-8")) as { status?: unknown };
+  if (typeof status === "string" && UNSYNCABLE_RUN_STATUSES.has(status)) {
+    throw refuse(`status is "${status}"`);
+  }
+
+  const state = readStateFile(statePath);
+  if (isPidAlive(state.pid)) {
+    throw refuse(`process ${state.pid} is still alive`);
+  }
+  const activeTask = Object.entries(state.tasks).find(([, task]) =>
+    STALE_ACTIVE_TASK_STATUSES.has(task.status),
+  );
+  if (activeTask !== undefined) {
+    throw refuse(`task "${activeTask[0]}" is "${activeTask[1].status}"`);
+  }
+  return state;
+}
+
+function formatSyncJson(result: SyncRunResult): string {
+  const output = {
+    run_id: result.runId,
+    strategy: result.strategy,
+    dry_run: result.dryRun,
+    ok: result.ok,
+    repos: result.repos.map((repo) => ({
+      alias: repo.alias,
+      path: repo.path,
+      base_branch: repo.baseBranch,
+      feature_branch: repo.featureBranch,
+      status: repo.status,
+      previous_sha: repo.previousSha,
+      new_sha: repo.newSha,
+      conflicted_files: repo.conflictedFiles,
+      resolved_files: repo.resolvedFiles,
+      gates: {
+        ran: repo.gates.ran,
+        skipped: repo.gates.skipped,
+        passed: repo.gates.passed,
+        commands: repo.gates.commands.map((gate) => ({
+          command: gate.command,
+          exit_code: gate.exitCode,
+          passed: gate.passed,
+          duration_ms: gate.durationMs,
+          timed_out: gate.timedOut,
+        })),
+      },
+      log_paths: repo.logPaths,
+      ...(repo.error !== undefined ? { error: repo.error } : {}),
+    })),
+    sync_log: result.syncLogPath,
+  };
+  return `${JSON.stringify(output, null, 2)}\n`;
+}
+
+/**
+ * `pato sync <run-id> [options]`: brings a run's feature branches up to date with their base
+ * branches. Exits 1 when any repo ends in conflict or failure, including in a dry run.
+ */
+async function handleSync(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  multiFlags: Map<string, string[]>,
+  cliOverrides: CliConfigOverrides,
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
+): Promise<number> {
+  const usage =
+    "Usage: pato sync <run-id> [--strategy <rebase|merge>] [--repo <alias>] [--no-resolve] [--no-gates] [--dry-run|-n] [--json]";
+  const [rawRunId, extraArg] = args;
+  if (!rawRunId) {
+    throw new Error(usage);
+  }
+  if (extraArg !== undefined) {
+    throw new Error(`Unexpected argument "${extraArg}". ${usage}`);
+  }
+  // `-n` only carries a value when written as `-n=<v>` or before `sync`; ignoring it
+  // would turn an intended dry run into a real one.
+  if (typeof flags.get("-n") === "string") {
+    throw new Error(`-n does not take a value for sync. ${usage}`);
+  }
+
+  const strategyFlag = flags.get("--strategy") ?? "rebase";
+  if (strategyFlag !== "rebase" && strategyFlag !== "merge") {
+    throw new Error(`--strategy must be "rebase" or "merge", got "${strategyFlag}"`);
+  }
+  const strategy: SyncStrategy = strategyFlag;
+
+  const repoFlags = multiFlags.get("--repo") ?? [];
+  if (repoFlags.length > 1) {
+    throw new Error("--repo may only be specified once for pato sync");
+  }
+  const repoAlias = repoFlags[0];
+
+  const { runId, paths } = resolveRunByInput(rawRunId, deps);
+  const state = readSyncableState(runId, paths.statePath);
+
+  let tasksFile: TasksFile;
+  try {
+    tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Cannot sync run "${runId}": failed to read ${paths.tasksPath}: ${detail}`);
+  }
+  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
+    runId,
+    state,
+    tasksFile,
+    deps.cwd,
+  );
+  if (repoAlias !== undefined && !Object.hasOwn(repos, repoAlias)) {
+    throw new Error(
+      `Unknown repository alias "${repoAlias}" for run "${runId}". Available aliases: ${Object.keys(repos).join(", ")}`,
+    );
+  }
+
+  // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
+  // untouched repo that still has a feature branch.
+  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
+  const targets: RepoSyncTarget[] = [];
+  for (const [alias, repo] of Object.entries(repos)) {
+    if (repoAlias !== undefined && alias !== repoAlias) {
+      continue;
+    }
+    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
+    if (isTouched || (await branchExists(repo.path, repo.feature_branch))) {
+      targets.push({ alias, repo });
+    }
+  }
+  if (targets.length === 0) {
+    throw new Error(`Cannot sync run "${runId}": no repositories with a feature branch to sync`);
+  }
+
+  // Loading the base config and resolving each repo's config can report the same problem.
+  const warnings = new Set<string>();
+  const warn = (message: string) => {
+    if (!warnings.has(message)) {
+      warnings.add(message);
+      deps.stderr(`[warn] ${message}\n`);
+    }
+  };
+  const baseConfig = loadRunConfig({
+    repoRoot: primaryRepoRoot,
+    runDir: paths.runDir,
+    isMultiRepo,
+    globalConfigPath: deps.globalConfigPath,
+    gatesConfigPath: deps.gatesConfigPath,
+    cliOverrides,
+    warn,
+  });
+
+  const result = await syncRun({
+    runId,
+    runDir: paths.runDir,
+    targets,
+    strategy,
+    resolveConflicts: flags.get("--no-resolve") !== true,
+    runGates: flags.get("--no-gates") !== true,
+    dryRun: flags.get("--dry-run") === true || flags.get("-n") === true,
+    baseConfig,
+    gatesConfigPath: deps.gatesConfigPath,
+    cliOverrides,
+    adapters: deps.adapters,
+    specContent: existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null,
+    tasksFile,
+    isMultiRepo,
+    warn,
+  });
+
+  deps.stdout(
+    flags.get("--json") === true ? formatSyncJson(result) : `${formatSyncSummary(result)}\n`,
+  );
+  return result.ok ? 0 : 1;
+}
+
 async function handleAbort(
   args: string[],
   deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
@@ -4167,6 +4373,14 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
         return await handleRetry(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "merge":
         return await handleMerge(restArgs, parsed.flags, deps);
+      case "sync":
+        return await handleSync(
+          restArgs,
+          parsed.flags,
+          parsed.multiFlags,
+          parsed.cliOverrides,
+          deps,
+        );
       case "pr":
         return await handlePr(restArgs, parsed.flags, deps);
       case "abort":
