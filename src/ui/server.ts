@@ -5,6 +5,8 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveConfigPath } from "../cli.ts";
+import { resolveGlobalAutoApprove } from "../config.ts";
 import {
   createUiActionDispatcher,
   type UiActionDispatcher,
@@ -108,7 +110,9 @@ function isTraversalSegment(segment: string): boolean {
 /** The one method an API route answers to; `undefined` for unknown routes. */
 function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
   const [, resource, id, sub, task, ...rest] = segments;
-  if (resource === "health" || resource === "events") return id === undefined ? "GET" : undefined;
+  if (resource === "health" || resource === "events" || resource === "config") {
+    return id === undefined ? "GET" : undefined;
+  }
   if (resource !== "runs" || rest.length > 0) return undefined;
   if (sub === undefined) return Object.hasOwn(COLLECTION_ACTIONS, id ?? "") ? "POST" : "GET";
   if (sub === "logs") return "GET";
@@ -156,6 +160,7 @@ async function handleApiPost(
 }
 
 async function handleApiGet(
+  { globalConfigPath, cwd = process.cwd() }: StartUiServerOptions,
   runsRoot: string,
   segments: string[],
   url: URL,
@@ -166,6 +171,10 @@ async function handleApiGet(
 
   if (resource === "health" && id === undefined) return Response.json({ ok: true });
   if (resource === "events" && id === undefined) return openEvents(query("runId"));
+  if (resource === "config" && id === undefined) {
+    const path = resolveConfigPath(globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG, cwd);
+    return Response.json({ auto_approve: resolveGlobalAutoApprove({ globalConfigPath: path }) });
+  }
   if (resource === "runs" && rest.length === 0) {
     if (id === undefined) return Response.json({ runs: listUiRuns(runsRoot) });
     if (sub === undefined) return Response.json(getUiRunDetail(runsRoot, id));
@@ -246,7 +255,9 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     };
     try {
       if (!isApi) return serveStatic(staticDir, segments.join("/"));
-      if (req.method === "GET") return await handleApiGet(runsRoot, segments, url, openEvents);
+      if (req.method === "GET") {
+        return await handleApiGet(options, runsRoot, segments, url, openEvents);
+      }
       // Merge and sync can outlast Bun's 10s idle timeout.
       server.timeout(req, 0);
       return await handleApiPost(dispatcher, segments, req);

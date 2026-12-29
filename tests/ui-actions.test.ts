@@ -650,6 +650,141 @@ describe("plan", () => {
     expect(readStateFile(statePath).planning_error).toBeNull();
     expect(dispatcher.locks.activeRuns.size).toBe(0);
   });
+
+  test("rejects a non-boolean autoApprove with 400 without reserving a run", async () => {
+    const runsRoot = tempDir();
+    const calls: string[] = [];
+    const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
+
+    const err = await apiError(dispatcher.plan('{"prompt":"x","autoApprove":"true"}'));
+    expect(err.status).toBe(400);
+    expect(err.message).toContain("autoApprove");
+    expect(calls).toEqual([]);
+    expect(readdirSync(runsRoot)).toEqual([]);
+  });
+});
+
+describe("plan auto-approve", () => {
+  interface AutoApproveSetup {
+    globalAutoApprove?: boolean;
+    repoAutoApprove?: boolean;
+    autoApprove?: boolean;
+    /** Status the fake planner leaves the run in. */
+    plannedStatus?: "awaiting_approval" | "aborted";
+    plan?: () => Promise<never>;
+    approve?: UiActionHandlers["approve"];
+  }
+
+  /** Plans a run with a fake planner and records the `approve` calls that follow. */
+  async function planRun(setup: AutoApproveSetup) {
+    const repo = await initPlanRepo();
+    const runsRoot = tempDir();
+    const globalConfigPath = join(tempDir(), "config.yaml");
+    if (setup.globalAutoApprove !== undefined) {
+      writeFileSync(globalConfigPath, `engine:\n  auto_approve: ${setup.globalAutoApprove}\n`);
+    }
+    if (setup.repoAutoApprove !== undefined) {
+      mkdirSync(join(repo, ".pato"));
+      writeFileSync(
+        join(repo, ".pato", "gates.yaml"),
+        `engine:\n  auto_approve: ${setup.repoAutoApprove}\n`,
+      );
+    }
+    const approvals: Parameters<UiActionHandlers["approve"]>[0][] = [];
+    const dispatcher = createUiActionDispatcher({
+      runsRoot,
+      cwd: runsRoot,
+      globalConfigPath,
+      actions: {
+        plan:
+          setup.plan ??
+          (async ({ runDir }) => {
+            const statePath = join(runDir, "state.json");
+            writeStateAtomic(statePath, {
+              ...readStateFile(statePath),
+              status: setup.plannedStatus ?? "awaiting_approval",
+              pid: null,
+            });
+            return {} as TasksFile;
+          }),
+        approve: async (options) => {
+          approvals.push(options);
+          return setup.approve?.(options) ?? { runId: options.runId, status: "completed" };
+        },
+      },
+    });
+    const response = await dispatcher.plan(
+      JSON.stringify({ prompt: "Add dark mode", repo, autoApprove: setup.autoApprove }),
+    );
+    await Bun.sleep(0);
+    const runId = response.body.run_id as string;
+    const statePath = join(runsRoot, runId, "state.json");
+    return { dispatcher, approvals, runId, runsRoot, globalConfigPath, statePath };
+  }
+
+  test("approves after planning and holds the run lock until approve finishes", async () => {
+    const engine = Promise.withResolvers<{ runId: string; status: "completed" }>();
+    const { dispatcher, approvals, runId, runsRoot, globalConfigPath } = await planRun({
+      autoApprove: true,
+      approve: () => engine.promise,
+    });
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]).toMatchObject({
+      runId,
+      runsDir: runsRoot,
+      cwd: runsRoot,
+      globalConfigPath,
+      cliOverrides: { autoApprove: true },
+    });
+    expect(approvals[0]!.adapters).toBeDefined();
+    expect([...dispatcher.locks.activeRuns]).toEqual([runId]);
+    expect((await apiError(dispatcher.approve(runId))).code).toBe("CONFLICT");
+
+    engine.resolve({ runId, status: "completed" });
+    await Bun.sleep(0);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test.each([
+    ["global", { globalAutoApprove: true }],
+    ["repo-local", { globalAutoApprove: false, repoAutoApprove: true }],
+  ])("approves when %s config enables it and the flag is omitted", async (_, setup) => {
+    const { dispatcher, approvals } = await planRun(setup);
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]!.cliOverrides).not.toHaveProperty("autoApprove");
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test.each([
+    ["nothing enables it", {}],
+    ["autoApprove false overrides global config", { globalAutoApprove: true, autoApprove: false }],
+    ["repo config overrides global config", { globalAutoApprove: true, repoAutoApprove: false }],
+    ["the run was aborted", { autoApprove: true, plannedStatus: "aborted" as const }],
+    ["planning fails", { autoApprove: true, plan: () => Promise.reject(new Error("no plan")) }],
+  ])("does not approve when %s", async (_, setup) => {
+    const { dispatcher, approvals } = await planRun(setup);
+
+    expect(approvals).toEqual([]);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test("records an approve failure and releases the lock", async () => {
+    const { dispatcher, statePath } = await planRun({
+      autoApprove: true,
+      approve: async () => {
+        throw new Error("invalid tasks.json");
+      },
+    });
+
+    expect(readStateFile(statePath)).toMatchObject({
+      status: "awaiting_approval",
+      error: "invalid tasks.json",
+    });
+    expect(readStateFile(statePath).planning_error).toBeNull();
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
 });
 
 describe("pull requests", () => {

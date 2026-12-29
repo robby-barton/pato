@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PruneRunsResponse } from "../lib/types.ts";
-import { FIELD_CLASSES } from "./NewPlanDialog.tsx";
+import { AutoApproveField, FIELD_CLASSES, planDescription } from "./NewPlanDialog.tsx";
 import { AGE_INPUT_CLASSES, AGE_LABEL_CLASSES, PreviewPanel } from "./PruneRunsDialog.tsx";
 import { DIALOG_CONTENT_CLASSES, DialogHeader } from "./ui/dialog.tsx";
 import { SHEET_CLOSE_CLASSES, SHEET_CONTENT_CLASSES } from "./ui/sheet.tsx";
@@ -68,6 +68,32 @@ describe("modal form fields", () => {
     ]);
     expectClasses(AGE_INPUT_CLASSES, ["h-8", "sm:flex-1"]);
     expect(AGE_INPUT_CLASSES.split(" ")).not.toContain("flex-1");
+  });
+});
+
+describe("New Plan auto-approve", () => {
+  const render = (checked: boolean, enabledGlobally: boolean) =>
+    renderToStaticMarkup(
+      createElement(AutoApproveField, { checked, enabledGlobally, onChange: () => {} }),
+    );
+
+  test("renders a labeled checkbox reflecting the effective value", () => {
+    const on = render(true, false);
+    expect(on).toContain("Auto-approve plan");
+    expect(on).toContain('type="checkbox"');
+    expect(on).toContain('checked=""');
+    expectClasses(/<input[^>]*class="([^"]*)"/.exec(on)?.[1], ["size-4", "accent-primary"]);
+    expect(render(false, true)).not.toContain('checked=""');
+  });
+
+  test("notes the global default only when it is enabled", () => {
+    expect(render(false, true)).toContain("(enabled globally)");
+    expect(render(true, false)).not.toContain("(enabled globally)");
+  });
+
+  test("describes whether execution waits for approval", () => {
+    expect(planDescription(true)).toContain("starts automatically once planning finishes");
+    expect(planDescription(false)).toContain("waits for your approval");
   });
 });
 

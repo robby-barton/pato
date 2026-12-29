@@ -1,5 +1,5 @@
 import { Loader2, Plus } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,13 +17,42 @@ import {
   THINKING_LEVELS,
   validatePlanPrompt,
 } from "@/lib/actions-utils";
-import { planRun } from "@/lib/api";
+import { fetchUiConfig, planRun } from "@/lib/api";
 import type { PlanRunResponse, ThinkingLevel } from "@/lib/types";
 
 export const FIELD_CLASSES =
   "w-full rounded-lg border border-input bg-transparent px-2.5 text-base sm:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
 
 const MAX_REPO_SUGGESTIONS = 5;
+
+export function planDescription(autoApprove: boolean): string {
+  return autoApprove
+    ? "Describe a change to plan. Execution starts automatically once planning finishes."
+    : "Describe a change to plan. The run waits for your approval before executing.";
+}
+
+export function AutoApproveField({
+  checked,
+  enabledGlobally,
+  onChange,
+}: {
+  checked: boolean;
+  enabledGlobally: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="flex items-center gap-2">
+      <input
+        type="checkbox"
+        className="size-4 accent-primary"
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      Auto-approve plan
+      {enabledGlobally && <span className="text-muted-foreground">(enabled globally)</span>}
+    </label>
+  );
+}
 
 interface NewPlanDialogProps {
   recentRepos: string[];
@@ -39,11 +68,28 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
   const [promptTouched, setPromptTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [globalAutoApprove, setGlobalAutoApprove] = useState(false);
+  const [autoApproveOverride, setAutoApproveOverride] = useState<boolean>();
+  const autoApprove = autoApproveOverride ?? globalAutoApprove;
   const promptError = promptTouched ? validatePlanPrompt(prompt) : null;
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setGlobalAutoApprove(false);
+    fetchUiConfig(controller.signal).then(
+      (config) => setGlobalAutoApprove(config.auto_approve),
+      () => {}, // The default only pre-fills the checkbox, so a failure never blocks planning.
+    );
+    return () => controller.abort();
+  }, [open]);
 
   const changeOpen = (next: boolean) => {
     if (submitting) return;
-    if (next) setRepo(recentRepos[0] ?? "");
+    if (next) {
+      setRepo(recentRepos[0] ?? "");
+      setAutoApproveOverride(undefined);
+    }
     setPromptTouched(false);
     setSubmitError(null);
     setOpen(next);
@@ -56,11 +102,14 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const result = await planRun(buildPlanRequest({ prompt, repo, base, thinking }));
+      const result = await planRun(
+        buildPlanRequest({ prompt, repo, base, thinking, autoApprove: autoApproveOverride }),
+      );
       setOpen(false);
       setPrompt("");
       setBase("");
       setThinking("");
+      setAutoApproveOverride(undefined);
       onCreated(result);
     } catch (err) {
       setSubmitError(getErrorMessage(err));
@@ -80,9 +129,7 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
       <DialogContent className="sm:max-w-lg" showCloseButton={!submitting}>
         <DialogHeader>
           <DialogTitle>New plan</DialogTitle>
-          <DialogDescription>
-            Describe a change to plan. The run waits for your approval before executing.
-          </DialogDescription>
+          <DialogDescription>{planDescription(autoApprove)}</DialogDescription>
         </DialogHeader>
         <form onSubmit={submit}>
           <fieldset disabled={submitting} className="flex min-w-0 flex-col gap-4">
@@ -154,6 +201,11 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
                 </select>
               </label>
             </div>
+            <AutoApproveField
+              checked={autoApprove}
+              enabledGlobally={globalAutoApprove}
+              onChange={setAutoApproveOverride}
+            />
             {submitError !== null && (
               <p
                 role="alert"

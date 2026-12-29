@@ -119,6 +119,7 @@ export function buildPlanRequest(input: {
   repo: string;
   base: string;
   thinking: ThinkingLevel | "";
+  autoApprove?: boolean;
 }): PlanRunRequest {
   const repo = input.repo.trim();
   const base = input.base.trim();
@@ -127,6 +128,7 @@ export function buildPlanRequest(input: {
     ...(repo ? { repo } : {}),
     ...(base ? { base } : {}),
     ...(input.thinking ? { thinking: input.thinking } : {}),
+    ...(input.autoApprove !== undefined ? { autoApprove: input.autoApprove } : {}),
   };
 }
 

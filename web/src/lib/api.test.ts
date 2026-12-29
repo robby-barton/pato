@@ -11,6 +11,7 @@ import {
   fetchRunLogs,
   fetchRuns,
   fetchTaskLogs,
+  fetchUiConfig,
   mergeRun,
   mergeRunPr,
   planRun,
@@ -57,6 +58,17 @@ describe("api", () => {
       expect(init?.signal).toBe(signal);
       expect(init?.method).toBeUndefined();
     }
+  });
+
+  test("fetchUiConfig GETs /api/config with the signal and returns the body", async () => {
+    stubFetch(() => Response.json({ auto_approve: true }));
+    const { signal } = new AbortController();
+
+    expect(await fetchUiConfig(signal)).toEqual({ auto_approve: true });
+
+    expect(calls.map((call) => call.url)).toEqual(["/api/config"]);
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.signal).toBe(signal);
   });
 
   test("encodes run and task IDs and appends only the given filters", async () => {
@@ -181,6 +193,18 @@ describe("api mutations", () => {
 
     expect(sent()).toEqual([post("/api/runs/plan", request)]);
     expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("planRun sends an explicit autoApprove override of either value", async () => {
+    stubFetch(() => Response.json({ ok: true }, { status: 202 }));
+
+    await planRun({ prompt: "Add search", autoApprove: true });
+    await planRun({ prompt: "Add filters", autoApprove: false });
+
+    expect(sent()).toEqual([
+      post("/api/runs/plan", { prompt: "Add search", autoApprove: true }),
+      post("/api/runs/plan", { prompt: "Add filters", autoApprove: false }),
+    ]);
   });
 
   test("planRun throws ApiError with the server message or the status fallback", async () => {

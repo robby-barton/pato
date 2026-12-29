@@ -10,6 +10,7 @@ export const EngineConfigSchema = z.object({
   max_concurrent_gates: z.number().int().positive(),
   worktree_root: z.string().min(1),
   runs_dir: z.string().min(1).optional(),
+  auto_approve: z.boolean().default(false),
 });
 
 const OptionalAbsolutePathSchema = z
@@ -29,7 +30,11 @@ export const WorkspacesConfigSchema = z.record(z.string().min(1), WorkspaceRepos
 export type WorkspaceRepos = z.infer<typeof WorkspaceReposSchema>;
 export type WorkspacesConfig = z.infer<typeof WorkspacesConfigSchema>;
 
-export const PartialEngineConfigSchema = EngineConfigSchema.partial();
+// Re-declare auto_approve without its default so an omitted value stays undefined
+// and does not clobber lower-precedence config layers.
+export const PartialEngineConfigSchema = EngineConfigSchema.partial().extend({
+  auto_approve: z.boolean().optional(),
+});
 
 // Repo-local config cannot override global run storage settings.
 export const RepoEngineConfigSchema = PartialEngineConfigSchema.omit({ runs_dir: true });

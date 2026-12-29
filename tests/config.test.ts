@@ -10,6 +10,8 @@ import {
   getDefaultStateDir,
   loadConfig,
   loadWorkspaces,
+  resolveAutoApprove,
+  resolveGlobalAutoApprove,
   resolveRepoConfig,
   resolveRunsDir,
   resolveStateDir,
@@ -1461,5 +1463,133 @@ defaults:
     // builder has no built-in max_turns, so it inherits defaults.max_turns
     expect(resolved.roles.builder.max_turns).toBe(40);
     expect(resolved.roles.builder.thinking).toBe("medium");
+  });
+});
+
+describe("engine.auto_approve", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+  let repoRoot: string;
+  let gatesPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "pato-auto-approve-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+    repoRoot = join(tempDir, "repo");
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+    gatesPath = join(repoRoot, ".pato", "gates.yaml");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeGlobal(value: string) {
+    writeFileSync(globalConfigPath, `engine:\n  auto_approve: ${value}\n`, "utf-8");
+  }
+
+  function writeGates(value: string) {
+    writeFileSync(gatesPath, `engine:\n  auto_approve: ${value}\n`, "utf-8");
+  }
+
+  const load = (autoApprove?: boolean) =>
+    loadConfig({ globalConfigPath, repoRoot, cliOverrides: { autoApprove }, warn: () => {} }).engine
+      .auto_approve;
+
+  const resolveSingle = (autoApprove?: boolean) =>
+    resolveAutoApprove({ globalConfigPath, repoRoot, cliOverrides: { autoApprove } });
+
+  test("defaults to false when neither config file sets it", () => {
+    expect(load()).toBe(false);
+    expect(resolveSingle()).toBe(false);
+    expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(false);
+  });
+
+  test("applies global, then repo-local, then CLI override", () => {
+    writeGlobal("true");
+    expect(load()).toBe(true);
+    expect(resolveSingle()).toBe(true);
+
+    writeGates("false");
+    expect(load()).toBe(false);
+    expect(resolveSingle()).toBe(false);
+    expect(load(true)).toBe(true);
+    expect(resolveSingle(true)).toBe(true);
+
+    writeGlobal("false");
+    writeGates("true");
+    expect(load()).toBe(true);
+    expect(resolveSingle()).toBe(true);
+    expect(load(false)).toBe(false);
+    expect(resolveSingle(false)).toBe(false);
+  });
+
+  test("repo-local engine block without auto_approve keeps the global value", () => {
+    writeGlobal("true");
+    writeFileSync(gatesPath, "engine:\n  max_concurrent_agents: 3\n", "utf-8");
+    expect(load()).toBe(true);
+    expect(resolveSingle()).toBe(true);
+  });
+
+  test("resolveRepoConfig layers repo-local and CLI values over the base config", () => {
+    writeGlobal("true");
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+    const resolveRepo = (autoApprove?: boolean) =>
+      resolveRepoConfig(baseConfig, repoRoot, { cliOverrides: { autoApprove } }).engine
+        .auto_approve;
+
+    writeGates("false");
+    expect(resolveRepo()).toBe(false);
+    expect(resolveRepo(true)).toBe(true);
+  });
+
+  test("resolveAutoApprove ignores repo-local config for multi-repo runs", () => {
+    writeGlobal("true");
+    writeGates("false");
+    expect(resolveAutoApprove({ globalConfigPath, repoRoot, isMultiRepo: true })).toBe(true);
+
+    writeGlobal("false");
+    writeGates("true");
+    expect(resolveAutoApprove({ globalConfigPath, repoRoot, isMultiRepo: true })).toBe(false);
+  });
+
+  test("resolveAutoApprove does not warn about a missing gates file", () => {
+    writeGlobal("true");
+    const originalWarn = console.warn;
+    const warnings: unknown[] = [];
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    try {
+      expect(resolveSingle()).toBe(true);
+    } finally {
+      console.warn = originalWarn;
+    }
+    expect(warnings).toEqual([]);
+  });
+
+  test("rejects non-boolean values from either config file", () => {
+    writeGlobal('"yes"');
+    expect(() => load()).toThrow(/Invalid global config .*engine\.auto_approve/);
+    expect(() => resolveSingle()).toThrow(/Invalid global config .*engine\.auto_approve/);
+    expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(false);
+
+    writeGlobal("false");
+    writeGates("1");
+    expect(() => load()).toThrow(/Invalid repo gates config .*engine\.auto_approve/);
+    expect(() => resolveSingle()).toThrow(/Invalid repo gates config .*engine\.auto_approve/);
+  });
+
+  test("resolveGlobalAutoApprove ignores unrelated invalid fields and unparsable YAML", () => {
+    writeFileSync(
+      globalConfigPath,
+      "engine:\n  auto_approve: true\n  max_concurrent_agents: -1\n",
+      "utf-8",
+    );
+    expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(true);
+
+    writeFileSync(globalConfigPath, "roles:\n  builder:\n    max_turns: -5\n", "utf-8");
+    expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(false);
+
+    writeFileSync(globalConfigPath, "engine: [unclosed\n", "utf-8");
+    expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(false);
   });
 });
