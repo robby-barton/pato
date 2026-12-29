@@ -72,6 +72,7 @@ Minimal global config (all keys are optional; these are the defaults):
 engine:
   max_concurrent_agents: 10
   max_concurrent_gates: 4
+  auto_approve: false   # true: execute plans without waiting for `pato approve`
   worktree_root: "/tmp/pato-worktrees"
   # runs_dir: "~/.local/state/pato/runs"
 
@@ -137,7 +138,7 @@ clear error listing candidate runs.
 
 | Command | Purpose |
 | --- | --- |
-| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
+| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground] [--auto-approve \| --no-auto-approve]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
 | `pato replan <run-id> "<feedback>"` | Revise an `awaiting_approval` plan with feedback |
 | `pato approve <run-id> [--foreground]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
 | `pato list [--here] [--json]` | List runs, newest first |
@@ -155,6 +156,12 @@ clear error listing candidate runs.
 
 Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`,
 and `-h, --help`.
+
+`pato plan --auto-approve` starts execution as soon as planning succeeds, without `pato approve`: in
+this terminal with `--foreground`, otherwise in the background daemon. Set `engine.auto_approve: true`
+in the global config to make that the default for every plan (single-repo runs can override it in
+`.pato/gates.yaml`), and use `--no-auto-approve` to review one plan first. A failed or aborted
+planning run is never approved, and `pato replan` always waits for approval.
 
 As with `git`, help comes in two levels, and it is the authoritative, up-to-date usage text:
 

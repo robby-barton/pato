@@ -25,6 +25,7 @@ import {
   type CliConfigOverrides,
   expandTilde,
   loadConfig,
+  resolveAutoApprove,
   resolveRunsDir,
   resolveStateDir,
   resolveWorkspace,
@@ -223,6 +224,8 @@ export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
 
 const BOOLEAN_FLAGS = new Set([
   "--foreground",
+  "--auto-approve",
+  "--no-auto-approve",
   "--skip-review",
   "--here",
   "--all",
@@ -387,6 +390,15 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
       );
     }
     cliOverrides.thinking = parsed.data;
+  }
+
+  if (flags.has("--auto-approve") && flags.has("--no-auto-approve")) {
+    throw new Error("--auto-approve and --no-auto-approve are mutually exclusive");
+  }
+  if (flags.has("--auto-approve")) {
+    cliOverrides.autoApprove = true;
+  } else if (flags.has("--no-auto-approve")) {
+    cliOverrides.autoApprove = false;
   }
 
   return { positionals, flags, multiFlags, cliOverrides };
@@ -1342,6 +1354,9 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   const cliEntryPath = fileURLToPath(import.meta.url);
 
   const plannerArgs: string[] = [cliEntryPath, "_plan", opts.runId];
+  if (opts.cliOverrides.autoApprove !== undefined) {
+    plannerArgs.push(opts.cliOverrides.autoApprove ? "--auto-approve" : "--no-auto-approve");
+  }
   if (opts.cliOverrides.maxAgents !== undefined) {
     plannerArgs.push("--max-agents", String(opts.cliOverrides.maxAgents));
   }
@@ -1778,6 +1793,14 @@ async function handlePlan(
   });
   writeStateAtomic(statePath, initialState);
 
+  const autoApproveOptions = {
+    repoRoot: primaryRepo.path,
+    isMultiRepo: !isSingleRepo,
+    globalConfigPath: deps.globalConfigPath,
+    gatesConfigPath: deps.gatesConfigPath,
+    cliOverrides,
+  };
+
   if (foreground) {
     const shutdown = installShutdownSignalHandlers();
     try {
@@ -1801,6 +1824,25 @@ async function handlePlan(
       deps.stdout(planMd);
       const shortId = computeShortIdForRun(runsRoot, runId);
       deps.stdout(`\nRun ID: ${shortId} (${runId})\n`);
+      if (
+        shutdown.receivedSignal() === undefined &&
+        readStateFile(statePath).status === "awaiting_approval" &&
+        resolveAutoApprove(autoApproveOptions)
+      ) {
+        deps.stdout("Status: auto-approved; executing in the foreground\n");
+        // Execution gets the default signal behavior, as with `pato approve --foreground`.
+        shutdown.dispose();
+        const result = await executeApproveRun({
+          ...deps,
+          runId,
+          runsDir: runsRoot,
+          cliOverrides,
+          log: deps.stdout,
+          warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
+        });
+        deps.stdout(`Run "${result.runId}" finished with status: ${result.status}\n`);
+        return 0;
+      }
       deps.stdout(`Status: awaiting_approval (run \`pato approve ${shortId}\` to start)\n`);
       return 0;
     } catch (err) {
@@ -1871,6 +1913,15 @@ async function handlePlan(
   deps.stdout(
     `Check progress with \`pato list\` or \`pato status ${shortId}\`, then view the plan with \`pato show ${shortId}\`.\n`,
   );
+  let autoApprove = false;
+  try {
+    autoApprove = resolveAutoApprove(autoApproveOptions);
+  } catch {
+    // Malformed config fails inside the worker, which records the planning error.
+  }
+  if (autoApprove) {
+    deps.stdout("Auto-approve is enabled: execution will start automatically after planning.\n");
+  }
   return 0;
 }
 
@@ -2085,6 +2136,38 @@ export async function executeApproveRun(
   return { runId, status: result.state.status };
 }
 
+/** Approves a run and hands execution to a detached `_daemon`. */
+async function startApprovedRunDaemon(
+  options: RunActionOptions & {
+    gatesConfigPath?: string;
+    cliOverrides: CliConfigOverrides;
+    spawnDaemon: (opts: SpawnDaemonOptions) => number;
+  },
+): Promise<{ runId: string; pid: number; daemonLogPath: string }> {
+  const { runsRoot, runId, paths, state, isMultiRepo, primaryRepoRoot, repoRootPatch } =
+    await prepareApproval(options);
+  const pid = options.spawnDaemon({
+    repoRoot: primaryRepoRoot,
+    runDir: paths.runDir,
+    runId,
+    runsDir: runsRoot,
+    cliOverrides: options.cliOverrides,
+    globalConfigPath: options.globalConfigPath,
+    gatesConfigPath: isMultiRepo ? undefined : options.gatesConfigPath,
+  });
+
+  writeStateAtomic(paths.statePath, {
+    ...state,
+    ...repoRootPatch,
+    status: "running",
+    stage: "executing",
+    error: null,
+    pid,
+  });
+
+  return { runId, pid, daemonLogPath: join(paths.runDir, "logs", "daemon.log") };
+}
+
 async function handleApprove(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -2108,31 +2191,11 @@ async function handleApprove(
     return 0;
   }
 
-  const { runsRoot, runId, paths, state, isMultiRepo, primaryRepoRoot, repoRootPatch } =
-    await prepareApproval(options);
-  const pid = deps.spawnDaemon({
-    repoRoot: primaryRepoRoot,
-    runDir: paths.runDir,
-    runId,
-    runsDir: runsRoot,
+  const { runId, pid, daemonLogPath } = await startApprovedRunDaemon({
+    ...options,
     cliOverrides,
-    globalConfigPath: deps.globalConfigPath,
-    gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
   });
-
-  writeStateAtomic(paths.statePath, {
-    ...state,
-    ...repoRootPatch,
-    status: "running",
-    stage: "executing",
-    error: null,
-    pid,
-  });
-
-  deps.stdout(
-    `Approved run "${runId}". Daemon started (pid ${pid}).\n` +
-      `Logs: ${join(paths.runDir, "logs", "daemon.log")}\n`,
-  );
+  deps.stdout(`Approved run "${runId}". Daemon started (pid ${pid}).\nLogs: ${daemonLogPath}\n`);
   return 0;
 }
 
@@ -4760,7 +4823,7 @@ function resolveWorkerPlanLogPath(recorded: string | null | undefined, runDir: s
 async function handlePlanWorker(
   args: string[],
   cliOverrides: CliConfigOverrides,
-  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
 ): Promise<number> {
   const rawRunId = args[0];
@@ -4833,7 +4896,46 @@ async function handlePlanWorker(
         signal: shutdown.controller.signal,
       });
       log(`Planner worker finished for run "${runId}"`);
-      return 0;
+
+      if (
+        shutdown.receivedSignal() !== undefined ||
+        readStateFile(paths.statePath).status !== "awaiting_approval"
+      ) {
+        return 0;
+      }
+      // A failure past this point is not a planning failure: the plan stays approvable.
+      try {
+        const primaryRepo = repos.default ?? Object.values(repos)[0]!;
+        const autoApprove = resolveAutoApprove({
+          repoRoot: primaryRepo.path,
+          isMultiRepo: !isSingleRepo,
+          globalConfigPath: deps.globalConfigPath,
+          gatesConfigPath: deps.gatesConfigPath,
+          cliOverrides,
+        });
+        if (autoApprove) {
+          const { pid } = await startApprovedRunDaemon({
+            ...deps,
+            runId,
+            cliOverrides,
+            log: (text) => deps.stdout(`[${new Date().toISOString()}] ${text}`),
+          });
+          log(`Auto-approved run "${runId}". Daemon started (pid ${pid})`);
+        }
+        return 0;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        deps.stderr(`[${new Date().toISOString()}] [error] Auto-approve failed: ${message}\n`);
+        try {
+          const current = readStateFile(paths.statePath);
+          if (current.status === "awaiting_approval") {
+            writeStateAtomic(paths.statePath, { ...current, error: message, pid: null });
+          }
+        } catch {
+          // Best-effort error recording
+        }
+        return 1;
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const receivedSignal = shutdown.receivedSignal();

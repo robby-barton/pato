@@ -21,7 +21,15 @@ const COMMANDS_BY_GROUP = {
 
 /** The command-specific flags each handler in `src/cli.ts` reads. */
 const EXPECTED_FLAGS: Record<string, string[]> = {
-  plan: ["--spec", "--base", "--workspace", "--repo", "--foreground"],
+  plan: [
+    "--spec",
+    "--base",
+    "--workspace",
+    "--repo",
+    "--foreground",
+    "--auto-approve",
+    "--no-auto-approve",
+  ],
   replan: [],
   approve: ["--foreground"],
   resume: ["--foreground"],

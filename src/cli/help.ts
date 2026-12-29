@@ -80,6 +80,14 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
       },
       { flag: "--repo", args: "<alias=path>", description: "Add a target repository (repeatable)" },
       { flag: "--foreground", description: "Wait for planning to finish and print the plan" },
+      {
+        flag: "--auto-approve",
+        description: "Execute after successful planning, without `pato approve`",
+      },
+      {
+        flag: "--no-auto-approve",
+        description: "Wait for approval even if engine.auto_approve is true",
+      },
     ],
     examples: [
       'pato plan "Add OAuth login with GitHub"',

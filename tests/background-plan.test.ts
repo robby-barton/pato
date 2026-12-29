@@ -13,7 +13,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { getUsageText, isPidAlive, type RunSummary, runCli } from "../src/cli.ts";
+import {
+  getUsageText,
+  isPidAlive,
+  type RunSummary,
+  runCli,
+  type SpawnDaemonOptions,
+} from "../src/cli.ts";
+import { AdapterRegistry, type AgentRunResult } from "../src/engine/adapters/index.ts";
 import { prepareDag, renderPlanMarkdown } from "../src/engine/dag.ts";
 import { runGit } from "../src/engine/git.ts";
 import { computeRunHash } from "../src/engine/run-id.ts";
@@ -823,6 +830,157 @@ describe("detached background planning", () => {
     expect(failed.stage).toBe("done");
     expect(existsSync(join(runDir, "tasks.json"))).toBe(false);
     expect(existsSync(join(runDir, "plan.md"))).toBe(false);
+  });
+});
+
+describe("background auto-approval", () => {
+  function writeGlobalConfig(autoApprove: boolean): void {
+    writeFileSync(
+      process.env.PATO_GLOBAL_CONFIG!,
+      [
+        "engine:",
+        `  auto_approve: ${autoApprove}`,
+        `  worktree_root: "${createTempDir("pato-bg-wt-")}"`,
+      ].join("\n"),
+      "utf-8",
+    );
+  }
+
+  // A plan without tasks lets the real detached daemon complete without builders.
+  const EMPTY_PLAN = JSON.stringify({ ...DEFAULT_PLANNER_OUTPUT, tasks: [] });
+
+  test.each([
+    { name: "--auto-approve", globalAutoApprove: false, args: ["--auto-approve"] },
+    { name: "global engine.auto_approve", globalAutoApprove: true, args: [] },
+  ])("$name hands the planned run to the detached daemon", async ({ globalAutoApprove, args }) => {
+    writeGlobalConfig(globalAutoApprove);
+    const repoRoot = await createTempGitRepo();
+    activateFakePi(createFakePi({ outputText: EMPTY_PLAN }));
+
+    const { code, io, runIds } = await runDetachedPlanCli(
+      ["plan", "Auto approved plan", ...args],
+      repoRoot,
+    );
+
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain("Auto-approve is enabled");
+    const runId = runIds[0]!;
+    const runDir = join(runsDir, runId);
+    const state = await waitForState(
+      runDir,
+      (current) => current.status === "completed",
+      "auto-approved run to complete",
+    );
+    expect(state.pid).toBeNull();
+    expect(readFileSync(join(runDir, "logs", "plan.log"), "utf-8")).toContain(
+      `Auto-approved run "${runId}". Daemon started (pid `,
+    );
+    expect(readFileSync(join(runDir, "logs", "daemon.log"), "utf-8")).toContain(
+      `Daemon started for run "${runId}"`,
+    );
+  });
+
+  test("--no-auto-approve is forwarded to the planner worker", async () => {
+    writeGlobalConfig(true);
+    const repoRoot = await createTempGitRepo();
+    activateFakePi(createFakePi({ outputText: EMPTY_PLAN }));
+
+    const { code, io, runIds } = await runDetachedPlanCli(
+      ["plan", "Manually approved plan", "--no-auto-approve"],
+      repoRoot,
+    );
+
+    expect(code).toBe(0);
+    expect(io.getOut()).not.toContain("Auto-approve");
+    const runDir = join(runsDir, runIds[0]!);
+    const planLogPath = join(runDir, "logs", "plan.log");
+    await waitForCondition(
+      () => readFileSync(planLogPath, "utf-8").includes("Planner worker finished"),
+      "planner worker to finish",
+    );
+    await waitForPidExit(Number(/\(pid (\d+)\)/.exec(io.getOut())![1]), "detached planner worker");
+    expect(readStateFile(join(runDir, "state.json")).status).toBe("awaiting_approval");
+    expect(existsSync(join(runDir, "logs", "daemon.log"))).toBe(false);
+  });
+
+  /** Creates a planning run without a worker, then runs `_plan` for it in-process. */
+  async function runPlanWorker(options: {
+    plan?: () => AgentRunResult;
+    spawnDaemon?: (opts: SpawnDaemonOptions) => number;
+  }) {
+    const repoRoot = await createTempGitRepo();
+    const planIo = createIoCapture();
+    await runCli(["plan", "Worker plan"], {
+      cwd: repoRoot,
+      stdout: planIo.stdout,
+      stderr: planIo.stderr,
+      spawnPlanner: () => process.pid,
+    });
+    const runId = extractRunId(planIo.getOut());
+    const planned = { rawOutput: EMPTY_PLAN, exitCode: 0, timedOut: false };
+    const spawned: SpawnDaemonOptions[] = [];
+    const io = createIoCapture();
+    const code = await runCli(["_plan", runId, "--auto-approve"], {
+      cwd: repoRoot,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      adapters: new AdapterRegistry([{ name: "pi", run: async () => options.plan?.() ?? planned }]),
+      spawnDaemon: (opts) => {
+        spawned.push(opts);
+        return options.spawnDaemon?.(opts) ?? 424242;
+      },
+    });
+    const state = readStateFile(join(runsDir, runId, "state.json"));
+    return { code, runId, repoRoot, spawned, state, err: io.getErr() };
+  }
+
+  test("_plan spawns the daemon once and marks the run running", async () => {
+    const { code, runId, repoRoot, spawned, state } = await runPlanWorker({});
+
+    expect(code).toBe(0);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toMatchObject({ runId, repoRoot, runsDir });
+    expect(state.status).toBe("running");
+    expect(state.stage).toBe("executing");
+    expect(state.pid).toBe(424242);
+  });
+
+  test("_plan does not spawn the daemon when planning fails", async () => {
+    const { code, spawned, state } = await runPlanWorker({
+      plan: () => ({ rawOutput: "boom", exitCode: 2, timedOut: false }),
+    });
+
+    expect(code).toBe(1);
+    expect(spawned).toHaveLength(0);
+    expect(state.status).toBe("planning_failed");
+  });
+
+  test("_plan does not spawn the daemon when aborted during planning", async () => {
+    const { code, spawned, state } = await runPlanWorker({
+      plan: () => {
+        process.emit("SIGTERM");
+        return { rawOutput: EMPTY_PLAN, exitCode: 0, timedOut: false };
+      },
+    });
+
+    expect(code).toBe(143);
+    expect(spawned).toHaveLength(0);
+    expect(state.status).not.toBe("running");
+  });
+
+  test("_plan keeps the run approvable when auto-approval fails", async () => {
+    const { code, state, err } = await runPlanWorker({
+      spawnDaemon: () => {
+        throw new Error("no daemon for you");
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(err).toContain("Auto-approve failed: no daemon for you");
+    expect(state.status).toBe("awaiting_approval");
+    expect(state.error).toBe("no daemon for you");
+    expect(state.planning_error).toBeNull();
+    expect(state.pid).toBeNull();
   });
 });
 

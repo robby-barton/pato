@@ -467,6 +467,136 @@ describe("CLI --thinking role propagation", () => {
   });
 });
 
+describe("pato plan auto-approval", () => {
+  async function setup(
+    options: { globalAutoApprove?: boolean; plannerExitCode?: number; onPlan?: () => void } = {},
+  ) {
+    const repoRoot = await createTempGitRepo();
+    const globalConfigPath = join(createTempDir("pato-cli-cfg-auto-"), "config.yaml");
+    writeFileSync(
+      globalConfigPath,
+      [
+        "engine:",
+        `  worktree_root: "${createTempDir("pato-cli-wt-auto-")}"`,
+        ...(options.globalAutoApprove ? ["  auto_approve: true"] : []),
+      ].join("\n"),
+      "utf-8",
+    );
+
+    let builderCalls = 0;
+    const adapters = createMockPlannerAdapter(async (opts) => {
+      if (opts.systemPrompt.includes("senior software architect")) {
+        options.onPlan?.();
+        const tasksFile: TasksFile = {
+          run_id: "ignored",
+          base_branch: "main",
+          feature_branch: "feat/ignored",
+          tasks: [
+            {
+              id: "t1",
+              title: "Create hello file",
+              depends_on: [],
+              files: ["hello.txt"],
+              instructions: "Write hello.txt",
+              acceptance_criteria: ["hello.txt exists"],
+            },
+          ],
+        };
+        return {
+          rawOutput: JSON.stringify(tasksFile),
+          exitCode: options.plannerExitCode ?? 0,
+          timedOut: false,
+        };
+      }
+      if (opts.systemPrompt.includes("senior software engineer")) {
+        builderCalls++;
+        writeFileSync(join(opts.cwd, "hello.txt"), "hello\n", "utf-8");
+        return { rawOutput: "done", exitCode: 0, timedOut: false };
+      }
+      return {
+        rawOutput: JSON.stringify({ approved: true, issues: [] }),
+        exitCode: 0,
+        timedOut: false,
+      };
+    });
+
+    const plan = async (...extraArgs: string[]) => {
+      const io = createIoCapture();
+      const code = await runCli(["plan", "Add hello file", "--foreground", ...extraArgs], {
+        cwd: repoRoot,
+        globalConfigPath,
+        adapters,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+      return { code, out: io.getOut(), err: io.getErr() };
+    };
+    return { plan, builderCalls: () => builderCalls };
+  }
+
+  test("parseCliArgs maps the auto-approve flags and rejects both together", () => {
+    expect(parseCliArgs(["plan", "x", "--auto-approve"]).cliOverrides.autoApprove).toBe(true);
+    expect(parseCliArgs(["plan", "x", "--no-auto-approve"]).cliOverrides.autoApprove).toBe(false);
+    expect(parseCliArgs(["plan", "x"]).cliOverrides.autoApprove).toBeUndefined();
+    expect(() => parseCliArgs(["plan", "x", "--auto-approve", "--no-auto-approve"])).toThrow(
+      "--auto-approve and --no-auto-approve are mutually exclusive",
+    );
+  });
+
+  test.each([
+    { name: "--auto-approve", globalAutoApprove: false, args: ["--auto-approve"] },
+    { name: "global engine.auto_approve", globalAutoApprove: true, args: [] },
+  ])("$name executes the run in the foreground", async ({ globalAutoApprove, args }) => {
+    const { plan, builderCalls } = await setup({ globalAutoApprove });
+
+    const { code, out } = await plan(...args);
+
+    expect(code).toBe(0);
+    const runId = extractPlanRunId(out);
+    expect(out).toContain(`# Pato Plan: ${runId}`);
+    expect(out).toContain("Status: auto-approved; executing in the foreground");
+    expect(out).toContain(`Run "${runId}" finished with status: completed`);
+    expect(out).not.toContain("Status: awaiting_approval");
+    expect(builderCalls()).toBe(1);
+    const state = readStateFile(join(runsDir, runId, "state.json"));
+    expect(state.status).toBe("completed");
+    expect(state.tasks.t1?.status).toBe("merged");
+  });
+
+  test("--no-auto-approve overrides global engine.auto_approve", async () => {
+    const { plan, builderCalls } = await setup({ globalAutoApprove: true });
+
+    const { code, out } = await plan("--no-auto-approve");
+
+    expect(code).toBe(0);
+    expect(out).toContain("Status: awaiting_approval (run `pato approve ");
+    expect(builderCalls()).toBe(0);
+    const runId = extractPlanRunId(out);
+    expect(readStateFile(join(runsDir, runId, "state.json")).status).toBe("awaiting_approval");
+  });
+
+  test("a failed plan is never approved", async () => {
+    const { plan, builderCalls } = await setup({ plannerExitCode: 2 });
+
+    const { code, out, err } = await plan("--auto-approve");
+
+    expect(code).toBe(1);
+    expect(err).toContain("Planner failed with exit code 2");
+    expect(out).not.toContain("auto-approved");
+    expect(builderCalls()).toBe(0);
+  });
+
+  test("a plan interrupted during planning is never approved", async () => {
+    const { plan, builderCalls } = await setup({ onPlan: () => process.emit("SIGINT") });
+
+    const { code, out } = await plan("--auto-approve");
+
+    expect(code).toBe(130);
+    expect(out).not.toContain("auto-approved");
+    expect(builderCalls()).toBe(0);
+  });
+});
+
 describe("CLI plan, replan, status, resume, abort", () => {
   test("plan -> replan -> status -> approve (--foreground) end-to-end with mock adapter", async () => {
     const repoRoot = await createTempGitRepo();
