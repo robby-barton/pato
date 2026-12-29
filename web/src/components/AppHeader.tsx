@@ -19,9 +19,9 @@ const STREAM: Record<EventStreamStatus, { label: string; dot: string }> = {
 
 function Indicator({ label, dot }: { label: string; dot: string }) {
   return (
-    <output className="flex items-center gap-2">
-      <span className={`size-2 rounded-full ${dot}`} />
-      {label}
+    <output title={label} className="flex items-center gap-2">
+      <span className={`size-2 shrink-0 rounded-full ${dot}`} />
+      <span className="sr-only md:not-sr-only">{label}</span>
     </output>
   );
 }
@@ -51,7 +51,7 @@ export function AppHeaderBrand({ onNavigate }: { onNavigate?: () => void }) {
         {PATO_DUCK_ASCII}
       </pre>
       <span className="font-mono text-sm font-semibold">Pato</span>
-      <span className="text-xs text-muted-foreground transition-colors group-hover:text-foreground">
+      <span className="hidden text-xs text-muted-foreground transition-colors group-hover:text-foreground sm:inline">
         control plane
       </span>
     </a>
@@ -81,27 +81,34 @@ export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHea
   }, [refreshKey]);
 
   return (
-    <header className="flex h-12 items-center gap-3 border-b bg-card px-4">
-      <AppHeaderBrand />
-      {route.view === "run" && (
-        <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-2 text-sm">
-          <a href="#/" className="text-muted-foreground hover:text-foreground hover:underline">
-            Runs
-          </a>
-          <span className="text-muted-foreground">/</span>
-          <span data-mono className="truncate">
-            {route.runId}
-          </span>
-        </nav>
-      )}
-      <div className="ml-auto flex shrink-0 items-center gap-4 text-xs text-muted-foreground">
-        <Indicator {...STREAM[streamStatus]} />
-        <Indicator {...HEALTH[health]} />
+    // Side insets sit on `header` so that they add to, not replace, the bar's spacing.
+    <header className="safe-pt safe-px sticky top-0 z-30 border-b bg-card/95 backdrop-blur-xs">
+      <div className="mx-auto flex min-h-12 w-full max-w-[1600px] flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5 sm:px-4 lg:px-6">
+        <AppHeaderBrand />
+        {route.view === "run" && (
+          // Its own row below `md`; `md:w-0` lets a long run ID truncate instead of wrapping the bar.
+          <nav
+            aria-label="Breadcrumb"
+            className="order-last flex min-w-0 basis-full items-center gap-2 border-t border-border/50 pt-1.5 text-sm md:order-none md:w-0 md:flex-1 md:basis-auto md:border-t-0 md:pt-0"
+          >
+            <a href="#/" className="text-muted-foreground hover:text-foreground hover:underline">
+              Runs
+            </a>
+            <span className="text-muted-foreground">/</span>
+            <span data-mono className="truncate">
+              {route.runId}
+            </span>
+          </nav>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-4 text-xs text-muted-foreground">
+          <Indicator {...STREAM[streamStatus]} />
+          <Indicator {...HEALTH[health]} />
+        </div>
+        <Button variant="outline" size="sm" title="Refresh" onClick={onRefresh}>
+          <RefreshCw />
+          <span className="sr-only sm:not-sr-only">Refresh</span>
+        </Button>
       </div>
-      <Button variant="outline" size="sm" onClick={onRefresh}>
-        <RefreshCw />
-        Refresh
-      </Button>
     </header>
   );
 }

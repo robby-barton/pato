@@ -27,6 +27,9 @@ import {
 import type { LogRole, SseLogAppendedEvent, UiTaskItem, UiTaskLogDetail } from "@/lib/types";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 
+export const TASK_INSPECTOR_SHEET_CLASS =
+  "gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl data-[side=right]:lg:max-w-2xl data-[side=right]:xl:max-w-3xl";
+
 const BLOCK = "rounded-md p-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
 const ERROR = "bg-red-500/10 text-red-300";
 const BANNERS: Partial<Record<StructuredLogEntry["kind"], string>> = {
@@ -43,7 +46,10 @@ function LogEntry({ entry }: { entry: StructuredLogEntry }) {
 
   if (kind === "tool_call") {
     return (
-      <details className="rounded-md border px-2 py-1 font-mono text-xs" title={time}>
+      <details
+        className="min-w-0 max-w-full overflow-hidden rounded-md border px-2 py-1 font-mono text-xs"
+        title={time}
+      >
         <summary className="truncate">
           <span className="font-semibold text-sky-300">{toolName}</span> {summary}
         </summary>
@@ -70,11 +76,11 @@ function LogEntry({ entry }: { entry: StructuredLogEntry }) {
   );
 }
 
-function LogFile({ log }: { log: UiTaskLogDetail }) {
+export function LogFile({ log }: { log: UiTaskLogDetail }) {
   return (
     <article className="space-y-1.5">
       <header className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <h4 data-mono className="font-semibold text-foreground">
+        <h4 data-mono className="break-all font-semibold text-foreground">
           {log.filename}
         </h4>
         <span>{log.format}</span>
@@ -106,12 +112,12 @@ interface FilterTabsProps {
   onChange: (value: string) => void;
 }
 
-function FilterTabs({ label, value, options, onChange }: FilterTabsProps) {
+export function FilterTabs({ label, value, options, onChange }: FilterTabsProps) {
   return (
     <Tabs value={value} onValueChange={onChange}>
       <TabsList aria-label={label} className="h-auto! flex-wrap">
         {options.map(([option, text]) => (
-          <TabsTrigger key={option} value={option}>
+          <TabsTrigger key={option} value={option} className="flex-none">
             {text}
           </TabsTrigger>
         ))}
@@ -126,7 +132,7 @@ interface InspectorProps {
   subscribe: SubscribeEvents;
 }
 
-function Inspector({ runId, task, subscribe }: InspectorProps) {
+export function Inspector({ runId, task, subscribe }: InspectorProps) {
   const [logs, setLogs] = useState<UiTaskLogDetail[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -171,7 +177,8 @@ function Inspector({ runId, task, subscribe }: InspectorProps) {
 
   return (
     <>
-      <SheetHeader className="border-b pr-12">
+      {/* Capped so that the logs below stay usable on a landscape phone. */}
+      <SheetHeader className="max-h-[38dvh] shrink-0 overflow-y-auto border-b p-3 pr-12 sm:p-4 sm:pr-12">
         <SheetTitle data-mono>{task.id}</SheetTitle>
         <SheetDescription>{task.title}</SheetDescription>
         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -185,20 +192,20 @@ function Inspector({ runId, task, subscribe }: InspectorProps) {
           )}
         </div>
         {state?.last_error != null && (
-          <pre role="alert" className={cn(BLOCK, ERROR, "mt-1 max-h-32 overflow-auto")}>
+          <pre role="alert" className={cn(BLOCK, ERROR, "mt-1 max-h-32 shrink-0 overflow-auto")}>
             {state.last_error}
           </pre>
         )}
       </SheetHeader>
       <ScrollArea className="min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-        <div className="space-y-4 p-4">
+        <div className="space-y-4 p-3 sm:p-4">
           <details>
             <summary className="font-semibold">Task spec</summary>
             <p className="mt-2 whitespace-pre-wrap wrap-anywhere">{task.instructions}</p>
             <div className="mt-2 flex flex-wrap gap-1">
               {task.files.map((file) => (
-                <Badge key={file} variant="outline" className="font-mono">
-                  {file}
+                <Badge key={file} variant="outline" className="max-w-full font-mono" title={file}>
+                  <span className="truncate">{file}</span>
                 </Badge>
               ))}
             </div>
@@ -288,7 +295,7 @@ interface TaskInspectorDrawerProps {
 export function TaskInspectorDrawer({ runId, task, onClose, subscribe }: TaskInspectorDrawerProps) {
   return (
     <Sheet open={task !== null} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-3xl">
+      <SheetContent className={TASK_INSPECTOR_SHEET_CLASS}>
         {task && <Inspector key={task.id} runId={runId} task={task} subscribe={subscribe} />}
       </SheetContent>
     </Sheet>

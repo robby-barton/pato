@@ -8,6 +8,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchRunDiff } from "@/lib/api";
 import { type ParsedUnifiedDiff, parseUnifiedDiff } from "@/lib/diff-utils";
 import type { UiRepoDiff } from "@/lib/types";
+import { resolveDiffStyle, useViewport } from "@/lib/viewport";
 
 type DiffStyle = "unified" | "split";
 
@@ -40,6 +41,65 @@ function Notice({ children }: { children: string }) {
   );
 }
 
+interface RepoDiffToolbarProps {
+  diffs: UiRepoDiff[];
+  selected: UiRepoDiff;
+  parsed: ParsedUnifiedDiff;
+  /** The user's preferred layout; only offered while split diffs fit. */
+  diffStyle: DiffStyle;
+  canSplitDiff: boolean;
+  onRepoChange: (repo: string) => void;
+  onDiffStyleChange: (diffStyle: DiffStyle) => void;
+}
+
+export function RepoDiffToolbar({
+  diffs,
+  selected,
+  parsed,
+  diffStyle,
+  canSplitDiff,
+  onRepoChange,
+  onDiffStyleChange,
+}: RepoDiffToolbarProps) {
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      {diffs.length > 1 && (
+        <Switcher
+          label="Repo"
+          value={selected.repo}
+          onChange={onRepoChange}
+          options={diffs.map((d) => [d.repo, d.repo])}
+        />
+      )}
+      <span
+        data-mono
+        className="min-w-0 break-all text-xs text-muted-foreground"
+        title={selected.path}
+      >
+        {selected.base_branch} → {selected.feature_branch}
+      </span>
+      {parsed.status === "ok" && (
+        <Badge variant="secondary">
+          {parsed.files.length} {parsed.files.length === 1 ? "file" : "files"}
+        </Badge>
+      )}
+      {canSplitDiff && (
+        <div className="ml-auto">
+          <Switcher
+            label="Diff layout"
+            value={diffStyle}
+            onChange={(value) => onDiffStyleChange(value as DiffStyle)}
+            options={[
+              ["unified", "Unified"],
+              ["split", "Split"],
+            ]}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface RepoDiffBodyProps {
   repoDiff: UiRepoDiff;
   parsed: ParsedUnifiedDiff;
@@ -62,14 +122,14 @@ function RepoDiffBody({ repoDiff, parsed, options }: RepoDiffBodyProps) {
     );
   }
   return parsed.files.map((file, index) => (
-    <FileDiff
+    <div
       // A patch series can touch one file more than once, so the name alone is not unique.
       // biome-ignore lint/suspicious/noArrayIndexKey: files keep their patch order.
       key={`${repoDiff.repo}:${index}:${file.name}`}
-      fileDiff={file}
-      options={options}
-      className="block overflow-hidden rounded-lg ring-1 ring-foreground/10"
-    />
+      className="max-w-full overflow-x-auto rounded-lg ring-1 ring-foreground/10"
+    >
+      <FileDiff fileDiff={file} options={options} className="block" />
+    </div>
   ));
 }
 
@@ -86,6 +146,7 @@ export const RunDiffView = memo(function RunDiffView({ runId, refreshKey }: RunD
   const [reloadKey, setReloadKey] = useState(0);
   const [repo, setRepo] = useState<string | null>(null);
   const [diffStyle, setDiffStyle] = useState<DiffStyle>("unified");
+  const { canSplitDiff } = useViewport();
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the two keys trigger a re-fetch.
   useEffect(() => {
@@ -105,14 +166,21 @@ export const RunDiffView = memo(function RunDiffView({ runId, refreshKey }: RunD
   const selected = diffs?.find((d) => d.repo === repo) ?? diffs?.[0];
   const patch = selected?.diff;
   const parsed = useMemo(() => parseUnifiedDiff(patch ?? ""), [patch]);
-  const options = useMemo(() => ({ theme: "pierre-dark" as const, diffStyle }), [diffStyle]);
+  // The preference is kept, so that split returns when the window is widened again.
+  const shownStyle = resolveDiffStyle(diffStyle, canSplitDiff);
+  const options = useMemo(
+    () => ({ theme: "pierre-dark" as const, diffStyle: shownStyle }),
+    [shownStyle],
+  );
 
   return (
     <section aria-label="Branch diff" className="space-y-3">
       {error !== null && (
         <Card role="alert" className="ring-destructive/40">
-          <CardContent className="flex items-center justify-between gap-4">
-            <span className="text-destructive">Failed to load diff: {error}</span>
+          <CardContent className="flex flex-wrap items-center justify-between gap-4">
+            <span className="min-w-0 wrap-anywhere text-destructive">
+              Failed to load diff: {error}
+            </span>
             <Button variant="outline" size="sm" onClick={() => setReloadKey((key) => key + 1)}>
               Retry
             </Button>
@@ -125,35 +193,15 @@ export const RunDiffView = memo(function RunDiffView({ runId, refreshKey }: RunD
         <Notice>No changes against base branch</Notice>
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-3">
-            {diffs.length > 1 && (
-              <Switcher
-                label="Repo"
-                value={selected.repo}
-                onChange={setRepo}
-                options={diffs.map((d) => [d.repo, d.repo])}
-              />
-            )}
-            <span data-mono className="text-xs text-muted-foreground" title={selected.path}>
-              {selected.base_branch} → {selected.feature_branch}
-            </span>
-            {parsed.status === "ok" && (
-              <Badge variant="secondary">
-                {parsed.files.length} {parsed.files.length === 1 ? "file" : "files"}
-              </Badge>
-            )}
-            <div className="ml-auto">
-              <Switcher
-                label="Diff layout"
-                value={diffStyle}
-                onChange={(value) => setDiffStyle(value as DiffStyle)}
-                options={[
-                  ["unified", "Unified"],
-                  ["split", "Split"],
-                ]}
-              />
-            </div>
-          </div>
+          <RepoDiffToolbar
+            diffs={diffs}
+            selected={selected}
+            parsed={parsed}
+            diffStyle={diffStyle}
+            canSplitDiff={canSplitDiff}
+            onRepoChange={setRepo}
+            onDiffStyleChange={setDiffStyle}
+          />
           <RepoDiffBody repoDiff={selected} parsed={parsed} options={options} />
         </>
       )}

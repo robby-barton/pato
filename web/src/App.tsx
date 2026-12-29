@@ -12,21 +12,24 @@ export function App() {
   const { status, subscribe } = useEventStream(route.view === "run" ? route.runId : undefined);
 
   return (
-    <div className="min-h-screen">
+    <div className="flex min-h-dvh flex-col">
       <AppHeader route={route} refreshKey={refreshKey} onRefresh={refresh} streamStatus={status} />
-      <main className="p-4">
-        {route.view === "runs" ? (
-          <MissionControl refreshKey={refreshKey} onRefresh={refresh} subscribe={subscribe} />
-        ) : (
-          // Keyed so that switching runs never shows the previous run's data or selection.
-          <RunControlRoom
-            key={route.runId}
-            runId={route.runId}
-            refreshKey={refreshKey}
-            onRefresh={refresh}
-            subscribe={subscribe}
-          />
-        )}
+      {/* Insets sit on `main` so that they add to, not replace, the container's spacing. */}
+      <main className="safe-px safe-pb flex-1">
+        <div className="mx-auto w-full max-w-[1600px] px-3 py-3 sm:px-4 sm:py-4 lg:px-6">
+          {route.view === "runs" ? (
+            <MissionControl refreshKey={refreshKey} onRefresh={refresh} subscribe={subscribe} />
+          ) : (
+            // Keyed so that switching runs never shows the previous run's data or selection.
+            <RunControlRoom
+              key={route.runId}
+              runId={route.runId}
+              refreshKey={refreshKey}
+              onRefresh={refresh}
+              subscribe={subscribe}
+            />
+          )}
+        </div>
       </main>
     </div>
   );

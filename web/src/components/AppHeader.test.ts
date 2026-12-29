@@ -41,7 +41,14 @@ describe("AppHeader brand markup", () => {
     const pre = /<pre aria-hidden="true" class="([^"]*)">([\s\S]*?)<\/pre>/.exec(
       renderHeader("#/"),
     );
-    for (const name of ["whitespace-pre", "leading-none", "font-mono", "text-[8px]"]) {
+    for (const name of [
+      "shrink-0",
+      "select-none",
+      "whitespace-pre",
+      "leading-none",
+      "font-mono",
+      "text-[8px]",
+    ]) {
       expect(pre?.[1]).toContain(name);
     }
     expect(unescapeHtml(pre?.[2] ?? "").split("\n")).toEqual(DUCK_LINES);
@@ -54,7 +61,67 @@ describe("AppHeader brand markup", () => {
     expect(html).toContain("20260101-abc");
     expect(html).toContain("Live");
     expect(html).toContain("Checking API");
-    expect(html).toContain("Refresh</button>");
+    expect(html).toContain("Refresh</span></button>");
+  });
+});
+
+describe("AppHeader responsive markup", () => {
+  function classesOf(html: string, pattern: RegExp): string[] {
+    return pattern.exec(html)?.[1]?.split(" ") ?? [];
+  }
+
+  test("sticks to the top with safe-area insets and a centred 1600px bar", () => {
+    const html = renderHeader("#/");
+    const header = classesOf(html, /^<header class="([^"]*)"/);
+    for (const name of ["sticky", "top-0", "z-30", "safe-pt", "safe-px", "bg-card/95"]) {
+      expect(header).toContain(name);
+    }
+    const bar = classesOf(html, /^<header [^>]*><div class="([^"]*)"/);
+    for (const name of ["mx-auto", "w-full", "max-w-[1600px]", "flex-wrap", "px-3", "lg:px-6"]) {
+      expect(bar).toContain(name);
+    }
+    // `safe-px` here would clash with the bar's own horizontal padding.
+    expect(bar).not.toContain("safe-px");
+  });
+
+  test("hides the brand subtitle below sm", () => {
+    const subtitle = classesOf(renderHeader("#/"), /<span class="([^"]*)">control plane</);
+    expect(subtitle).toContain("hidden");
+    expect(subtitle).toContain("sm:inline");
+  });
+
+  test("compacts the indicators to titled dots below md", () => {
+    const html = renderHeader("#/");
+    for (const label of ["Live", "Checking API"]) {
+      const output = new RegExp(
+        `<output title="${label}"[^>]*><span class="([^"]*)"></span><span class="sr-only md:not-sr-only">${label}</span></output>`,
+      );
+      expect(classesOf(html, output)).toContain("shrink-0");
+    }
+  });
+
+  test("compacts Refresh to a titled icon below sm", () => {
+    const html = renderHeader("#/");
+    expect(html).toMatch(
+      /<button [^>]*title="Refresh"[^>]*><svg [\s\S]*?<\/svg><span class="sr-only sm:not-sr-only">Refresh<\/span><\/button>/,
+    );
+  });
+
+  test("wraps the breadcrumb to its own row below md and truncates the run ID", () => {
+    const html = renderHeader(RUN_HASH);
+    const nav = classesOf(html, /<nav aria-label="Breadcrumb" class="([^"]*)"/);
+    for (const name of [
+      "order-last",
+      "basis-full",
+      "min-w-0",
+      "md:order-none",
+      "md:basis-auto",
+      "md:flex-1",
+      "md:w-0",
+    ]) {
+      expect(nav).toContain(name);
+    }
+    expect(html).toContain('<span data-mono="true" class="truncate">20260101-abc</span>');
   });
 });
 

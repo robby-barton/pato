@@ -1,0 +1,120 @@
+import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { formatTimestamp } from "../lib/format.ts";
+import type { UiRunSummary } from "../lib/types.ts";
+import { RunCard, RunsList } from "./MissionControl.tsx";
+
+const RUN: UiRunSummary = {
+  id: "20261229-090000-fix the parser",
+  short_id: "q7m2",
+  goal: "Teach the parser about trailing commas",
+  status: "running",
+  display_status: "running",
+  stage: "verifying",
+  repos: { api: "/src/api", docs: "/src/docs" },
+  repo_label: "api, docs",
+  repo_root: null,
+  wave_count: 2,
+  task_counts: {
+    total: 17,
+    pending: 1,
+    running: 2,
+    verifying: 1,
+    investigating: 1,
+    reviewing: 1,
+    merged: 6,
+    failed: 0,
+    blocked: 3,
+    skipped: 2,
+  },
+  started_at: "2026-12-29T09:00:00Z",
+  updated_at: "2026-12-29T11:34:56Z",
+  merged_at: null,
+};
+const HREF = "#/runs/20261229-090000-fix%20the%20parser";
+
+const listHtml = renderToStaticMarkup(
+  createElement(RunsList, { runs: [RUN], onPruned: () => {}, onPlanCreated: () => {} }),
+);
+
+/** Class names of every element in `html`, one list per element. */
+function classLists(html: string): string[][] {
+  return [...html.matchAll(/class="([^"]*)"/g)].map((match) => match[1]!.split(" "));
+}
+
+function expectElement(html: string, expected: string[]) {
+  expect(classLists(html)).toContainEqual(expect.arrayContaining(expected));
+}
+
+describe("Mission Control toolbar", () => {
+  test("scrolls the filter tabs inside their own container", () => {
+    const wrapper = /<div class="([^"]*)"><div [^>]*role="tablist"[^>]*>/.exec(listHtml);
+    expect(wrapper?.[1]?.split(" ")).toEqual(
+      expect.arrayContaining(["max-w-full", "overflow-x-auto"]),
+    );
+    const tabList = /<div [^>]*role="tablist"[^>]*>/.exec(listHtml)?.[0] ?? "";
+    expectElement(tabList, ["w-max"]);
+  });
+});
+
+describe("RunCard", () => {
+  const html = renderToStaticMarkup(createElement(RunCard, { run: RUN }));
+
+  test("is a single link to the run with no nested click targets", () => {
+    expect(html.startsWith(`<a href="${HREF}"`)).toBe(true);
+    expect(html.match(/<a |<button/g)).toHaveLength(1);
+  });
+
+  test("summarizes the run", () => {
+    for (const text of [
+      ">q7m2<",
+      ">Running<",
+      ">Verifying<",
+      `>${RUN.goal}<`,
+      `>${RUN.id}<`,
+      "2 waves · 6/17 tasks",
+      ">5 active<",
+      ">3 blocked<",
+      ">api<",
+      ">docs<",
+    ]) {
+      expect(html.replaceAll("<!-- -->", "")).toContain(text);
+    }
+    for (const value of [RUN.started_at, RUN.updated_at]) {
+      expect(html).toContain(`<time dateTime="${value}">${formatTimestamp(value)}</time>`);
+    }
+  });
+
+  test("clamps the goal and truncates the full id", () => {
+    expectElement(html, ["line-clamp-2"]);
+    expectElement(html, ["truncate", "font-mono"]);
+  });
+});
+
+describe("responsive runs layout", () => {
+  test("shows a one- then two-column card grid below lg", () => {
+    expectElement(listHtml, ["grid", "grid-cols-1", "md:grid-cols-2", "lg:hidden"]);
+  });
+
+  test("shows a fluid table from lg up", () => {
+    expectElement(listHtml, ["hidden", "lg:block"]);
+    expectElement(listHtml, ["w-full", "table-fixed"]);
+    expect(listHtml).not.toContain("min-w-5xl");
+    const widths = [...listHtml.matchAll(/<th [^>]*class="([^"]*)"/g)].map((match) =>
+      match[1]!.split(" ").filter((name) => /^(xl:)?w-/.test(name)),
+    );
+    expect(widths).toEqual([
+      ["w-40", "xl:w-48"],
+      [],
+      ["w-36", "xl:w-40"],
+      ["w-28", "xl:w-36"],
+      ["w-36", "xl:w-44"],
+      ["w-36", "xl:w-44"],
+    ]);
+  });
+
+  test("links both the card and the table row to the run", () => {
+    expect(listHtml.split(`href="${HREF}"`)).toHaveLength(3);
+  });
+});

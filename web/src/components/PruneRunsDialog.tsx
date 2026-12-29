@@ -22,12 +22,17 @@ type Preview = { result: PruneRunsResponse } | { error: string };
 const ERROR_CLASSES =
   "rounded-md bg-destructive/10 p-2 text-xs wrap-anywhere whitespace-pre-wrap text-destructive";
 
+export const AGE_LABEL_CLASSES =
+  "flex flex-col items-stretch gap-1 sm:flex-row sm:items-center sm:gap-2";
+export const AGE_INPUT_CLASSES =
+  "h-8 rounded-lg border border-input bg-transparent px-2.5 text-base sm:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 sm:flex-1";
+
 function isNothingToPrune(result: PruneRunsResponse): boolean {
   const { runs, worktrees_count, branches_count } = result;
   return result.nothing_to_prune || runs.length + worktrees_count + branches_count === 0;
 }
 
-function PreviewPanel({ preview }: { preview: Preview | null }) {
+export function PreviewPanel({ preview }: { preview: Preview | null }) {
   if (!preview) {
     return (
       <p role="status" className="flex items-center gap-2 text-muted-foreground">
@@ -49,15 +54,15 @@ function PreviewPanel({ preview }: { preview: Preview | null }) {
   }
   return (
     <div className="space-y-2">
-      <ul className="max-h-60 space-y-1 overflow-y-auto empty:hidden">
+      <ul className="max-h-48 space-y-1 overflow-y-auto empty:hidden sm:max-h-60">
         {result.runs.map((run) => (
           <li key={run.run_dir} className="flex items-center gap-2 text-xs">
-            <span className="font-mono font-semibold">{run.short_id}</span>
+            <span className="shrink-0 font-mono font-semibold">{run.short_id}</span>
             <StatusBadge status={run.status} />
             <span className="min-w-0 flex-1 truncate font-mono" title={run.run_id}>
               {run.run_id}
             </span>
-            <span className="text-muted-foreground">{formatBytes(run.bytes)}</span>
+            <span className="shrink-0 text-muted-foreground">{formatBytes(run.bytes)}</span>
           </li>
         ))}
       </ul>
@@ -150,11 +155,11 @@ export function PruneRunsDialog({ onPruned }: { onPruned: (result: PruneRunsResp
           />
           Include failed runs
         </label>
-        <label className="flex items-center gap-2">
+        <label className={AGE_LABEL_CLASSES}>
           Older than
           <input
             type="text"
-            className="h-8 flex-1 rounded-lg border border-input bg-transparent px-2.5 outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"
+            className={AGE_INPUT_CLASSES}
             placeholder="e.g. 7d, 24h"
             value={olderThan}
             disabled={executing}

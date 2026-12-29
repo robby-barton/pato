@@ -99,7 +99,7 @@ interface RunActionBarProps {
   onActionComplete: () => void;
 }
 
-/** Renders into a wrapping flex row: buttons on the right, the feedback banner underneath. */
+/** Renders into a wrapping flex row: buttons (own line on phones, else right), then feedback. */
 export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
   const [inFlightAction, setInFlightAction] = useState<RunAction | null>(null);
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -154,7 +154,7 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
 
   return (
     <>
-      <div className="ml-auto flex flex-wrap items-center gap-2 empty:hidden">
+      <div className="flex w-full flex-wrap items-center gap-2 empty:hidden sm:ml-auto sm:w-auto">
         {actions.approve && (
           <Button disabled={busy} onClick={approve}>
             <ActionIcon pending={inFlightAction === "approve"} icon={Play} />

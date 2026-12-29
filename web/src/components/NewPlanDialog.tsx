@@ -20,8 +20,8 @@ import {
 import { planRun } from "@/lib/api";
 import type { PlanRunResponse, ThinkingLevel } from "@/lib/types";
 
-const FIELD_CLASSES =
-  "w-full rounded-lg border border-input bg-transparent px-2.5 outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
+export const FIELD_CLASSES =
+  "w-full rounded-lg border border-input bg-transparent px-2.5 text-base sm:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
 
 const MAX_REPO_SUGGESTIONS = 5;
 
@@ -117,7 +117,7 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
               <label className="block space-y-1">
                 <span>Prompt</span>
                 <textarea
-                  className={`${FIELD_CLASSES} min-h-28 py-1.5`}
+                  className={`${FIELD_CLASSES} min-h-24 py-1.5 sm:min-h-28`}
                   placeholder="What should be built or changed?"
                   value={prompt}
                   aria-invalid={promptError !== null}
@@ -128,7 +128,7 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
               {promptError !== null && <p className="text-xs text-destructive">{promptError}</p>}
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
-              <label className="space-y-1">
+              <label className="min-w-0 space-y-1">
                 <span>Base branch (optional)</span>
                 <input
                   type="text"
@@ -138,7 +138,7 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
                   onChange={(event) => setBase(event.target.value)}
                 />
               </label>
-              <label className="space-y-1">
+              <label className="min-w-0 space-y-1">
                 <span>Thinking level</span>
                 <select
                   className={`${FIELD_CLASSES} h-8`}

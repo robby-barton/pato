@@ -30,7 +30,7 @@ interface RunHeaderProps {
   onRefresh: () => void;
 }
 
-function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
+export function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
   const { state } = detail;
   const plannerModel = extractPlannerModel(logs);
   const errors = new Set([state.planning_error, state.error].filter(Boolean));
@@ -47,7 +47,11 @@ function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
           <h1 data-mono className="text-base font-semibold">
             {detail.short_id}
           </h1>
-          <span data-mono className="text-xs text-muted-foreground">
+          <span
+            data-mono
+            className="min-w-0 text-xs break-all text-muted-foreground sm:truncate"
+            title={detail.id}
+          >
             {detail.id}
           </span>
           <StatusBadge status={detail.display_status} />
@@ -55,8 +59,8 @@ function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
             {formatStatusLabel(state.stage)}
           </Badge>
           {plannerModel && (
-            <Badge variant="outline" className="font-mono">
-              planner: {plannerModel}
+            <Badge variant="outline" className="max-w-full font-mono" title={plannerModel}>
+              <span className="truncate">planner: {plannerModel}</span>
             </Badge>
           )}
           <RunActionBar detail={detail} onActionComplete={onRefresh} />
@@ -64,7 +68,7 @@ function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
         <p>{detail.goal}</p>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
           {Object.entries(resolveRepos(detail)).map(([alias, repo]) => (
-            <span key={alias} data-mono title={repo.path}>
+            <span key={alias} data-mono className="min-w-0 break-all" title={repo.path}>
               {alias !== "default" && `${alias}: `}
               {repo.base_branch} → {repo.feature_branch}
             </span>
@@ -92,7 +96,7 @@ function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
   );
 }
 
-function E2eGates({ gates }: { gates: E2eGatesState }) {
+export function E2eGates({ gates }: { gates: E2eGatesState }) {
   if (gates.status === "pending" && gates.results.length === 0) return null;
   return (
     <section aria-label="E2E gates" className="flex flex-wrap items-center gap-2">
@@ -102,7 +106,7 @@ function E2eGates({ gates }: { gates: E2eGatesState }) {
         <Badge
           key={`${result.repo}:${result.command}`}
           variant={result.exit_code === 0 ? "outline" : "destructive"}
-          className="max-w-md font-mono"
+          className="max-w-full font-mono sm:max-w-md"
           title={result.output}
         >
           <span className="truncate">
@@ -124,7 +128,7 @@ interface PipelineProps {
   subscribe: SubscribeEvents;
 }
 
-function Pipeline({ detail, logs, subscribe }: PipelineProps) {
+export function Pipeline({ detail, logs, subscribe }: PipelineProps) {
   // Held as an ID so that the inspector always shows the latest fetched task.
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const columns = buildWaveColumns(detail);
@@ -143,15 +147,22 @@ function Pipeline({ detail, logs, subscribe }: PipelineProps) {
   }
 
   return (
-    <section aria-label="Task pipeline" className="flex items-start gap-2 overflow-x-auto p-1 pb-3">
+    // Waves stack vertically on narrow panes and become snap-scrolling Kanban columns from `md`.
+    <section
+      aria-label="Task pipeline"
+      className="flex flex-col gap-4 md:snap-x md:snap-mandatory md:scroll-px-1 md:flex-row md:items-start md:gap-2 md:overflow-x-auto md:p-1 md:pb-3"
+    >
       {columns.map((column) => (
         <Fragment key={column.waveIndex}>
           {column.waveIndex > 0 && (
-            <ChevronRight aria-hidden className="mt-8 size-5 shrink-0 text-muted-foreground" />
+            <ChevronRight
+              aria-hidden
+              className="mt-8 hidden size-5 shrink-0 text-muted-foreground md:block"
+            />
           )}
-          <div className="w-72 shrink-0 space-y-2">
+          <div className="w-full space-y-2 md:w-72 md:shrink-0 md:snap-start lg:w-80">
             <h2 className="text-xs font-semibold text-muted-foreground uppercase">
-              {column.label}
+              {column.label} · {column.tasks.length}
             </h2>
             {column.tasks.map((task) => (
               <TaskCard
@@ -233,8 +244,10 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
       </Button>
       {error !== null && (
         <Card role="alert" className="ring-destructive/40">
-          <CardContent className="flex items-center justify-between gap-4">
-            <span className="text-destructive">Failed to load run: {error}</span>
+          <CardContent className="flex flex-wrap items-center justify-between gap-4">
+            <span className="min-w-0 wrap-anywhere text-destructive">
+              Failed to load run: {error}
+            </span>
             <Button variant="outline" size="sm" onClick={onRefresh}>
               Retry
             </Button>

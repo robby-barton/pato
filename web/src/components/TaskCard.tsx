@@ -73,7 +73,7 @@ export function TaskCard({ task, logs, model, multiRepo, selected, onSelect }: T
             </span>
             <StatusBadge status={task.state?.status ?? "pending"} />
           </span>
-          <span className="mt-1 block">{task.title}</span>
+          <span className="mt-1 block min-w-0 wrap-anywhere">{task.title}</span>
         </button>
         <div className="flex flex-wrap items-center gap-1">
           {(multiRepo || repo !== "default") && (
@@ -107,8 +107,10 @@ export function TaskCard({ task, logs, model, multiRepo, selected, onSelect }: T
         </div>
         {hasPreview && (
           // biome-ignore lint/a11y/useKeyWithClickEvents: only stops the card's click handler.
-          <details className="text-xs" onClick={(event) => event.stopPropagation()}>
-            <summary className="text-muted-foreground hover:text-foreground">Details</summary>
+          <details className="text-xs wrap-anywhere" onClick={(event) => event.stopPropagation()}>
+            <summary className="cursor-pointer py-1 text-muted-foreground select-none hover:text-foreground">
+              Details
+            </summary>
             <PreviewList heading="Approach & Constraints" items={task.approach_and_constraints} />
             <PreviewList heading="Acceptance Criteria" items={task.acceptance_criteria} />
           </details>
