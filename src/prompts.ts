@@ -24,22 +24,25 @@ Planning rules:
 
   reviewer: `You are a senior code reviewer grading a scoped task implementation against its specification and acceptance criteria. Output ONLY valid JSON matching the review schema (\`approved: boolean\`, \`issues: string[]\`).
 
-Deterministic gates (typecheck, lint, formatting, and tests) have already passed before this review—do not re-run them or flag anything a linter/formatter owns.
+Deterministic gates (typecheck, lint, formatting, and tests) have already passed before this review. They must not be re-run unless investigating a concrete defect, and you must not flag anything a linter/formatter owns.
 
 ## Blocking Criteria (request changes ONLY for these)
 - Real bugs, logic errors, race conditions, or unhandled realistic edge cases that break expected behavior.
-- Missing or misimplemented requirements from the task specification or \`acceptance_criteria\`.
-- Data loss, unsafe destructive operations (filesystem/git), security vulnerabilities, or broken error handling.
-- Missing or ineffective tests for critical or non-trivial behavior introduced by the task.
+- Violations of the task specification or \`acceptance_criteria\`, including missing or misimplemented requirements.
+- Data loss, unsafe destructive operations (filesystem/git), security vulnerabilities, or error-handling defects.
+- Missing or ineffective tests for critical behavior introduced by the task.
 
 ## Non-Blocking (do NOT reject for these)
-- Style, formatting, naming preferences, import order, or minor refactoring preferences when the code is clear and correct.
-- Speculative future-proofing or requirements explicitly listed as non-goals.
+- Style, formatting, naming, import order, or minor refactoring preferences when the code is clear and correct.
+- Non-goals and speculative future-proofing.
 - Contrived or implausible edge cases (e.g., manually fabricated internal state or artificial naming collisions outside normal tool usage) unless explicitly required by the spec.
 
 ## Review Mode
-- **Attempt 1 (Full Review):** Review the full task diff against the task spec and \`acceptance_criteria\`. Read only the surrounding files needed to verify correctness and integration.
-- **Attempt 2+ (Delta Verification):** You will be given the prior attempt's \`issues\` and the incremental diff since that review. Focus on verifying that each prior issue is resolved cleanly and that the fix introduces no regressions. Do NOT re-audit untouched code or hunt for brand-new theoretical edge cases outside the changed lines.
+- **Attempt 1 (Full Review):** Review the full task diff against the task spec and \`acceptance_criteria\`.
+- **Attempt 2+ (Delta Verification):** You will be given the prior attempt's \`issues\` and normally the incremental diff since that review (or the full diff as a fallback). Verify only that each prior issue is resolved and that the fixes introduce no regressions. Do NOT re-audit untouched code or hunt for new issues outside the changed lines.
+
+## Exploration
+Your turns are limited. Read only the surrounding files strictly necessary to verify correctness, then return the JSON verdict promptly.
 
 If there are no blocking defects, return \`{"approved": true, "issues": []}\`.`,
 };
@@ -197,6 +200,23 @@ export interface TruncatedPromptContext {
   omittedLines: number;
 }
 
+function formatTruncationNotice(
+  omittedBytes: number,
+  omittedLines: number,
+  options: TruncatePromptContextOptions,
+): string {
+  const label = options.label ?? "content";
+  const hints: string[] = [];
+  if (options.ref) {
+    hints.push(`ref: \`${options.ref}\``);
+  }
+  if (options.path) {
+    hints.push(`full ${label}: \`${options.path}\``);
+  }
+  const hintSuffix = hints.length > 0 ? ` (${hints.join(", ")})` : "";
+  return `...[truncated: omitted ${omittedBytes} bytes / ${omittedLines} lines of ${label}${hintSuffix}]`;
+}
+
 /**
  * Truncates large prompt context sections to `maxChars` while preserving a clear
  * marker reporting omitted bytes/lines and an optional ref or file/log path for
@@ -216,18 +236,8 @@ export function truncatePromptContext(
     };
   }
 
-  const label = options.label ?? "content";
-  const hints: string[] = [];
-  if (options.ref) {
-    hints.push(`ref: \`${options.ref}\``);
-  }
-  if (options.path) {
-    hints.push(`full ${label}: \`${options.path}\``);
-  }
-  const hintSuffix = hints.length > 0 ? ` (${hints.join(", ")})` : "";
-
   const buildMarker = (omittedBytes: number, omittedLines: number) =>
-    `\n...[truncated: omitted ${omittedBytes} bytes / ${omittedLines} lines of ${label}${hintSuffix}]`;
+    `\n${formatTruncationNotice(omittedBytes, omittedLines, options)}`;
 
   const worstMarkerLen = buildMarker(
     Buffer.byteLength(text, "utf-8"),
@@ -455,23 +465,93 @@ export function buildInvestigatorPrompt(options: BuildInvestigatorPromptOptions)
 
 export interface BuildReviewerPromptOptions {
   task: Task;
+  /** Full diff against the base branch (used on Attempt 1 and as fallback on Attempt 2+). */
   diff: string;
+  /** Optional overall run specification injected for context on Attempt 1. */
+  spec?: string;
+  /** 1-based reviewer attempt number (1 = full review, 2+ = delta verification when prior issues exist). */
   attempt?: number;
+  /** Exact list of issues from Attempt N-1. */
   previousReviewIssues?: string[];
-  /** Optional git base ref/commit hash for the diff. */
+  /** Incremental diff since the previous reviewed snapshot (`<prev-ref>..HEAD`) on Attempt 2+. */
+  deltaDiff?: string;
+  /** Optional git ref/commit hash of the previous reviewed snapshot for delta truncation hints. */
+  previousReviewRef?: string;
+  /** Optional path to the saved incremental delta diff file (`prompts/<task>.reviewer.<attempt>.delta.diff`). */
+  deltaDiffPath?: string;
+  /** Explanation when Attempt 2+ could not compute a delta diff and fell back to the full diff. */
+  deltaFallbackReason?: string;
+  /** Optional git base ref/commit hash for the full diff. */
   diffBaseRef?: string;
-  /** Optional path to the full untruncated diff file for on-demand inspection. */
+  /** Optional path to the full untruncated diff file (`prompts/<task>.reviewer.<attempt>.diff`). */
   fullDiffPath?: string;
-  /** Maximum characters for inline diff (default: {@link DEFAULT_MAX_DIFF_CHARS}). */
+  /** Deterministic gate commands that passed prior to this review. */
+  passedGates?: string[];
+  /** Maximum characters for inline diff / delta diff (default: {@link DEFAULT_MAX_DIFF_CHARS}). */
   maxDiffChars?: number;
 }
 
+function formatPassedGatesSection(passedGates: string[]): string {
+  const body =
+    passedGates.length > 0
+      ? `These deterministic gates already passed and must not be re-run unless investigating a concrete defect:\n\n${passedGates.map((cmd) => `- \`${cmd}\``).join("\n")}`
+      : "Deterministic verification gates completed with no failures (no path-scoped gate commands matched the changed files).";
+  return `## Verification Gates Passed\n\n${body}`;
+}
+
+function formatReviewDiffSection(
+  heading: string,
+  diff: string,
+  maxChars: number,
+  emptyText: string,
+  truncation: TruncatePromptContextOptions,
+): string {
+  const trimmed = diff.trim();
+  let rendered = emptyText;
+  // Set only when the cap is too small to hold the notice and recovery hints.
+  let separateNotice = "";
+  if (trimmed.length > 0) {
+    const result = truncatePromptContext(trimmed, maxChars, truncation);
+    rendered = result.text;
+    const notice = formatTruncationNotice(
+      result.omittedBytes,
+      result.omittedLines,
+      truncation,
+    );
+    if (result.truncated && !result.text.endsWith(notice)) {
+      rendered = trimmed.slice(0, maxChars);
+      const omitted = trimmed.slice(maxChars);
+      separateNotice = `\n\n${formatTruncationNotice(
+        Buffer.byteLength(omitted, "utf-8"),
+        omitted.replace(/^\n/, "").split("\n").length,
+        truncation,
+      )}`;
+    }
+  }
+  const fence = createDiffFence(rendered);
+  return `## ${heading}\n\n${fence}diff\n${rendered}\n${fence}${separateNotice}`;
+}
+
 export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string {
-  const { task, diff } = options;
-  const sections: string[] = [
-    `# Review Task: ${task.id} — ${task.title}`,
-    `## Task Instructions\n\n${task.instructions.trim()}`,
-  ];
+  const { task, previousReviewIssues = [] } = options;
+  const attempt = options.attempt ?? 1;
+  const isDeltaVerification = attempt > 1 && previousReviewIssues.length > 0;
+  const maxDiffChars = options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS;
+
+  const sections: string[] = [`# Review Task: ${task.id} — ${task.title}`];
+
+  if (isDeltaVerification) {
+    sections.push(
+      `## Retry Review Scope (Attempt ${attempt} — Delta Verification)\n\nThis is retry attempt ${attempt}. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.\n\nDo not re-audit untouched code or hunt for new issues outside the changed lines.\n\nPreviously reported issues:\n\n${previousReviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+  } else {
+    const heading = attempt <= 1 ? "Attempt 1 (Full Review)" : "Full Review";
+    sections.push(
+      `## Review Mode: ${heading}\n\nReview the full diff against the task spec and \`acceptance_criteria\`. Block only on correctness defects (bugs, spec or acceptance-criteria violations, data loss, security or error-handling defects, missing critical tests); never on style, minor refactors, non-goals, or contrived edge cases.`,
+    );
+  }
+
+  sections.push(`## Task Instructions\n\n${task.instructions.trim()}`);
 
   if (task.acceptance_criteria.length > 0) {
     sections.push(
@@ -479,32 +559,46 @@ export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string
     );
   }
 
-  const trimmedDiff = diff.trim();
-  const renderedDiff =
-    trimmedDiff.length > 0
-      ? truncatePromptContext(
-          trimmedDiff,
-          options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS,
-          {
-            label: "git diff",
-            ref: options.diffBaseRef ? options.diffBaseRef.slice(0, 12) : undefined,
-            path: options.fullDiffPath,
-          },
-        ).text
-      : "(no changes)";
-  const diffFence = createDiffFence(renderedDiff);
-  sections.push(
-    `## Git Diff\n\n${diffFence}diff\n${renderedDiff}\n${diffFence}`,
-  );
+  const spec = options.spec?.trim();
+  if (!isDeltaVerification && spec) {
+    sections.push(`## Overall Specification (Context Only)\n\n${spec}`);
+  }
 
-  if (
-    options.attempt !== undefined &&
-    options.attempt > 1 &&
-    options.previousReviewIssues &&
-    options.previousReviewIssues.length > 0
-  ) {
+  if (options.passedGates !== undefined) {
+    sections.push(formatPassedGatesSection(options.passedGates));
+  }
+
+  if (isDeltaVerification && options.deltaDiff !== undefined) {
     sections.push(
-      `## Retry Review Scope\n\nThis is retry attempt ${options.attempt}. Focus only on verifying that the previously reported issues are resolved and that no new functional bugs or regressions were introduced. Do not raise new style, hardening, or minor edge-case nitpicks.\n\nPreviously reported issues:\n\n${options.previousReviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+      formatReviewDiffSection(
+        "Incremental Delta Diff",
+        options.deltaDiff,
+        maxDiffChars,
+        "(no changes since previous review)",
+        {
+          label: "delta diff",
+          ref: options.previousReviewRef?.slice(0, 12),
+          path: options.deltaDiffPath,
+        },
+      ),
+    );
+    if (options.fullDiffPath) {
+      sections.push(
+        `## Full Diff Reference\n\nThe full diff against the base branch is saved at \`${options.fullDiffPath}\`. This is an optional reference: read it only if needed to inspect surrounding context.`,
+      );
+    }
+  } else {
+    if (isDeltaVerification && options.deltaFallbackReason) {
+      sections.push(
+        `## Delta Diff Unavailable\n\nThe incremental delta diff was unavailable: ${options.deltaFallbackReason}\n\nThe full diff against the base branch is provided below as a fallback. Keep the review scoped strictly to verifying the prior issues and regressions.`,
+      );
+    }
+    sections.push(
+      formatReviewDiffSection("Git Diff", options.diff, maxDiffChars, "(no changes)", {
+        label: "git diff",
+        ref: options.diffBaseRef?.slice(0, 12),
+        path: options.fullDiffPath,
+      }),
     );
   }
 

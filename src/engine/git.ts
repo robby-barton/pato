@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  rmSync,
+  statSync,
+  utimesSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 export type GitErrorCode =
@@ -180,9 +189,35 @@ export interface MergeResult {
   rebased: boolean;
 }
 
-export async function runGit(args: string[], cwd: string): Promise<CommandResult> {
+export interface CreateReviewSnapshotOptions {
+  worktreePath: string;
+  /** Optional runner-owned ref under `refs/pato/` used to anchor the snapshot commit. */
+  snapshotRef?: string;
+}
+
+export interface GetDeltaDiffOptions {
+  worktreePath: string;
+  previousRef: string;
+  /** Defaults to a fresh snapshot of the worktree's current state. */
+  currentRef?: string;
+  previousBaseRef?: string;
+  currentBaseRef?: string;
+}
+
+export interface DeltaDiffResult {
+  available: boolean;
+  diff: string;
+  fallbackReason?: string;
+}
+
+export async function runGit(
+  args: string[],
+  cwd: string,
+  env?: Record<string, string | undefined>,
+): Promise<CommandResult> {
   const proc = Bun.spawn(["git", ...args], {
     cwd,
+    ...(env ? { env: { ...process.env, ...env } } : {}),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -217,8 +252,9 @@ async function execGitOrThrow(
   cwd: string,
   code: GitErrorCode = "GIT_COMMAND_FAILED",
   context?: string,
+  env?: Record<string, string | undefined>,
 ): Promise<CommandResult> {
-  const res = await runGit(args, cwd);
+  const res = await runGit(args, cwd, env);
   if (res.exitCode !== 0) {
     const detail = (res.stderr || res.stdout).trim();
     const prefix = context ? `${context}: ` : "";
@@ -237,6 +273,14 @@ export function getTaskBranchName(runId: string, taskId: string): string {
 
 export function getTaskMergeRefName(runId: string, taskId: string): string {
   return `refs/pato/${runId}/${taskId}`;
+}
+
+/**
+ * Runner-owned ref anchoring a review snapshot. Kept flat under `refs/pato/<runId>/`
+ * so it cannot directory/file conflict with `getTaskMergeRefName`.
+ */
+export function getTaskReviewRefName(runId: string, taskId: string, attempt: number): string {
+  return `refs/pato/${runId}/review-${taskId}-${attempt}`;
 }
 
 export function getWorktreePath(worktreeRoot: string, runId: string, taskId: string): string {
@@ -1186,4 +1230,216 @@ export async function cleanupRunRefs(
   }
 
   return { removedWorktrees, deletedRefs };
+}
+
+/**
+ * Copies the real index of `worktreePath` to `targetPath`. The copy's mtime is rounded
+ * down to the second so git's "racily clean" check still re-hashes files modified
+ * around the time the original index was written.
+ */
+async function copyWorktreeIndex(worktreePath: string, targetPath: string): Promise<void> {
+  const res = await execGitOrThrow(
+    ["rev-parse", "--git-path", "index"],
+    worktreePath,
+    "GIT_COMMAND_FAILED",
+    `Failed to locate the index of worktree "${worktreePath}"`,
+  );
+  const indexPath = resolve(worktreePath, res.stdout.trim());
+  // A missing index means nothing is tracked; git then starts from an empty one.
+  if (!existsSync(indexPath)) {
+    return;
+  }
+
+  const mtimeSeconds = Math.floor(statSync(indexPath).mtimeMs / 1000);
+  copyFileSync(indexPath, targetPath);
+  utimesSync(targetPath, mtimeSeconds, mtimeSeconds);
+}
+
+/**
+ * Clears `assume-unchanged` flags in the index selected by `indexEnv`, so `git add`
+ * compares those files with the working tree instead of keeping their old blobs.
+ */
+async function clearAssumeUnchanged(
+  worktreePath: string,
+  indexEnv: Record<string, string>,
+  context: string,
+): Promise<void> {
+  const res = await execGitOrThrow(
+    // `:/` covers the whole worktree; `-v` lowercases the tag of flagged entries.
+    ["ls-files", "-v", "-z", "--", ":/"],
+    worktreePath,
+    "GIT_COMMAND_FAILED",
+    context,
+    indexEnv,
+  );
+  const paths = res.stdout
+    .split("\0")
+    .filter((entry) => /^[a-z] /.test(entry))
+    .map((entry) => entry.slice(2));
+
+  // Batched to stay below the OS argument length limit.
+  for (let i = 0; i < paths.length; i += 100) {
+    await execGitOrThrow(
+      ["update-index", "--no-assume-unchanged", "--", ...paths.slice(i, i + 100)],
+      worktreePath,
+      "GIT_COMMAND_FAILED",
+      context,
+      indexEnv,
+    );
+  }
+}
+
+/**
+ * Captures the current working-tree state of `worktreePath` (committed, staged,
+ * unstaged, deleted, and untracked non-ignored files) as a commit on top of `HEAD`
+ * and returns its SHA. A temporary index is used, so the worktree's `HEAD`, real
+ * index, and files are left untouched.
+ */
+export async function createReviewSnapshot(
+  options: CreateReviewSnapshotOptions,
+): Promise<string> {
+  const { worktreePath, snapshotRef } = options;
+
+  if (snapshotRef !== undefined && !snapshotRef.startsWith("refs/pato/")) {
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Refusing to use non-runner-owned snapshotRef "${snapshotRef}": must start with "refs/pato/"`,
+    );
+  }
+
+  const headSha = await getHeadSha(worktreePath);
+  // Not pre-created: git rejects an empty file as an index.
+  const tmpIndexPath = join(tmpdir(), `pato-review-index-${randomUUID()}`);
+  const indexEnv = { GIT_INDEX_FILE: tmpIndexPath };
+  const context = `Failed to snapshot worktree "${worktreePath}"`;
+
+  let treeSha: string;
+  try {
+    // Seed from the real index, not HEAD, so staged tracking changes (`git rm --cached`,
+    // `git add -f` of ignored files) are honored.
+    await copyWorktreeIndex(worktreePath, tmpIndexPath);
+    await clearAssumeUnchanged(worktreePath, indexEnv, context);
+    await execGitOrThrow(
+      // `core.ignoreStat` would set `assume-unchanged` again.
+      ["-c", "core.ignoreStat=false", "add", "-A"],
+      worktreePath,
+      "GIT_COMMAND_FAILED",
+      context,
+      indexEnv,
+    );
+    const treeRes = await execGitOrThrow(
+      ["write-tree"],
+      worktreePath,
+      "GIT_COMMAND_FAILED",
+      context,
+      indexEnv,
+    );
+    treeSha = treeRes.stdout.trim();
+  } finally {
+    rmSync(tmpIndexPath, { force: true });
+    rmSync(`${tmpIndexPath}.lock`, { force: true });
+  }
+
+  const commitRes = await execGitOrThrow(
+    ["commit-tree", treeSha, "-p", headSha, "-m", "pato review snapshot"],
+    worktreePath,
+    "GIT_COMMAND_FAILED",
+    context,
+    {
+      GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "pato",
+      GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "pato@localhost",
+      GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "pato",
+      GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "pato@localhost",
+    },
+  );
+  const commitSha = commitRes.stdout.trim();
+
+  if (snapshotRef !== undefined) {
+    await execGitOrThrow(
+      // `--no-deref`: a symbolic snapshotRef must never advance its target branch.
+      ["update-ref", "--no-deref", snapshotRef, commitSha],
+      worktreePath,
+      "GIT_COMMAND_FAILED",
+      `Failed to anchor review snapshot at "${snapshotRef}"`,
+    );
+  }
+
+  return commitSha;
+}
+
+/** Returns `true` when `ref` resolves to a tree that exists in the repository at `cwd`. */
+export async function isGitRefAvailable(cwd: string, ref: string): Promise<boolean> {
+  const res = await runGit(["rev-parse", "--verify", "--quiet", `${ref}^{tree}`], cwd);
+  return res.exitCode === 0;
+}
+
+/**
+ * Returns the diff between a previously reviewed snapshot and the current one.
+ * Reports `available: false` (so callers can fall back to the full diff) when the
+ * base changed or either ref cannot be resolved.
+ */
+export async function getDeltaDiff(options: GetDeltaDiffOptions): Promise<DeltaDiffResult> {
+  const { worktreePath, previousRef, currentRef, previousBaseRef, currentBaseRef } = options;
+  const unavailable = (fallbackReason: string): DeltaDiffResult => ({
+    available: false,
+    diff: "",
+    fallbackReason,
+  });
+
+  if (previousBaseRef && currentBaseRef && previousBaseRef !== currentBaseRef) {
+    return unavailable(
+      `Base changed from ${previousBaseRef} to ${currentBaseRef} (rebase detected)`,
+    );
+  }
+
+  if (!(await isGitRefAvailable(worktreePath, previousRef))) {
+    return unavailable(`Previous review ref "${previousRef}" is not available`);
+  }
+
+  if (currentRef !== undefined && !(await isGitRefAvailable(worktreePath, currentRef))) {
+    return unavailable(`Current review ref "${currentRef}" is not available`);
+  }
+  const targetRef = currentRef ?? (await createReviewSnapshot({ worktreePath }));
+
+  const res = await runGit(["diff", "--no-color", previousRef, targetRef], worktreePath);
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout).trim();
+    return unavailable(
+      `git diff failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+
+  return { available: true, diff: res.stdout };
+}
+
+/** Deletes the review snapshot refs of one task and returns how many were removed. */
+export async function deleteTaskReviewRefs(
+  repoRoot: string,
+  runId: string,
+  taskId: string,
+): Promise<number> {
+  const refsRes = await execGitOrThrow(
+    ["for-each-ref", "--format=%(refname)", `refs/pato/${runId}`],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    "Failed to list review refs",
+  );
+  const prefix = `refs/pato/${runId}/review-${taskId}-`;
+
+  let deletedRefs = 0;
+  for (const ref of refsRes.stdout.split(/\r?\n/)) {
+    // Require a bare attempt number so task "t1" never matches refs of task "t1-2".
+    if (!ref.startsWith(prefix) || !/^\d+$/.test(ref.slice(prefix.length))) {
+      continue;
+    }
+    await execGitOrThrow(
+      ["update-ref", "--no-deref", "-d", ref],
+      repoRoot,
+      "GIT_COMMAND_FAILED",
+      `Failed to delete review ref "${ref}"`,
+    );
+    deletedRefs += 1;
+  }
+
+  return deletedRefs;
 }

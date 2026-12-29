@@ -2905,6 +2905,7 @@ async function handleRetry(
         investigated: false,
         commit_sha: null,
         last_error: null,
+        review_history: undefined,
         skip_review: flags.get("--skip-review") === true,
         worktree: preservedWorktree,
       };

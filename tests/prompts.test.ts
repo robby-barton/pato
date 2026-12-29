@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_MAX_DIFF_CHARS,
   DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
+  SYSTEM_PROMPTS,
   buildBuilderPrompt,
   buildInvestigatorPrompt,
   buildPlannerPrompt,
@@ -272,20 +273,16 @@ describe("buildReviewerPrompt", () => {
     expect(prompt).toContain("Implement the example behavior.");
   });
 
-  test("retry attempt > 1 without prior issues preserves normal prompt", () => {
-    const omitted = buildReviewerPrompt({ ...baseOptions, attempt: 2 });
-    expect(omitted).toBe(normalPrompt);
-    expect(omitted).not.toContain("This is retry attempt");
-    expect(omitted).not.toContain("Previously reported issues");
-
-    const empty = buildReviewerPrompt({
-      ...baseOptions,
-      attempt: 2,
-      previousReviewIssues: [],
-    });
-    expect(empty).toBe(normalPrompt);
-    expect(empty).not.toContain("This is retry attempt");
-    expect(empty).not.toContain("Previously reported issues");
+  test("retry attempt > 1 without prior issues uses full-review mode", () => {
+    for (const previousReviewIssues of [undefined, []]) {
+      const prompt = buildReviewerPrompt({ ...baseOptions, attempt: 2, previousReviewIssues });
+      expect(prompt).toContain("## Review Mode: Full Review");
+      expect(prompt).toContain("## Git Diff");
+      expect(prompt).not.toContain("Attempt 1");
+      expect(prompt).not.toContain("Retry Review Scope");
+      expect(prompt).not.toContain("This is retry attempt");
+      expect(prompt).not.toContain("Previously reported issues");
+    }
   });
 
   test("truncates large diffs and includes omitted bytes/lines, base ref, and full diff path", () => {
@@ -305,6 +302,181 @@ describe("buildReviewerPrompt", () => {
     expect(prompt).toContain("lines of git diff");
     expect(prompt).toContain("ref: `486dcfd8701e`");
     expect(prompt).toContain("full git diff: `/tmp/run/prompts/t3.reviewer.1.diff`");
+  });
+});
+
+describe("reviewer system prompt", () => {
+  const system = SYSTEM_PROMPTS.reviewer;
+
+  test("defines the blocking and non-blocking severity bar", () => {
+    const [blocking, nonBlocking] = system.split("## Non-Blocking");
+    for (const term of [
+      "## Blocking Criteria",
+      "Real bugs",
+      "logic errors",
+      "race conditions",
+      "`acceptance_criteria`",
+      "Data loss",
+      "unsafe destructive operations",
+      "security",
+      "error-handling",
+      "Missing or ineffective tests",
+    ]) {
+      expect(blocking).toContain(term);
+    }
+    for (const term of [
+      "Style, formatting, naming, import order",
+      "minor refactoring",
+      "Non-goals",
+      "speculative future-proofing",
+      "Contrived or implausible edge cases",
+    ]) {
+      expect(nonBlocking).toContain(term);
+    }
+  });
+
+  test("covers passed gates, review modes, and concise exploration", () => {
+    expect(system).toContain("(typecheck, lint, formatting, and tests) have already passed");
+    expect(system).toContain("must not be re-run unless investigating a concrete defect");
+    expect(system).toContain("Attempt 1 (Full Review)");
+    expect(system).toContain("Attempt 2+ (Delta Verification)");
+    expect(system).toContain("Do NOT re-audit untouched code");
+    expect(system).toContain("Read only the surrounding files strictly necessary");
+    expect(system).toContain("return the JSON verdict promptly");
+  });
+});
+
+describe("buildReviewerPrompt review modes", () => {
+  const fullDiffPath = "/tmp/run/prompts/t1.reviewer.2.diff";
+  const deltaOptions = {
+    ...baseOptions,
+    spec: "Overall run spec.",
+    attempt: 2,
+    previousReviewIssues: ["Missing test coverage", "Broken error handling"],
+    deltaDiff: "diff --git a/src/fix.ts b/src/fix.ts\n+const fixed = true;",
+    passedGates: ["bun test", "bun run typecheck"],
+    fullDiffPath,
+  };
+
+  test("attempt 1 includes spec, criteria, gates, full diff, and mode instructions", () => {
+    const prompt = buildReviewerPrompt({
+      ...baseOptions,
+      attempt: 1,
+      spec: "Overall run spec.",
+      passedGates: ["bun test", "bun run typecheck"],
+    });
+
+    expect(prompt).toContain("## Review Mode: Attempt 1 (Full Review)");
+    expect(prompt).toContain("Review the full diff against the task spec and `acceptance_criteria`");
+    expect(prompt).toContain("## Task Instructions\n\nImplement the example behavior.");
+    expect(prompt).toContain("## Acceptance Criteria\n\n- It works");
+    expect(prompt).toContain("## Overall Specification (Context Only)\n\nOverall run spec.");
+    expect(prompt).toContain("## Verification Gates Passed");
+    expect(prompt).toContain("must not be re-run unless investigating a concrete defect");
+    expect(prompt).toContain("- `bun test`\n- `bun run typecheck`");
+    expect(prompt).toContain(baseOptions.diff);
+    expect(prompt).not.toContain("Retry Review Scope");
+    expect(prompt).not.toContain("This is retry attempt");
+    expect(prompt).toEndWith('Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.');
+  });
+
+  test("renders an empty gate list and omits the section when undefined", () => {
+    const empty = buildReviewerPrompt({ ...baseOptions, passedGates: [] });
+    expect(empty).toContain(
+      "Deterministic verification gates completed with no failures (no path-scoped gate commands matched the changed files).",
+    );
+    expect(normalPrompt).not.toContain("## Verification Gates Passed");
+  });
+
+  test("attempt 2+ includes prior issues and delta diff without inlining the full diff", () => {
+    const prompt = buildReviewerPrompt(deltaOptions);
+
+    expect(prompt).toContain("## Retry Review Scope (Attempt 2 — Delta Verification)");
+    expect(prompt).toContain("Do not re-audit untouched code");
+    expect(prompt).toContain("- Missing test coverage\n- Broken error handling");
+    expect(prompt).toContain("## Acceptance Criteria\n\n- It works");
+    expect(prompt).toContain("- `bun test`");
+    expect(prompt).toContain("## Incremental Delta Diff");
+    expect(prompt).toContain("+const fixed = true;");
+    expect(prompt).toContain("## Full Diff Reference");
+    expect(prompt).toContain(`\`${fullDiffPath}\``);
+    expect(prompt).not.toContain("## Git Diff");
+    expect(prompt).not.toContain("+const ok = true;");
+    expect(prompt).not.toContain("Overall run spec.");
+    expect(prompt).toEndWith('Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.');
+  });
+
+  test("attempt 2+ with an empty delta does not fall back to the full diff", () => {
+    const prompt = buildReviewerPrompt({ ...deltaOptions, deltaDiff: "" });
+
+    expect(prompt).toContain("(no changes since previous review)");
+    expect(prompt).not.toContain("## Git Diff");
+    expect(prompt).not.toContain("+const ok = true;");
+  });
+
+  test("attempt 2+ without a delta falls back to the full diff with a note", () => {
+    const prompt = buildReviewerPrompt({
+      ...deltaOptions,
+      deltaDiff: undefined,
+      deltaFallbackReason: "previous reviewed ref abc123 is unreachable",
+    });
+
+    expect(prompt).toContain("previous reviewed ref abc123 is unreachable");
+    expect(prompt).toContain("provided below as a fallback");
+    expect(prompt).toContain("scoped strictly to verifying the prior issues and regressions");
+    expect(prompt).toContain("## Git Diff");
+    expect(prompt).toContain("+const ok = true;");
+    expect(prompt).toContain("- Missing test coverage");
+    expect(prompt).not.toContain("## Incremental Delta Diff");
+  });
+
+  test("truncates oversized delta diffs with ref and path hints", () => {
+    const bigDelta = Array.from({ length: 2_500 }, (_, i) => `+const v${i} = "${"x".repeat(40)}";`).join("\n");
+    expect(bigDelta.length).toBeGreaterThan(DEFAULT_MAX_DIFF_CHARS);
+
+    for (const maxDiffChars of [undefined, 1_000]) {
+      const prompt = buildReviewerPrompt({
+        ...deltaOptions,
+        deltaDiff: bigDelta,
+        previousReviewRef: "486dcfd8701e97d2c65618d9671c372f91fa6ebc",
+        deltaDiffPath: "/tmp/run/prompts/t1.reviewer.2.delta.diff",
+        maxDiffChars,
+      });
+
+      expect(prompt.length).toBeLessThan((maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS) + 2_000);
+      expect(prompt).toMatch(/truncated: omitted \d+ bytes \/ \d+ lines of delta diff/);
+      expect(prompt).toContain("ref: `486dcfd8701e`");
+      expect(prompt).toContain("full delta diff: `/tmp/run/prompts/t1.reviewer.2.delta.diff`");
+    }
+  });
+
+  test("keeps the omission notice and recovery hints intact when maxDiffChars is too small", () => {
+    const delta = Array.from({ length: 200 }, (_, i) => `+line ${i}`).join("\n");
+    const deltaDiffPath = "/tmp/run/prompts/t1.reviewer.2.delta.diff";
+    const prompt = buildReviewerPrompt({
+      task: {
+        id: "t1",
+        title: "Small cap",
+        depends_on: [],
+        files: [],
+        instructions: "Do it.",
+        acceptance_criteria: [],
+      },
+      diff: "full",
+      attempt: 2,
+      previousReviewIssues: ["bug"],
+      deltaDiff: delta,
+      previousReviewRef: "0123456789abcdef",
+      deltaDiffPath,
+      maxDiffChars: 100,
+    });
+
+    const omitted = delta.slice(100);
+    expect(prompt).toContain(`\`\`\`diff\n${delta.slice(0, 100)}\n\`\`\``);
+    expect(prompt).not.toContain(delta.slice(0, 101));
+    expect(prompt).toContain(
+      `...[truncated: omitted ${omitted.length} bytes / ${omitted.replace(/^\n/, "").split("\n").length} lines of delta diff (ref: \`0123456789ab\`, full delta diff: \`${deltaDiffPath}\`)]`,
+    );
   });
 });
 

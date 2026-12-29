@@ -3116,3 +3116,360 @@ describe("runOrchestrator integration", () => {
     expect(savedDiff).toContain("entry_2499");
   });
 });
+
+describe("runOrchestrator review loop", () => {
+  const runId = "20261229-000000-review";
+
+  function makeReviewTasksFile(repoRoot: string): TasksFile {
+    return {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Implement module",
+          depends_on: [],
+          files: [],
+          instructions: "Implement the module",
+          acceptance_criteria: ["Module behaves correctly"],
+        },
+      ],
+    };
+  }
+
+  /** Builder runs `build(attempt, cwd)`; reviewer rejects with `rejections` in order, then approves. */
+  function makeReviewAdapter(
+    build: (attempt: number, cwd: string) => void | Promise<void>,
+    rejections: string[][] = [],
+  ) {
+    const reviewerRuns: AgentRunOptions[] = [];
+    const adapters = new AdapterRegistry([
+      {
+        name: "mock",
+        async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+          const { role, attempt } = detectRoleFromLogPath(opts.logPath);
+          if (role === "builder") {
+            await build(attempt, opts.cwd);
+            return { rawOutput: "done", exitCode: 0, timedOut: false };
+          }
+          if (role === "reviewer") {
+            const issues = rejections[reviewerRuns.length];
+            reviewerRuns.push(opts);
+            return {
+              rawOutput: JSON.stringify({ approved: !issues, issues: issues ?? [] }),
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          throw new Error(`Unexpected role ${role}`);
+        },
+      },
+    ]);
+    return { adapters, reviewerRuns };
+  }
+
+  async function listPatoRefs(repoRoot: string): Promise<string> {
+    const res = await runGit(["for-each-ref", "--format=%(refname)", "refs/pato"], repoRoot);
+    return res.stdout.trim();
+  }
+
+  test("attempt 1 writes the full diff, injects spec, criteria and passed gates, and records the snapshot", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot), "# Spec\nUNIQUE_SPEC_LINE\n");
+    const { adapters, reviewerRuns } = makeReviewAdapter((_attempt, cwd) => {
+      writeFileSync(join(cwd, "module.ts"), "export const small = 1;\n", "utf-8");
+    });
+    const config = makeTestConfig(worktreeRoot, {
+      gates: { "**": ["test -f module.ts", "test -f README.md"] },
+    });
+
+    const { state } = await runOrchestrator({ repoRoot, runDir, config, adapters });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    const diffPath = join(runDir, "prompts", "t1.reviewer.1.diff");
+    expect(readFileSync(diffPath, "utf-8")).toContain("export const small = 1;");
+    const prompt = reviewerRuns[0]!.prompt;
+    expect(prompt).toContain("## Review Mode: Attempt 1 (Full Review)");
+    expect(prompt).toContain("UNIQUE_SPEC_LINE");
+    expect(prompt).toContain("- Module behaves correctly");
+    expect(prompt).toContain("## Verification Gates Passed");
+    expect(prompt).toContain("- `test -f module.ts`");
+    expect(prompt).toContain("- `test -f README.md`");
+    expect(prompt).toContain("## Git Diff");
+    expect(prompt).toContain("export const small = 1;");
+
+    const history = readStateFile(join(runDir, "state.json")).tasks.t1?.review_history;
+    expect(history).toHaveLength(1);
+    expect(history![0]).toMatchObject({ attempt: 1, approved: true, issues: [] });
+    expect(history![0]!.ref).toMatch(/^[0-9a-f]{40}$/);
+    const type = await runGit(["cat-file", "-t", history![0]!.ref], repoRoot);
+    expect(type.stdout.trim()).toBe("commit");
+  });
+
+  test("attempt 2 reviews only the incremental delta and cleans up review refs after merge", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot));
+    let refsDuringRetry = "";
+    const { adapters, reviewerRuns } = makeReviewAdapter(
+      async (attempt, cwd) => {
+        if (attempt === 1) {
+          writeFileSync(join(cwd, "unchanged.ts"), "export const stable = 1;\n", "utf-8");
+          writeFileSync(join(cwd, "buggy.ts"), "export const value = 'bug';\n", "utf-8");
+        } else {
+          refsDuringRetry = await listPatoRefs(repoRoot);
+          writeFileSync(join(cwd, "buggy.ts"), "export const value = 'fixed';\n", "utf-8");
+        }
+      },
+      [["value is wrong", "value lacks validation"]],
+    );
+    const config = makeTestConfig(worktreeRoot, {
+      gates: { "**": ["test -f buggy.ts"] },
+    });
+
+    const { state } = await runOrchestrator({ repoRoot, runDir, config, adapters });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(reviewerRuns).toHaveLength(2);
+    const promptsDir = join(runDir, "prompts");
+    const delta = readFileSync(join(promptsDir, "t1.reviewer.2.delta.diff"), "utf-8");
+    expect(delta).toContain("buggy.ts");
+    expect(delta).not.toContain("unchanged.ts");
+    const fullPath = join(promptsDir, "t1.reviewer.2.diff");
+    const full = readFileSync(fullPath, "utf-8");
+    expect(full).toContain("unchanged.ts");
+    expect(full).toContain("buggy.ts");
+
+    const prompt = reviewerRuns[1]!.prompt;
+    expect(prompt).toContain("Attempt 2 — Delta Verification");
+    expect(prompt).toContain("- value is wrong\n- value lacks validation");
+    expect(prompt).toContain("## Incremental Delta Diff");
+    expect(prompt).toContain("buggy.ts");
+    expect(prompt).not.toContain("unchanged.ts");
+    expect(prompt).toContain("- `test -f buggy.ts`");
+    expect(prompt).toContain(fullPath);
+    expect(prompt).not.toContain("## Delta Diff Unavailable");
+
+    const history = state.tasks.t1!.review_history!;
+    expect(history.map((h) => [h.attempt, h.approved, h.issues])).toEqual([
+      [1, false, ["value is wrong", "value lacks validation"]],
+      [2, true, []],
+    ]);
+    expect(history[0]!.ref).not.toBe(history[1]!.ref);
+    expect(refsDuringRetry).toContain(`refs/pato/${runId}/review-t1-1`);
+    expect(await listPatoRefs(repoRoot)).toBe("");
+  });
+
+  test("resumed run with an unreachable previous ref falls back to the full diff", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile = makeReviewTasksFile(repoRoot);
+    writeRunFiles(runDir, tasksFile);
+    const seeded = createInitialState(tasksFile, "running");
+    seeded.tasks.t1!.review_history = [
+      {
+        attempt: 1,
+        ref: "0000000000000000000000000000000000000000",
+        approved: false,
+        issues: ["Fix validation"],
+      },
+    ];
+    writeStateAtomic(join(runDir, "state.json"), seeded);
+    const { adapters, reviewerRuns } = makeReviewAdapter((_attempt, cwd) => {
+      writeFileSync(join(cwd, "module.ts"), "export const ok = true;\n", "utf-8");
+    });
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config: makeTestConfig(worktreeRoot),
+      adapters,
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    const prompt = reviewerRuns[0]!.prompt;
+    expect(prompt).toContain("## Delta Diff Unavailable");
+    expect(prompt).toContain("is not available");
+    expect(prompt).toContain("- Fix validation");
+    expect(prompt).toContain("## Git Diff");
+    expect(prompt).toContain("export const ok = true;");
+    expect(existsSync(join(runDir, "prompts", "t1.reviewer.2.diff"))).toBe(true);
+    expect(existsSync(join(runDir, "prompts", "t1.reviewer.2.delta.diff"))).toBe(false);
+    expect(state.tasks.t1?.review_history?.map((h) => h.attempt)).toEqual([1, 2]);
+  });
+
+  test("a failed snapshot is not used as the next delta baseline", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot));
+    // A ref nested under the first snapshot ref name makes anchoring that snapshot fail.
+    await runGit(["update-ref", `refs/pato/${runId}/review-t1-1/blocker`, "HEAD"], repoRoot);
+    const { adapters, reviewerRuns } = makeReviewAdapter(
+      (attempt, cwd) => {
+        writeFileSync(join(cwd, "module.ts"), "export const ok = true;\n", "utf-8");
+        if (attempt === 1) {
+          writeFileSync(join(cwd, "stray.ts"), "export const stray = 1;\n", "utf-8");
+        } else {
+          rmSync(join(cwd, "stray.ts"));
+        }
+      },
+      [["Delete stray.ts"]],
+    );
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config: makeTestConfig(worktreeRoot),
+      adapters,
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    const prompt = reviewerRuns[1]!.prompt;
+    expect(prompt).toContain("## Delta Diff Unavailable");
+    expect(prompt).toContain("- Delete stray.ts");
+    expect(prompt).toContain("## Git Diff");
+    expect(prompt).toContain("export const ok = true;");
+    expect(prompt).not.toContain("(no changes since previous review)");
+    expect(existsSync(join(runDir, "prompts", "t1.reviewer.2.delta.diff"))).toBe(false);
+    const history = readStateFile(join(runDir, "state.json")).tasks.t1?.review_history;
+    expect(history?.map((h) => h.snapshot_failed)).toEqual([true, undefined]);
+  });
+
+  test("resumed run does not use a recorded HEAD fallback as the delta baseline", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile = makeReviewTasksFile(repoRoot);
+    writeRunFiles(runDir, tasksFile);
+    const head = await runGit(["rev-parse", "HEAD"], repoRoot);
+    const seeded = createInitialState(tasksFile, "running");
+    seeded.tasks.t1!.review_history = [
+      {
+        attempt: 1,
+        ref: head.stdout.trim(),
+        snapshot_failed: true,
+        approved: false,
+        issues: ["Fix validation"],
+      },
+    ];
+    writeStateAtomic(join(runDir, "state.json"), seeded);
+    const { adapters, reviewerRuns } = makeReviewAdapter((_attempt, cwd) => {
+      writeFileSync(join(cwd, "module.ts"), "export const ok = true;\n", "utf-8");
+    });
+
+    await runOrchestrator({ repoRoot, runDir, config: makeTestConfig(worktreeRoot), adapters });
+
+    const prompt = reviewerRuns[0]!.prompt;
+    expect(prompt).toContain("## Delta Diff Unavailable");
+    expect(prompt).toContain("- Fix validation");
+    expect(prompt).toContain("## Git Diff");
+    expect(existsSync(join(runDir, "prompts", "t1.reviewer.2.delta.diff"))).toBe(false);
+  });
+
+  test("a base ref change between attempts falls back to the full diff", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    const tasksFile = makeReviewTasksFile(repoRoot);
+    writeRunFiles(runDir, tasksFile);
+    const { adapters, reviewerRuns } = makeReviewAdapter(
+      async (attempt, cwd) => {
+        if (attempt === 1) {
+          writeFileSync(join(cwd, "module.ts"), "export const ok = false;\n", "utf-8");
+          return;
+        }
+        // Advance the feature branch underneath the task, moving its merge base.
+        writeFileSync(join(cwd, "upstream.txt"), "upstream\n", "utf-8");
+        await runGit(["add", "upstream.txt"], cwd);
+        await runGit(["commit", "-m", "upstream change"], cwd);
+        await runGit(["update-ref", `refs/heads/${tasksFile.feature_branch}`, "HEAD"], cwd);
+        writeFileSync(join(cwd, "module.ts"), "export const ok = true;\n", "utf-8");
+      },
+      [["ok must be true"]],
+    );
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config: makeTestConfig(worktreeRoot),
+      adapters,
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    const prompt = reviewerRuns[1]!.prompt;
+    expect(prompt).toContain("## Delta Diff Unavailable");
+    expect(prompt).toContain("rebase detected");
+    expect(prompt).toContain("- ok must be true");
+    expect(prompt).toContain("## Git Diff");
+    expect(prompt).toContain("export const ok = true;");
+  });
+
+  test("truncates an oversized delta diff in the prompt and keeps it whole on disk", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot));
+    const bigContent = Array.from(
+      { length: 2_500 },
+      (_, i) => `export const entry_${i} = "${"v".repeat(50)}";\n`,
+    ).join("");
+    const { adapters, reviewerRuns } = makeReviewAdapter(
+      (attempt, cwd) => {
+        writeFileSync(
+          join(cwd, "big.ts"),
+          attempt === 1 ? "export const entry = 0;\n" : bigContent,
+          "utf-8",
+        );
+      },
+      [["Add all entries"]],
+    );
+
+    const { state } = await runOrchestrator({
+      repoRoot,
+      runDir,
+      config: makeTestConfig(worktreeRoot),
+      adapters,
+    });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    const deltaPath = join(runDir, "prompts", "t1.reviewer.2.delta.diff");
+    const prompt = reviewerRuns[1]!.prompt;
+    expect(prompt.length).toBeLessThan(40_000);
+    expect(prompt).toMatch(/\.\.\.\[truncated: omitted \d+ bytes \/ \d+ lines of delta diff/);
+    expect(prompt).toContain(deltaPath);
+    for (const path of [deltaPath, join(runDir, "prompts", "t1.reviewer.2.diff")]) {
+      const saved = readFileSync(path, "utf-8");
+      expect(saved.length).toBeGreaterThan(128 * 1024);
+      expect(saved).toContain("entry_2499");
+    }
+  });
+
+  test("caps a multibyte delta diff by UTF-8 bytes and keeps it whole on disk", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot));
+    // 20,000 CJK characters: under the cap in code units, about 60 KB in UTF-8.
+    const content = `${"漢".repeat(100)}\n`.repeat(200);
+    const { adapters, reviewerRuns } = makeReviewAdapter(
+      (attempt, cwd) => {
+        writeFileSync(join(cwd, "text.md"), attempt === 1 ? "draft\n" : content, "utf-8");
+      },
+      [["Add the text"]],
+    );
+
+    await runOrchestrator({ repoRoot, runDir, config: makeTestConfig(worktreeRoot), adapters });
+
+    const deltaPath = join(runDir, "prompts", "t1.reviewer.2.delta.diff");
+    const prompt = reviewerRuns[1]!.prompt;
+    expect(Buffer.byteLength(prompt, "utf-8")).toBeLessThan(40_000);
+    expect(prompt).toMatch(/\.\.\.\[truncated: omitted \d+ bytes \/ \d+ lines of delta diff/);
+    expect(prompt).toContain(deltaPath);
+    expect(readFileSync(deltaPath, "utf-8").split("漢")).toHaveLength(20_001);
+  });
+
+  test("forwards the configured reviewer max_turns to the adapter", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot));
+    const { adapters, reviewerRuns } = makeReviewAdapter((_attempt, cwd) => {
+      writeFileSync(join(cwd, "module.ts"), "export const ok = true;\n", "utf-8");
+    });
+    const config = makeTestConfig(worktreeRoot);
+    config.roles.reviewer.max_turns = 3;
+
+    await runOrchestrator({ repoRoot, runDir, config, adapters });
+
+    expect(reviewerRuns.map((run) => run.maxTurns)).toEqual([3]);
+  });
+});

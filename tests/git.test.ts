@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -20,11 +21,17 @@ import {
   checkMergePreflight,
   cleanupRunRefs,
   commitWorktreeChanges,
+  createReviewSnapshot,
   createWorktree,
+  deleteTaskReviewRefs,
   ensureFeatureBranch,
   getChangedFiles,
   getCommitDiffSummary,
+  getDeltaDiff,
   getDiff,
+  getTaskMergeRefName,
+  getTaskReviewRefName,
+  isGitRefAvailable,
   getCurrentBranch,
   getHeadSha,
   getRepoRoot,
@@ -1358,5 +1365,226 @@ describe("mergeFeatureBranch", () => {
     expect(await branchExists(repoRoot, featureBranch)).toBe(true);
     expect(await isWorkingTreeClean(repoRoot)).toBe(true);
     expect(readFileSync(join(repoRoot, "merged.txt"), "utf-8")).toBe("merged\n");
+  });
+});
+
+function listTempIndexes(): string[] {
+  return readdirSync(tmpdir()).filter((name) => name.startsWith("pato-review-index-"));
+}
+
+describe("createReviewSnapshot", () => {
+  test("captures the full working-tree state without mutating HEAD, index, or files", async () => {
+    const { repoRoot } = await initTempRepo();
+    await commitFile(repoRoot, "delete-me.txt", "bye\n", "add delete-me");
+    await commitFile(repoRoot, "committed.txt", "committed\n", "add committed");
+    writeFileSync(join(repoRoot, "staged.txt"), "staged\n", "utf-8");
+    await runGit(["add", "staged.txt"], repoRoot);
+    writeFileSync(join(repoRoot, "README.md"), "# Unstaged\n", "utf-8");
+    rmSync(join(repoRoot, "delete-me.txt"));
+    writeFileSync(join(repoRoot, "untracked.txt"), "untracked\n", "utf-8");
+    writeFileSync(join(repoRoot, "ignored.log"), "secret\n", "utf-8");
+
+    const headBefore = await getHeadSha(repoRoot);
+    const indexBefore = readFileSync(join(repoRoot, ".git", "index"));
+    const statusArgs = ["--no-optional-locks", "status", "--porcelain"];
+    const statusBefore = (await runGit(statusArgs, repoRoot)).stdout;
+    const indexesBefore = listTempIndexes();
+
+    const sha = await createReviewSnapshot({ worktreePath: repoRoot });
+
+    const tree = await runGit(["ls-tree", "-r", "--name-only", sha], repoRoot);
+    expect(tree.stdout.trim().split("\n")).toEqual([
+      ".gitignore",
+      "README.md",
+      "committed.txt",
+      "staged.txt",
+      "untracked.txt",
+    ]);
+    expect((await runGit(["show", `${sha}:README.md`], repoRoot)).stdout).toBe("# Unstaged\n");
+    expect((await runGit(["rev-parse", `${sha}^`], repoRoot)).stdout.trim()).toBe(headBefore);
+
+    expect(await getHeadSha(repoRoot)).toBe(headBefore);
+    expect(readFileSync(join(repoRoot, ".git", "index"))).toEqual(indexBefore);
+    expect((await runGit(statusArgs, repoRoot)).stdout).toBe(statusBefore);
+    expect(listTempIndexes()).toEqual(indexesBefore);
+  });
+
+  test("anchors under refs/pato/ and rejects other snapshot refs", async () => {
+    const { repoRoot } = await initTempRepo();
+    const ref = getTaskReviewRefName("run", "t1", 1);
+    expect(ref).toBe("refs/pato/run/review-t1-1");
+
+    const sha = await createReviewSnapshot({ worktreePath: repoRoot, snapshotRef: ref });
+    expect((await runGit(["rev-parse", ref], repoRoot)).stdout.trim()).toBe(sha);
+
+    await expect(
+      createReviewSnapshot({ worktreePath: repoRoot, snapshotRef: "refs/heads/evil" }),
+    ).rejects.toMatchObject({ name: "GitError", code: "GIT_COMMAND_FAILED" });
+    expect(await branchExists(repoRoot, "evil")).toBe(false);
+  });
+
+  test("honors the real index's tracked paths for ignored files", async () => {
+    const { repoRoot } = await initTempRepo();
+    await commitFile(repoRoot, "untrack-me.txt", "old\n", "add untrack-me");
+    writeFileSync(join(repoRoot, ".gitignore"), "ignored.log\nuntrack-me.txt\n", "utf-8");
+    await runGit(["rm", "--cached", "untrack-me.txt"], repoRoot);
+    writeFileSync(join(repoRoot, "ignored.log"), "forced\n", "utf-8");
+    await runGit(["add", "-f", "ignored.log"], repoRoot);
+    writeFileSync(join(repoRoot, "ignored.log"), "forced, then edited\n", "utf-8");
+
+    const sha = await createReviewSnapshot({ worktreePath: repoRoot });
+
+    const tree = await runGit(["ls-tree", "-r", "--name-only", sha], repoRoot);
+    expect(tree.stdout.trim().split("\n")).toEqual([".gitignore", "README.md", "ignored.log"]);
+    expect((await runGit(["show", `${sha}:ignored.log`], repoRoot)).stdout).toBe(
+      "forced, then edited\n",
+    );
+  });
+
+  test("captures changes to assume-unchanged files without altering the real index", async () => {
+    const { repoRoot } = await initTempRepo();
+    await commitFile(repoRoot, "with space é.txt", "old\n", "add spaced file");
+    await commitFile(repoRoot, "gone.txt", "old\n", "add gone");
+    await runGit(
+      ["update-index", "--assume-unchanged", "README.md", "with space é.txt", "gone.txt"],
+      repoRoot,
+    );
+    await runGit(["config", "core.ignoreStat", "true"], repoRoot);
+    writeFileSync(join(repoRoot, "README.md"), "# Edited\n", "utf-8");
+    writeFileSync(join(repoRoot, "with space é.txt"), "new\n", "utf-8");
+    rmSync(join(repoRoot, "gone.txt"));
+    const indexBefore = readFileSync(join(repoRoot, ".git", "index"));
+
+    const sha = await createReviewSnapshot({ worktreePath: repoRoot });
+
+    expect((await runGit(["show", `${sha}:README.md`], repoRoot)).stdout).toBe("# Edited\n");
+    expect((await runGit(["show", `${sha}:with space é.txt`], repoRoot)).stdout).toBe("new\n");
+    expect((await runGit(["cat-file", "-e", `${sha}:gone.txt`], repoRoot)).exitCode).not.toBe(0);
+    expect(readFileSync(join(repoRoot, ".git", "index"))).toEqual(indexBefore);
+  });
+
+  test("detects same-size edits made in the same second as the index write", async () => {
+    const { repoRoot } = await initTempRepo();
+    // Whole-second timestamps make the file look clean by stat data alone ("racy git").
+    const time = Math.floor(Date.now() / 1000) - 10;
+    const readme = join(repoRoot, "README.md");
+    await runGit(["config", "core.trustctime", "false"], repoRoot);
+    utimesSync(readme, time, time);
+    await runGit(["update-index", "--refresh"], repoRoot);
+    utimesSync(join(repoRoot, ".git", "index"), time, time);
+    writeFileSync(readme, "# Best Repo\n", "utf-8");
+    utimesSync(readme, time, time);
+
+    const sha = await createReviewSnapshot({ worktreePath: repoRoot });
+
+    expect((await runGit(["show", `${sha}:README.md`], repoRoot)).stdout).toBe("# Best Repo\n");
+  });
+
+  test("replaces a symbolic snapshot ref without advancing its target branch", async () => {
+    const { repoRoot } = await initTempRepo();
+    const ref = getTaskReviewRefName("run", "t1", 1);
+    await runGit(["symbolic-ref", ref, "refs/heads/main"], repoRoot);
+    writeFileSync(join(repoRoot, "untracked.txt"), "untracked\n", "utf-8");
+    const headBefore = await getHeadSha(repoRoot);
+
+    const sha = await createReviewSnapshot({ worktreePath: repoRoot, snapshotRef: ref });
+
+    expect(await getHeadSha(repoRoot)).toBe(headBefore);
+    expect((await runGit(["rev-parse", "refs/heads/main"], repoRoot)).stdout.trim()).toBe(
+      headBefore,
+    );
+    expect((await runGit(["rev-parse", ref], repoRoot)).stdout.trim()).toBe(sha);
+    expect((await runGit(["symbolic-ref", "--quiet", ref], repoRoot)).exitCode).not.toBe(0);
+  });
+
+  test("removes the temporary index when staging fails", async () => {
+    const { repoRoot } = await initTempRepo();
+    // A nested repository without any commit makes `git add -A` fail.
+    await runGit(["init", "nested"], repoRoot);
+    const indexesBefore = listTempIndexes();
+
+    await expect(createReviewSnapshot({ worktreePath: repoRoot })).rejects.toBeInstanceOf(
+      GitError,
+    );
+    expect(listTempIndexes()).toEqual(indexesBefore);
+  });
+});
+
+describe("getDeltaDiff", () => {
+  test("includes only changes made since the previous snapshot", async () => {
+    const { repoRoot } = await initTempRepo();
+    writeFileSync(join(repoRoot, "untouched.txt"), "same\n", "utf-8");
+    writeFileSync(join(repoRoot, "modified.txt"), "v1\n", "utf-8");
+    writeFileSync(join(repoRoot, "deleted.txt"), "gone\n", "utf-8");
+    const first = await createReviewSnapshot({ worktreePath: repoRoot });
+    expect(await isGitRefAvailable(repoRoot, first)).toBe(true);
+
+    expect(await getDeltaDiff({ worktreePath: repoRoot, previousRef: first })).toEqual({
+      available: true,
+      diff: "",
+    });
+
+    writeFileSync(join(repoRoot, "modified.txt"), "v2\n", "utf-8");
+    writeFileSync(join(repoRoot, "added.txt"), "new\n", "utf-8");
+    rmSync(join(repoRoot, "deleted.txt"));
+    const second = await createReviewSnapshot({ worktreePath: repoRoot });
+
+    for (const currentRef of [second, undefined]) {
+      const result = await getDeltaDiff({
+        worktreePath: repoRoot,
+        previousRef: first,
+        currentRef,
+      });
+      expect(result.available).toBe(true);
+      expect(result.diff).toContain("+v2");
+      expect(result.diff).toContain("added.txt");
+      expect(result.diff).toContain("deleted.txt");
+      expect(result.diff).not.toContain("untouched.txt");
+    }
+  });
+
+  test("reports unavailable for missing refs or a changed base", async () => {
+    const { repoRoot } = await initTempRepo();
+    const head = await getHeadSha(repoRoot);
+    const missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    expect(await isGitRefAvailable(repoRoot, missing)).toBe(false);
+
+    for (const options of [
+      { previousRef: missing },
+      { previousRef: head, currentRef: missing },
+      { previousRef: head, previousBaseRef: "a", currentBaseRef: "b" },
+    ]) {
+      const result = await getDeltaDiff({ worktreePath: repoRoot, ...options });
+      expect(result).toMatchObject({ available: false, diff: "" });
+      expect(result.fallbackReason).toBeTruthy();
+    }
+  });
+});
+
+describe("deleteTaskReviewRefs", () => {
+  test("deletes only the task's review refs, and cleanupRunRefs removes the rest", async () => {
+    const { repoRoot } = await initTempRepo();
+    const survivors = [
+      getTaskMergeRefName("run", "t1"),
+      getTaskReviewRefName("run", "t1-2", 1),
+      getTaskReviewRefName("run", "t2", 1),
+      getTaskReviewRefName("other", "t1", 1),
+    ];
+    const targets = [1, 2].map((n) => getTaskReviewRefName("run", "t1", n));
+    for (const ref of [...survivors, ...targets]) {
+      await runGit(["update-ref", ref, "HEAD"], repoRoot);
+    }
+
+    expect(await deleteTaskReviewRefs(repoRoot, "run", "t1")).toBe(2);
+    for (const ref of targets) {
+      expect(await isGitRefAvailable(repoRoot, ref)).toBe(false);
+    }
+    for (const ref of survivors) {
+      expect(await isGitRefAvailable(repoRoot, ref)).toBe(true);
+    }
+
+    expect((await cleanupRunRefs(repoRoot, "run")).deletedRefs).toBe(3);
+    expect(await isGitRefAvailable(repoRoot, getTaskReviewRefName("run", "t2", 1))).toBe(false);
+    expect(await isGitRefAvailable(repoRoot, getTaskReviewRefName("other", "t1", 1))).toBe(true);
   });
 });

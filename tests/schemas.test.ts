@@ -6,6 +6,8 @@ import {
   PartialBaseRoleConfigSchema,
   RepoGatesConfigSchema,
   ResolvedConfigSchema,
+  ReviewAttemptRecordSchema,
+  TaskStateSchema,
   ThinkingLevelSchema,
   E2eGateResultSchema,
   RepoE2eGatesStateSchema,
@@ -432,5 +434,35 @@ describe("StateFileSchema PR metadata fields", () => {
         pr_urls: { api: "" },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("ReviewAttemptRecordSchema", () => {
+  const record = { attempt: 1, ref: "abc123", approved: false, issues: ["bug"] };
+
+  test("accepts records with and without base_ref", () => {
+    expect(ReviewAttemptRecordSchema.parse(record)).toEqual(record);
+    expect(ReviewAttemptRecordSchema.parse({ ...record, base_ref: "def" }).base_ref).toBe("def");
+  });
+
+  test("rejects non-positive attempts and empty refs", () => {
+    for (const invalid of [{ attempt: 0 }, { attempt: -1 }, { ref: "" }, { base_ref: "" }]) {
+      expect(ReviewAttemptRecordSchema.safeParse({ ...record, ...invalid }).success).toBe(false);
+    }
+  });
+
+  test("TaskStateSchema accepts state with or without review_history", () => {
+    const task = {
+      status: "reviewing",
+      attempts: 1,
+      investigated: false,
+      worktree: null,
+      commit_sha: null,
+      last_error: null,
+    };
+    expect(TaskStateSchema.parse(task).review_history).toBeUndefined();
+    expect(TaskStateSchema.parse({ ...task, review_history: [record] }).review_history).toEqual([
+      record,
+    ]);
   });
 });

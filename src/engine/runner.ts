@@ -31,6 +31,7 @@ import {
   type E2eGateStatus,
   type PatoConfig,
   type ReposMap,
+  type ReviewAttemptRecord,
   type RunStage,
   type RunStatus,
   type StateFile,
@@ -54,15 +55,20 @@ import {
 import {
   MergeLock,
   commitWorktreeChanges,
+  createReviewSnapshot,
   createWorktree,
+  deleteTaskReviewRefs,
   detachWorktreeHead,
   ensureFeatureBranch,
   getChangedFiles,
   getCommitDiffSummary,
   getCurrentBranch,
+  getDeltaDiff,
   getDiff,
+  getHeadSha,
   getTaskBranchName,
   getTaskMergeRefName,
+  getTaskReviewRefName,
   getWorktreePath,
   mergeWorktree,
   removeWorktree,
@@ -817,13 +823,33 @@ export async function runOrchestrator(
     let investigated = state.tasks[task.id]?.investigated ?? false;
     let builderCallCount = state.tasks[task.id]?.attempts ?? 0;
     let investigatorCallCount = 0;
-    let reviewerCallCount = 0;
+    const reviewHistory: ReviewAttemptRecord[] = [
+      ...(state.tasks[task.id]?.review_history ?? []),
+    ];
+    const lastReview = reviewHistory.at(-1);
+    // Failed reviewer calls are not recorded, so the last attempt number can exceed
+    // the history length; never reuse an attempt number on resume.
+    let reviewerCallCount = Math.max(reviewHistory.length, lastReview?.attempt ?? 0);
 
     let previousError: string | undefined;
     let previousLogPath: string | undefined;
     let reviewIssues: string[] | undefined;
     let previousReviewIssues: string[] | undefined;
+    let previousReviewRef: string | undefined;
+    let previousReviewBaseRef: string | undefined;
+    if (lastReview && !lastReview.approved && lastReview.issues.length > 0) {
+      previousReviewIssues = [...lastReview.issues];
+      previousReviewRef = lastReview.snapshot_failed ? undefined : lastReview.ref;
+      previousReviewBaseRef = lastReview.base_ref;
+    }
     let investigatorGuidance: { rootCause: string; guidance: string } | undefined;
+
+    const writePromptDiff = (filename: string, diff: string): string => {
+      mkdirSync(promptsDir, { recursive: true });
+      const diffPath = resolve(join(promptsDir, filename));
+      writeFileSync(diffPath, diff, "utf-8");
+      return diffPath;
+    };
 
     const writeFullDiffIfLarge = (
       filename: string,
@@ -832,10 +858,14 @@ export async function runOrchestrator(
       if (diff.trim().length <= DEFAULT_MAX_DIFF_CHARS) {
         return undefined;
       }
-      mkdirSync(promptsDir, { recursive: true });
-      const diffPath = resolve(join(promptsDir, filename));
-      writeFileSync(diffPath, diff, "utf-8");
-      return diffPath;
+      return writePromptDiff(filename, diff);
+    };
+
+    /** Forces the next review to be a full one. */
+    const clearPreviousReview = () => {
+      previousReviewIssues = undefined;
+      previousReviewRef = undefined;
+      previousReviewBaseRef = undefined;
     };
 
     const handleFailure = async (
@@ -1070,7 +1100,7 @@ export async function runOrchestrator(
       );
 
       if (builderResult.timedOut || builderResult.exitCode !== 0) {
-        previousReviewIssues = undefined;
+        clearPreviousReview();
         const msg = builderResult.timedOut
           ? `Builder timed out after ${taskConfig.roles.builder.idle_timeout_sec}s`
           : `Builder exited with code ${builderResult.exitCode}${
@@ -1098,7 +1128,7 @@ export async function runOrchestrator(
       );
 
       if (!gateResult.passed) {
-        previousReviewIssues = undefined;
+        clearPreviousReview();
         const formatted = formatGateFailures(gateResult);
         const decision = await handleFailure(
           formatted || "Verification gates failed",
@@ -1117,22 +1147,104 @@ export async function runOrchestrator(
       }
 
       // --- Adversarial Review ---
+      const passedGates = gateResult.results
+        .filter((r) => r.passed)
+        .map((r) => r.command);
       reviewerCallCount++;
       updateTaskState(task.id, { status: "reviewing" });
       const reviewBaseRef = await resolveDiffBaseRef();
-      const diff = await getDiff(worktree.path, reviewBaseRef);
-      const fullDiffPath = writeFullDiffIfLarge(
+      const fullDiff = await getDiff(worktree.path, reviewBaseRef);
+      const fullDiffPath = writePromptDiff(
         `${task.id}.reviewer.${reviewerCallCount}.diff`,
-        diff,
+        fullDiff,
       );
-      const reviewPrompt = buildReviewerPrompt({
+
+      let currentSnapshotRef: string;
+      let snapshotError: string | undefined;
+      try {
+        currentSnapshotRef = await createReviewSnapshot({
+          worktreePath: worktree.path,
+          snapshotRef: getTaskReviewRefName(tasksFile.run_id, task.id, reviewerCallCount),
+        });
+      } catch (err) {
+        snapshotError = err instanceof Error ? err.message : String(err);
+        log(
+          `[warn] [${task.id}] Failed to snapshot worktree for reviewer attempt ${reviewerCallCount}; recording HEAD instead: ${snapshotError}`,
+        );
+        currentSnapshotRef = await getHeadSha(worktree.path);
+      }
+
+      const reviewPromptBase = {
         task,
-        diff,
-        attempt: builderCallCount,
-        previousReviewIssues,
+        diff: fullDiff,
         diffBaseRef: reviewBaseRef,
         fullDiffPath,
-      });
+        passedGates,
+      };
+      let reviewPrompt: string;
+      if (
+        reviewerCallCount > 1 &&
+        previousReviewIssues !== undefined &&
+        previousReviewIssues.length > 0
+      ) {
+        // A HEAD fallback omits uncommitted work, so it cannot be the delta target.
+        const deltaResult =
+          snapshotError !== undefined
+            ? {
+                available: false,
+                diff: "",
+                fallbackReason: `Current worktree snapshot failed: ${truncateText(snapshotError, 500)}`,
+              }
+            : previousReviewRef !== undefined
+              ? await getDeltaDiff({
+                  worktreePath: worktree.path,
+                  previousRef: previousReviewRef,
+                  currentRef: currentSnapshotRef,
+                  previousBaseRef: previousReviewBaseRef,
+                  currentBaseRef: reviewBaseRef,
+                })
+              : { available: false, diff: "", fallbackReason: undefined };
+
+        if (deltaResult.available) {
+          const deltaDiffPath = writePromptDiff(
+            `${task.id}.reviewer.${reviewerCallCount}.delta.diff`,
+            deltaResult.diff,
+          );
+          // The prompt cap counts UTF-16 code units; lower it so the inline delta
+          // also stays within that many UTF-8 bytes.
+          const { read: maxDiffChars } = new TextEncoder().encodeInto(
+            deltaResult.diff.trim(),
+            new Uint8Array(DEFAULT_MAX_DIFF_CHARS),
+          );
+          reviewPrompt = buildReviewerPrompt({
+            ...reviewPromptBase,
+            attempt: reviewerCallCount,
+            previousReviewIssues,
+            maxDiffChars,
+            deltaDiff: deltaResult.diff,
+            previousReviewRef,
+            deltaDiffPath,
+          });
+        } else {
+          const fallbackReason =
+            deltaResult.fallbackReason ?? "Previous reviewed ref is unavailable";
+          log(
+            `[warn] [${task.id}] Delta diff unavailable for reviewer attempt ${reviewerCallCount} (${fallbackReason}); falling back to full diff`,
+          );
+          reviewPrompt = buildReviewerPrompt({
+            ...reviewPromptBase,
+            attempt: reviewerCallCount,
+            previousReviewIssues,
+            deltaFallbackReason: fallbackReason,
+          });
+        }
+      } else {
+        reviewPrompt = buildReviewerPrompt({
+          ...reviewPromptBase,
+          spec,
+          attempt: previousReviewIssues ? reviewerCallCount : 1,
+        });
+      }
       const reviewLogPath = join(logsDir, `${task.id}.reviewer.${reviewerCallCount}.jsonl`);
 
       const reviewResult = await agentSem.runExclusive(() =>
@@ -1151,7 +1263,7 @@ export async function runOrchestrator(
       );
 
       if (reviewResult.timedOut || reviewResult.exitCode !== 0) {
-        previousReviewIssues = undefined;
+        clearPreviousReview();
         const msg = reviewResult.timedOut
           ? `Reviewer timed out after ${taskConfig.roles.reviewer.idle_timeout_sec}s`
           : `Reviewer exited with code ${reviewResult.exitCode}`;
@@ -1166,7 +1278,7 @@ export async function runOrchestrator(
       try {
         parsedReview = parseStructuredOutput(reviewResult.rawOutput, ReviewerOutputSchema);
       } catch (err) {
-        previousReviewIssues = undefined;
+        clearPreviousReview();
         const msg = err instanceof Error ? err.message : String(err);
         const decision = await handleFailure(`Reviewer output invalid: ${msg}`, [
           `Reviewer output invalid: ${msg}`,
@@ -1177,12 +1289,25 @@ export async function runOrchestrator(
         continue;
       }
 
+      const issues = parsedReview.approved
+        ? []
+        : parsedReview.issues.length > 0
+          ? parsedReview.issues
+          : ["Reviewer rejected changes without listing specific issues"];
+      reviewHistory.push({
+        attempt: reviewerCallCount,
+        ref: currentSnapshotRef,
+        ...(snapshotError !== undefined ? { snapshot_failed: true } : {}),
+        base_ref: reviewBaseRef,
+        approved: parsedReview.approved,
+        issues,
+      });
+      updateTaskState(task.id, { review_history: [...reviewHistory] });
+
       if (!parsedReview.approved) {
-        const issues =
-          parsedReview.issues.length > 0
-            ? parsedReview.issues
-            : ["Reviewer rejected changes without listing specific issues"];
         previousReviewIssues = issues;
+        previousReviewRef = snapshotError === undefined ? currentSnapshotRef : undefined;
+        previousReviewBaseRef = reviewBaseRef;
         const msg = `Reviewer rejected changes:\n${issues.map((i) => `- ${i}`).join("\n")}`;
         const decision = await handleFailure(msg, issues);
         if (decision === "block") {
@@ -1222,6 +1347,7 @@ export async function runOrchestrator(
         mergeLock: getMergeLock(taskRepoAlias),
         removeAfterMerge: true,
       });
+      await deleteTaskReviewRefs(taskRepo.path, tasksFile.run_id, task.id).catch(() => {});
 
       updateTaskState(task.id, {
         status: "merged",

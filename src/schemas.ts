@@ -258,6 +258,16 @@ export const TaskStatusSchema = z.enum([
   "blocked",
 ]);
 
+export const ReviewAttemptRecordSchema = z.object({
+  attempt: z.number().int().positive(),
+  ref: z.string().min(1),
+  /** Set when `ref` is only the HEAD fallback, which omits uncommitted work the reviewer saw. */
+  snapshot_failed: z.boolean().optional(),
+  base_ref: z.string().min(1).optional(),
+  approved: z.boolean(),
+  issues: z.array(z.string()),
+});
+
 export const TaskStateSchema = z.object({
   repo: z.string().min(1).optional(),
   status: TaskStatusSchema,
@@ -267,6 +277,7 @@ export const TaskStateSchema = z.object({
   commit_sha: z.string().nullable(),
   last_error: z.string().nullable(),
   skip_review: z.boolean().default(false),
+  review_history: z.array(ReviewAttemptRecordSchema).optional(),
 });
 
 export const StateFileSchema = z.object({
@@ -303,6 +314,7 @@ export type E2eGateResult = z.infer<typeof E2eGateResultSchema>;
 export type RepoE2eGatesState = z.infer<typeof RepoE2eGatesStateSchema>;
 export type E2eGatesState = z.infer<typeof E2eGatesStateSchema>;
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+export type ReviewAttemptRecord = z.infer<typeof ReviewAttemptRecordSchema>;
 export type TaskState = z.infer<typeof TaskStateSchema>;
 export type StateFile = z.infer<typeof StateFileSchema>;
 export type StateFileInput = z.input<typeof StateFileSchema>;
