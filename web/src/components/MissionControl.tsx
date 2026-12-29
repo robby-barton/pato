@@ -83,7 +83,7 @@ export function RunCard({ run }: { run: UiRunSummary }) {
       href={runRouteHash(run.id)}
       className="block rounded-xl outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
     >
-      <Card size="sm" className="h-full transition-colors hover:bg-muted/50">
+      <Card size="sm" className="transition-colors hover:bg-muted/50">
         <CardContent className="space-y-2">
           <div className="flex flex-wrap items-center gap-1">
             <span className="mr-auto font-mono font-semibold">{run.short_id}</span>
@@ -154,7 +154,7 @@ function RunRow({ run }: { run: UiRunSummary }) {
   );
 }
 
-/** Desktop only; narrower viewports get the `RunCard` grid. */
+/** Desktop only; narrower viewports get the `RunCard` list. */
 function RunsTable({ runs }: { runs: UiRunSummary[] }) {
   return (
     <div className="hidden lg:block">
@@ -230,7 +230,7 @@ export function RunsList({ runs, onPruned, onPlanCreated }: RunsListProps) {
             <h2 className="text-xs font-semibold text-muted-foreground uppercase">
               {RUN_GROUP_LABELS[key]}
             </h2>
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:hidden">
+            <div className="flex flex-col gap-2.5 lg:hidden">
               {groups[key].map((run) => (
                 <RunCard key={run.id} run={run} />
               ))}

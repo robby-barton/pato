@@ -93,8 +93,15 @@ describe("RunCard", () => {
 });
 
 describe("responsive runs layout", () => {
-  test("shows a one- then two-column card grid below lg", () => {
-    expectElement(listHtml, ["grid", "grid-cols-1", "md:grid-cols-2", "lg:hidden"]);
+  test("shows a single-column card list below lg", () => {
+    expectElement(listHtml, ["flex", "flex-col", "gap-2.5", "lg:hidden"]);
+  });
+
+  test("never lays runs out in a grid at any width", () => {
+    const gridClasses = classLists(listHtml)
+      .flat()
+      .filter((name) => /(^|:)(inline-)?grid($|-cols-)/.test(name));
+    expect(gridClasses).toEqual([]);
   });
 
   test("shows a fluid table from lg up", () => {

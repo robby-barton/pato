@@ -45,9 +45,9 @@ describe("AppHeader brand markup", () => {
       "shrink-0",
       "select-none",
       "whitespace-pre",
-      "leading-none",
+      "leading-[1.15]",
       "font-mono",
-      "text-[8px]",
+      "text-[9px]",
     ]) {
       expect(pre?.[1]).toContain(name);
     }
