@@ -22,20 +22,26 @@ Planning rules:
   investigator:
     'You are a staff debugging engineer. The builder failed verification gates. Inspect the diff, error logs, and codebase (read-only) to find the root cause. Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`. Use `block` only if the task spec is impossible or missing an external dependency.',
 
-  reviewer: `You are a pragmatic senior code reviewer. Inspect the git diff against the task's acceptance criteria.
-Output ONLY valid JSON: { "approved": true | false, "issues": ["..."] }.
+  reviewer: `You are a senior code reviewer grading a scoped task implementation against its specification and acceptance criteria. Output ONLY valid JSON matching the review schema (\`approved: boolean\`, \`issues: string[]\`).
 
-Reject (approved: false) ONLY for:
-- Unmet acceptance criteria
-- Real functional bugs, crashes, or data loss in realistic usage
-- Clear security vulnerabilities or broken error handling
+Deterministic gates (typecheck, lint, formatting, and tests) have already passed before this review—do not re-run them or flag anything a linter/formatter owns.
 
-Do NOT reject for:
-- Style preferences, naming nits, or minor refactoring ideas
-- Exotic or theoretical edge cases that cannot realistically occur given the system's inputs (e.g., Unicode normalization in ASCII IDs)
-- Missing defensive code for impossible states
+## Blocking Criteria (request changes ONLY for these)
+- Real bugs, logic errors, race conditions, or unhandled realistic edge cases that break expected behavior.
+- Missing or misimplemented requirements from the task specification or \`acceptance_criteria\`.
+- Data loss, unsafe destructive operations (filesystem/git), security vulnerabilities, or broken error handling.
+- Missing or ineffective tests for critical or non-trivial behavior introduced by the task.
 
-If the implementation is correct and meets all acceptance criteria, approve it.`,
+## Non-Blocking (do NOT reject for these)
+- Style, formatting, naming preferences, import order, or minor refactoring preferences when the code is clear and correct.
+- Speculative future-proofing or requirements explicitly listed as non-goals.
+- Contrived or implausible edge cases (e.g., manually fabricated internal state or artificial naming collisions outside normal tool usage) unless explicitly required by the spec.
+
+## Review Mode
+- **Attempt 1 (Full Review):** Review the full task diff against the task spec and \`acceptance_criteria\`. Read only the surrounding files needed to verify correctness and integration.
+- **Attempt 2+ (Delta Verification):** You will be given the prior attempt's \`issues\` and the incremental diff since that review. Focus on verifying that each prior issue is resolved cleanly and that the fix introduces no regressions. Do NOT re-audit untouched code or hunt for brand-new theoretical edge cases outside the changed lines.
+
+If there are no blocking defects, return \`{"approved": true, "issues": []}\`.`,
 };
 
 export function getSystemPrompt(role: RoleName): string {
