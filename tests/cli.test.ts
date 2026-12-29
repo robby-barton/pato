@@ -2170,15 +2170,25 @@ describe("CLI pato pr flags, usage, and status PR display", () => {
     );
   });
 
-  test("getUsageText documents pato pr and all of its flags", () => {
-    const usage = getUsageText();
-    expect(usage).toContain(
-      "pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]",
-    );
-    expect(usage).toContain("--draft");
-    expect(usage).toContain("--title <title>");
-    expect(usage).toContain("--remote <name>");
-    expect(usage).toContain("--dry-run");
+  test("usage lists pr and pato pr --help documents all of its flags", async () => {
+    expect(getUsageText()).toMatch(/^ {2}pr\s+Push feature branches/m);
+
+    let out = "";
+    const code = await runCli(["pr", "--help"], {
+      runsDir,
+      stdout: (text) => {
+        out += text;
+      },
+      stderr: () => {},
+    });
+
+    expect(code).toBe(0);
+    expect(out).toContain("usage: pato pr <run-id> [options]");
+    expect(out).toContain("--draft");
+    expect(out).toContain("--title <title>");
+    expect(out).toContain("--remote <name>");
+    expect(out).toContain("(default: origin)");
+    expect(out).toContain("--dry-run");
   });
 
   test("formatStatusTable shows a single-repo PR URL", () => {

@@ -727,19 +727,20 @@ describe("pato prune confirmation", () => {
 
 describe("pato prune help", () => {
   test("usage text documents the command and its flags", async () => {
+    expect(getUsageText()).toMatch(/^ {2}prune\s+Remove finished runs/m);
+
     const res = await pato(["prune", "--help"]);
     expect(res.code).toBe(0);
-    expect(res.out).toBe(getUsageText());
     for (const text of [
-      "prune [options]",
+      "usage: pato prune [options]",
       "--failed",
       "--all",
       "--older-than <duration>",
       "--keep <N>",
       "--orphans",
-      "--dry-run/-n",
+      "-n, --dry-run",
       "--keep-branches",
-      "--force/-f",
+      "-f, --force",
       "--json",
     ]) {
       expect(res.out).toContain(text);

@@ -42,7 +42,8 @@ Without linking, run the CLI directly with `bun /path/to/pato/src/cli.ts <comman
 Verify the install:
 
 ```bash
-pato --help
+pato --help          # grouped overview of all commands
+pato help plan       # detailed help for one command
 ```
 
 ## Configuration and file locations
@@ -129,7 +130,7 @@ clear error listing candidate runs.
 
 | Command | Purpose |
 | --- | --- |
-| `pato plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]` | Generate a task DAG and `plan.md` for review |
+| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
 | `pato replan <run-id> "<feedback>"` | Revise an `awaiting_approval` plan with feedback |
 | `pato approve <run-id> [--foreground]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
 | `pato list [--here] [--json]` | List runs, newest first |
@@ -143,11 +144,26 @@ clear error listing candidate runs.
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
 | `pato abort <run-id>` | Stop the daemon and clean up worktrees |
 | `pato prune [options]` | Remove finished runs, their logs, worktrees, and `pato/*` branches (see below) |
+| `pato help [<command>]` | Show the command overview, or detailed help for one command |
 
 Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`,
 and `-h, --help`.
 
-Run `pato --help` for the authoritative, up-to-date usage text.
+As with `git`, help comes in two levels, and it is the authoritative, up-to-date usage text:
+
+- `pato`, `pato --help`, `pato -h`, or `pato help` prints a compact overview: the commands grouped by
+  purpose with a one-line summary each, plus the global options.
+- `pato help <command>`, `pato <command> --help`, or `pato <command> -h` prints that command's usage,
+  description, options with their defaults, and examples. It exits `0` without running the command,
+  so no `<run-id>` or other argument is required.
+
+`pato help <unknown>` exits `1` and lists the valid commands.
+
+```bash
+pato help                 # overview of all commands
+pato help sync            # options and examples for `pato sync`
+pato prune --help         # same kind of page for `pato prune`; nothing is removed
+```
 
 ### Merge conflicts (`pato merge --resolve`)
 
@@ -469,5 +485,6 @@ bun test            # full test suite
 ```
 
 Source layout: `src/cli.ts` (CLI entrypoint and command handlers, plus the detached `_daemon`),
+`src/cli/help.ts` (command metadata and help formatting),
 `src/engine/` (planner, runner, adapters, gates, git, PRs, and the `logs-*` modules), and
 `extensions/pi/` (a thin Pi extension that exposes pato subcommands in Pi).

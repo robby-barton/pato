@@ -2089,56 +2089,50 @@ describe("pato logs: actual model in section headers", () => {
 
 describe("pato logs: CLI help registration", () => {
   const FLAG_DOCS = [
-    "--role/-r <role>",
+    "-r, --role <role>",
     "--daemon",
-    "--task/-t <task-id>",
-    "--list/-l",
+    "-t, --task <task-id>",
+    "-l, --list",
     "--path",
-    "--verbose/-v",
+    "-v, --verbose",
     "--raw",
-    "--follow/-f",
-    "--tail/-n <lines>",
+    "-f, --follow",
+    "-n, --tail <lines>",
   ];
 
-  test("getUsageText documents the logs command and each of its flags", () => {
-    const usage = getUsageText();
-
-    expect(usage).toMatch(/^ {2}logs \[<run-id>\] \[options\]/m);
-    for (const flag of FLAG_DOCS) {
-      expect(usage).toContain(flag);
-    }
-  });
-
-  test("pato --help prints usage that documents logs", async () => {
+  async function help(args: string[]): Promise<CapturedRun> {
     let out = "";
-    const code = await runCli(["--help"], {
-      runsDir: createTempDir("pato-logs-help-runs-"),
+    let err = "";
+    const code = await runCli(args, {
+      runsDir: createTempDir("pato-logs-help-"),
       stdout: (text: string) => {
         out += text;
       },
-      stderr: () => {},
+      stderr: (text: string) => {
+        err += text;
+      },
     });
+    return { code, out, err };
+  }
 
-    expect(code).toBe(0);
-    expect(out).toBe(getUsageText());
-    expect(out).toContain("logs [<run-id>] [options]");
-    for (const flag of FLAG_DOCS) {
-      expect(out).toContain(flag);
-    }
+  test("pato --help lists logs without its flags", async () => {
+    const res = await help(["--help"]);
+
+    expect(res.code).toBe(0);
+    expect(res.out).toBe(getUsageText());
+    expect(res.out).toMatch(/^ {2}logs\s+Show agent and daemon logs/m);
+    expect(res.out).not.toContain("--follow");
   });
 
-  test("pato logs --help prints the same usage text", async () => {
-    let out = "";
-    const code = await runCli(["logs", "--help"], {
-      runsDir: createTempDir("pato-logs-help-sub-"),
-      stdout: (text: string) => {
-        out += text;
-      },
-      stderr: () => {},
-    });
+  test("pato logs --help and pato help logs document each flag", async () => {
+    const res = await help(["logs", "--help"]);
 
-    expect(code).toBe(0);
-    expect(out).toBe(getUsageText());
+    expect(res.code).toBe(0);
+    expect(res.out).toContain("usage: pato logs [<run-id>] [options]");
+    for (const flag of FLAG_DOCS) {
+      expect(res.out).toContain(flag);
+    }
+    expect(await help(["help", "logs"])).toEqual(res);
   });
 });
 

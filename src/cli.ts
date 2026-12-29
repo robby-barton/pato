@@ -16,6 +16,12 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
+  formatCommandHelp,
+  formatTopLevelHelp,
+  formatUnknownHelpCommandError,
+  getCommandHelp,
+} from "./cli/help.ts";
+import {
   type CliConfigOverrides,
   expandTilde,
   loadConfig,
@@ -1248,62 +1254,7 @@ export function buildDefaultMergeMessage(
 }
 
 export function getUsageText(): string {
-  return [
-    "Usage: pato <command> [options]",
-    "",
-    "<run-id> accepts either a full run ID or a short hash prefix (minimum 4 hex characters,",
-    "case-insensitive, e.g. 'a1b2c3d').",
-    "",
-    "Commands:",
-    '  plan "<prompt>" [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground]   Generate a task DAG and plan.md',
-    '  replan <run-id> "<feedback>"                        Update an awaiting_approval plan',
-    "  approve <run-id> [--foreground]                     Approve plan and start daemon",
-    "  list [--here] [--json]                              List all runs (newest first)",
-    "  status [<run-id>] [--all] [--json]                  Show run & task statuses",
-    "                                                      Bare: details of the one active run in this repo, a dashboard of",
-    "                                                      several, else the most recent run. --all includes runs from every repo.",
-    "  show <run-id>                                       Print the generated plan.md for a run",
-    "  resume <run-id> [--foreground]                      Reset stale tasks and restart daemon",
-    "  retry <run-id> <task-id> [--skip-review] [--foreground]  Retry a blocked task",
-    "  merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]  Merge feature branch into base branch and clean up",
-    "                                                        --resolve                                         Resolve merge conflicts with the AI resolver and re-run gates before merging",
-    "  sync <run-id> [options]                             Update feature branches with their base branches in isolated worktrees",
-    "                                                        --strategy <rebase|merge>                         How to bring in the base branch (default: rebase)",
-    "                                                        --repo <alias>                                    Sync only one repo of a multi-repo run",
-    "                                                        --no-resolve                                      Abort on conflicts and report them instead of running the AI resolver",
-    "                                                        --no-gates                                        Skip re-running .pato/gates.yaml after syncing",
-    "                                                        --dry-run/-n                                      Report whether each repo is behind or would conflict, without changing branches",
-    "                                                        --json                                            Print a machine-readable summary",
-    "  pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]  Push feature branches and open GitHub pull requests via gh",
-    "  logs [<run-id>] [options]                           Show agent and daemon logs for a run (newest active run by default)",
-    "                                                        --role/-r <role>                                  Only this stage: planner, builder, investigator, reviewer, gate, daemon",
-    "                                                        --daemon                                          Shorthand for --role daemon",
-    "                                                        --task/-t <task-id>                               Only this task's logs",
-    "                                                        --list/-l                                         List log files (role, task, format, size, modified, path)",
-    "                                                        --path                                            Print only the matching log file paths, one per line",
-    "                                                        --verbose/-v                                      Include full tool arguments, outputs, and metadata",
-    "                                                        --raw                                             Print unmodified file contents (no headers or colors)",
-    "                                                        --follow/-f                                       Stream new output until the run/task finishes (Ctrl-C to stop)",
-    "                                                        --tail/-n <lines>                                 Show only the last N entries (or lines) of each log",
-    "  abort <run-id>                                      Stop daemon and clean up worktrees",
-    "  prune [options]                                     Remove finished runs with their logs, worktrees, and pato branches (merged and aborted by default)",
-    "                                                        --failed                                          Also prune failed runs",
-    "                                                        --all                                             Prune all terminal runs (merged, aborted, failed)",
-    "                                                        --older-than <duration>                           Only runs older than e.g. 30m, 24h, 7d, 4w",
-    "                                                        --keep <N>                                        Keep the N most recent matching runs",
-    "                                                        --orphans                                         Also clean up orphaned state dirs, worktrees, and pato branches",
-    "                                                        --dry-run/-n                                      Show what would be removed without deleting anything",
-    "                                                        --keep-branches                                   Leave local git branches intact",
-    "                                                        --force/-f                                        Delete unmerged branches of failed runs and orphans; skip confirmation",
-    "                                                        --json                                            Print a machine-readable summary",
-    "",
-    "Global Options:",
-    "  --max-agents <n>   Override engine.max_concurrent_agents",
-    "  --max-gates <n>    Override engine.max_concurrent_gates",
-    "  --thinking <level> Override thinking level for all roles (off|minimal|low|medium|high|xhigh|max)",
-    "  -h, --help         Show this help message",
-    "",
-  ].join("\n");
+  return formatTopLevelHelp();
 }
 
 function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
@@ -2408,7 +2359,7 @@ function parseLogTail(raw: string): number {
 
 /**
  * `pato logs [<run-id>] [options]`: lists, prints, or follows the agent (JSONL) and daemon (text)
- * logs of one run. See `getUsageText()` for the flags.
+ * logs of one run. See `pato help logs` for the flags.
  */
 async function handleLogs(
   args: string[],
@@ -4566,9 +4517,31 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
 
   const [command, ...restArgs] = parsed.positionals;
 
-  if (!command || parsed.flags.get("--help") === true || parsed.flags.get("-h") === true) {
+  if (!command) {
     deps.stdout(getUsageText());
     return 0;
+  }
+
+  // Help is dispatched before any handler so it never validates arguments or touches state.
+  const printCommandHelp = (name: string): number => {
+    const entry = getCommandHelp(name);
+    if (!entry) {
+      deps.stderr(formatUnknownHelpCommandError(name));
+      return 1;
+    }
+    deps.stdout(formatCommandHelp(entry));
+    return 0;
+  };
+  if (command === "help") {
+    const [topic] = restArgs;
+    if (topic === undefined || topic === "help") {
+      deps.stdout(getUsageText());
+      return 0;
+    }
+    return printCommandHelp(topic);
+  }
+  if (parsed.flags.get("--help") === true || parsed.flags.get("-h") === true) {
+    return printCommandHelp(command);
   }
 
   try {

@@ -1552,24 +1552,22 @@ describe("teardown safety", () => {
 
 describe("usage text", () => {
   test("documents --foreground on plan and the show <run-id> command", async () => {
-    const usage = getUsageText();
-    const lines = usage.split("\n");
-    const planLine = lines.find((line) => /^\s{2}plan\s/.test(line));
-    expect(planLine).toBeDefined();
-    expect(planLine).toContain("--foreground");
+    const run = async (args: string[]) => {
+      const io = createIoCapture();
+      const code = await runCli(args, { stdout: io.stdout, stderr: io.stderr });
+      expect(code).toBe(0);
+      expect(io.getErr()).toBe("");
+      return io.getOut();
+    };
 
-    const showLine = lines.find((line) => /^\s{2}show\s+<run-id>/.test(line));
-    expect(showLine).toBeDefined();
-    expect(showLine).toContain("plan.md");
+    const usage = await run(["--help"]);
+    expect(usage).toBe(getUsageText());
+    expect(usage).toMatch(/^ {2}plan\s+Generate a task DAG and plan\.md/m);
+    expect(usage).toMatch(/^ {2}show\s+Print the generated plan/m);
 
-    const io = createIoCapture();
-    const code = await runCli(["--help"], {
-      stdout: io.stdout,
-      stderr: io.stderr,
-    });
-    expect(code).toBe(0);
-    expect(io.getErr()).toBe("");
-    expect(io.getOut()).toBe(usage);
-    expect(io.getOut()).toContain("show <run-id>");
+    expect(await run(["plan", "--help"])).toMatch(/^ {2}--foreground\s+Wait for planning/m);
+    const showHelp = await run(["show", "--help"]);
+    expect(showHelp).toContain("usage: pato show <run-id>");
+    expect(showHelp).toContain("plan.md");
   });
 });

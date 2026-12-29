@@ -1091,8 +1091,22 @@ describe("pato list CLI command", () => {
     });
 
     expect(code).toBe(0);
-    expect(io.getOut()).toContain("Usage: pato");
-    expect(io.getOut()).toMatch(/^\s*list \[--here\] \[--json\]/m);
+    expect(io.getOut()).toContain("usage: pato <command> [options]");
+    expect(io.getOut()).toMatch(/^ {2}list\s+List all runs, newest first/m);
+  });
+
+  test("list --help documents --here and --json", async () => {
+    const io = createIoCapture();
+
+    const code = await runCli(["list", "--help"], {
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain("usage: pato list [options]");
+    expect(io.getOut()).toMatch(/^ {2}--here\s+Only runs targeting/m);
+    expect(io.getOut()).toMatch(/^ {2}--json\s/m);
   });
 });
 

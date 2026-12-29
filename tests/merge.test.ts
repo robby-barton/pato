@@ -891,8 +891,21 @@ describe("pato merge conflict hint", () => {
     }
   });
 
-  test("documents --resolve in the usage text", () => {
-    expect(getUsageText()).toContain("merge <run-id> [--squash] [--resolve]");
+  test("documents --resolve in the merge help, not the top-level usage", async () => {
+    expect(getUsageText()).toMatch(/^ {2}merge\s+Merge a completed run/m);
+    expect(getUsageText()).not.toContain("--resolve");
+
+    let out = "";
+    const code = await runCli(["help", "merge"], {
+      stdout: (text) => {
+        out += text;
+      },
+      stderr: () => {},
+    });
+
+    expect(code).toBe(0);
+    expect(out).toContain("usage: pato merge <run-id> [options]");
+    expect(out).toMatch(/^ {2}--resolve\s+Resolve conflicts/m);
   });
 });
 

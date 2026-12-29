@@ -766,23 +766,30 @@ describe("bare pato status: repo scoping", () => {
   });
 });
 
-describe("getUsageText", () => {
-  test("documents bare 'pato status' behavior and the --all flag", () => {
-    const usage = getUsageText();
-    expect(usage).toContain("status [<run-id>] [--all] [--json]");
-    expect(usage).toContain("Bare: details of the one active run in this repo");
-    expect(usage).toContain("--all includes runs from every repo");
+describe("status help", () => {
+  async function statusHelp(): Promise<string> {
+    const result = await cli(["help", "status"], createTempDir("pato-status-help-"));
+    expect(result.code).toBe(0);
+    return result.stdout;
+  }
+
+  test("documents bare 'pato status' behavior and the --all flag", async () => {
+    const help = await statusHelp();
+    expect(help).toContain("usage: pato status [<run-id>] [options]");
+    expect(help).toContain("Without <run-id>, show the active run in this repository");
+    expect(help).toMatch(/--all\s+Without <run-id>, include runs from every repository/);
+    expect(help).toContain("--json");
   });
 
-  test("documents the multi-run dashboard and the most-recent-run fallback for bare 'pato status'", () => {
-    const usage = getUsageText();
-    expect(usage).toContain("a dashboard of");
-    expect(usage).toContain("several, else the most recent run");
+  test("documents the multi-run dashboard and the most-recent-run fallback for bare 'pato status'", async () => {
+    const help = await statusHelp();
+    expect(help).toContain("a dashboard\nwhen several are active, or else the most recent run");
   });
 
-  test("is printed by --help", async () => {
+  test("usage lists status and is printed by --help", async () => {
     const result = await cli(["--help"], createTempDir("pato-status-help-"));
     expect(result.code).toBe(0);
     expect(result.stdout).toBe(getUsageText());
+    expect(result.stdout).toMatch(/^ {2}status\s+Show run and task statuses/m);
   });
 });

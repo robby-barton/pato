@@ -551,15 +551,25 @@ describe("pato sync conflicts and gates", () => {
 });
 
 describe("pato sync help", () => {
-  test("documents the command and its options", async () => {
+  test("is listed at the top level without its options", async () => {
     const res = await pato(["--help"]);
     expect(res.out).toBe(getUsageText());
+    expect(res.out).toMatch(/^ {2}sync\s+Update feature branches/m);
+    expect(res.out).not.toContain("--strategy");
+  });
+
+  test("documents the command and its options", async () => {
+    const res = await pato(["sync", "--help"]);
+    expect(res.code).toBe(0);
     for (const text of [
-      "sync <run-id> [options]",
+      "usage: pato sync <run-id> [options]",
       "--strategy <rebase|merge>",
+      "(default: rebase)",
       "--repo <alias>",
       "--no-resolve",
       "--no-gates",
+      "-n, --dry-run",
+      "--json",
     ]) {
       expect(res.out).toContain(text);
     }
