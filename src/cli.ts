@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
   expandTilde,
@@ -64,6 +65,14 @@ import {
   type PrTarget,
   type RepoPrOutcome,
 } from "./engine/pr.ts";
+import {
+  executePrunePlan,
+  formatPruneJson,
+  formatPruneSummary,
+  isPrunePlanEmpty,
+} from "./engine/prune-exec.ts";
+import { appendOrphansToPlan } from "./engine/prune-orphans.ts";
+import { buildPrunePlan, parseDurationMs, parseKeepCount } from "./engine/prune-plan.ts";
 import {
   computeRunHash,
   formatShortIds,
@@ -152,6 +161,12 @@ export interface CliDependencies {
   signal?: AbortSignal;
   /** Poll interval for `pato logs --follow` (tests lower it to keep runs fast). */
   followPollIntervalMs?: number;
+  /** Whether stdin is a TTY (defaults to `process.stdin.isTTY`). Gates `pato prune` confirmation. */
+  stdinIsTTY?: boolean;
+  /** Asks a yes/no question for `pato prune`. When supplied, it is used even without a TTY. */
+  confirm?: (prompt: string) => Promise<boolean>;
+  /** Clock used by `pato prune --older-than`. */
+  now?: () => Date;
 }
 
 export interface ParsedGlobalArgs {
@@ -177,6 +192,8 @@ const VALUE_FLAGS = new Set([
   "-t",
   "--tail",
   "-n",
+  "--older-than",
+  "--keep",
 ]);
 
 export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
@@ -202,6 +219,10 @@ const BOOLEAN_FLAGS = new Set([
   "--raw",
   "--follow",
   "-f",
+  "--failed",
+  "--orphans",
+  "--keep-branches",
+  "--force",
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
@@ -239,6 +260,12 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
     if (token === "--") {
       positionals.push(...argv.slice(i + 1));
       break;
+    }
+
+    // `-n` is `--dry-run` for `prune`, but takes a value (`--tail`) everywhere else.
+    if (token === "-n" && positionals[0] === "prune") {
+      flags.set(token, true);
+      continue;
     }
 
     if (BOOLEAN_FLAGS.has(token)) {
@@ -1289,6 +1316,16 @@ export function getUsageText(): string {
     "                                                        --follow/-f                                       Stream new output until the run/task finishes (Ctrl-C to stop)",
     "                                                        --tail/-n <lines>                                 Show only the last N entries (or lines) of each log",
     "  abort <run-id>                                      Stop daemon and clean up worktrees",
+    "  prune [options]                                     Remove finished runs with their logs, worktrees, and pato branches (merged and aborted by default)",
+    "                                                        --failed                                          Also prune failed runs",
+    "                                                        --all                                             Prune all terminal runs (merged, aborted, failed)",
+    "                                                        --older-than <duration>                           Only runs older than e.g. 30m, 24h, 7d, 4w",
+    "                                                        --keep <N>                                        Keep the N most recent matching runs",
+    "                                                        --orphans                                         Also clean up orphaned state dirs, worktrees, and pato branches",
+    "                                                        --dry-run/-n                                      Show what would be removed without deleting anything",
+    "                                                        --keep-branches                                   Leave local git branches intact",
+    "                                                        --force/-f                                        Delete unmerged branches of failed runs and orphans; skip confirmation",
+    "                                                        --json                                            Print a machine-readable summary",
     "",
     "Global Options:",
     "  --max-agents <n>   Override engine.max_concurrent_agents",
@@ -3292,6 +3329,110 @@ function formatPrResult(
   return { text: `${lines.join("\n")}\n`, hadFailures: true };
 }
 
+/** Asks on the terminal; EOF and Ctrl-C count as "no". */
+async function confirmOnTerminal(prompt: string): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await new Promise<string>((resolveAnswer) => {
+      rl.once("close", () => resolveAnswer(""));
+      rl.once("SIGINT", () => resolveAnswer(""));
+      rl.question(prompt).then(resolveAnswer, () => resolveAnswer(""));
+    });
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * `pato prune [options]`: removes finished runs and their git leftovers. Prompts for
+ * confirmation only on a terminal (or when `confirm` is injected), so it never waits on a
+ * stdin that nobody is typing into.
+ */
+async function handlePrune(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+    Pick<
+      CliDependencies,
+      "globalConfigPath" | "runsDir" | "isTTY" | "stdinIsTTY" | "confirm" | "now"
+    >,
+): Promise<number> {
+  if (args.length > 0) {
+    throw new Error(`Unexpected argument "${args[0]}". Usage: pato prune [options]`);
+  }
+  // `merge` spells it `--keep-branch`; ignoring that here would delete the branches.
+  if (flags.has("--keep-branch")) {
+    throw new Error("--keep-branch is not supported by prune; use --keep-branches");
+  }
+  // `-n` only carries a value when written as `-n=<v>` or before `prune`; ignoring it
+  // would turn an intended dry run into a real one.
+  if (typeof flags.get("-n") === "string") {
+    throw new Error("-n does not take a value for prune. Usage: pato prune [options]");
+  }
+
+  const olderThan = flags.get("--older-than");
+  const keep = flags.get("--keep");
+  const dryRun = flags.get("--dry-run") === true || flags.get("-n") === true;
+  const force = flags.get("--force") === true || flags.get("-f") === true;
+  const json = flags.get("--json") === true;
+
+  const runsRoot = getRunsRoot({
+    globalConfigPath: deps.globalConfigPath,
+    runsDir: deps.runsDir,
+  });
+  let plan = await buildPrunePlan({
+    runsRoot,
+    cwd: deps.cwd,
+    includeFailed: flags.get("--failed") === true,
+    includeAll: flags.get("--all") === true,
+    olderThanMs: typeof olderThan === "string" ? parseDurationMs(olderThan) : undefined,
+    keep: typeof keep === "string" ? parseKeepCount(keep) : undefined,
+    dryRun,
+    keepBranches: flags.get("--keep-branches") === true,
+    force,
+    now: deps.now?.(),
+    isPidAlive,
+  });
+  if (flags.get("--orphans") === true) {
+    plan = await appendOrphansToPlan(plan, { cwd: deps.cwd, isPidAlive });
+  }
+
+  if (isPrunePlanEmpty(plan)) {
+    if (json) {
+      deps.stdout(formatPruneJson(await executePrunePlan(plan)));
+    } else {
+      for (const warning of plan.warnings) {
+        deps.stderr(`[warn] ${warning}\n`);
+      }
+      deps.stdout("Nothing to prune.\n");
+    }
+    return 0;
+  }
+
+  const interactive =
+    deps.confirm !== undefined || (deps.isTTY === true && deps.stdinIsTTY === true);
+  if (!dryRun && !force && !json && interactive) {
+    deps.stdout(formatPruneSummary(await executePrunePlan({ ...plan, dryRun: true })));
+    const confirm = deps.confirm ?? confirmOnTerminal;
+    if (!(await confirm("Proceed with pruning? [y/N] "))) {
+      deps.stdout("Prune cancelled.\n");
+      return 0;
+    }
+  }
+
+  const result = await executePrunePlan(plan, { isPidAlive });
+  if (json) {
+    deps.stdout(formatPruneJson(result));
+  } else {
+    for (const warning of result.warnings) {
+      deps.stderr(`[warn] ${warning}\n`);
+    }
+    deps.stdout(formatPruneSummary(result));
+  }
+  return 0;
+}
+
 async function handlePr(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -4198,6 +4339,8 @@ export async function runCli(
     env: overrides.env,
     signal: overrides.signal,
     followPollIntervalMs: overrides.followPollIntervalMs,
+    confirm: overrides.confirm,
+    now: overrides.now,
   };
 
   let parsed: ParsedGlobalArgs;
@@ -4247,6 +4390,15 @@ export async function runCli(
         return await handlePr(restArgs, parsed.flags, deps);
       case "abort":
         return await handleAbort(restArgs, deps);
+      case "prune": {
+        // Captured output (programmatic use, tests) is not a terminal unless declared so.
+        const captured = overrides.stdout !== undefined;
+        return await handlePrune(restArgs, parsed.flags, {
+          ...deps,
+          isTTY: overrides.isTTY ?? (!captured && Boolean(process.stdout.isTTY)),
+          stdinIsTTY: overrides.stdinIsTTY ?? (!captured && Boolean(process.stdin.isTTY)),
+        });
+      }
       case "_plan":
         return await handlePlanWorker(restArgs, parsed.cliOverrides, deps);
       case "_daemon":

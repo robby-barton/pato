@@ -3,12 +3,13 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  realpathSync,
   rmSync,
   statSync,
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export type GitErrorCode =
   | "GIT_COMMAND_FAILED"
@@ -1067,9 +1068,13 @@ export async function mergeFeatureBranch(
     : { mergeCommit, branchDeleted };
 }
 
-interface WorktreeListEntry {
+export interface WorktreeListEntry {
   path: string;
+  /** Full ref name (e.g. `refs/heads/main`), or `null` when no branch is checked out. */
   branch: string | null;
+  detached: boolean;
+  locked: boolean;
+  prunable: boolean;
 }
 
 /**
@@ -1095,7 +1100,13 @@ function parseWorktreeListPorcelainZ(output: string): WorktreeListEntry[] {
     }
     if (token.startsWith("worktree ")) {
       flush();
-      current = { path: token.slice("worktree ".length), branch: null };
+      current = {
+        path: token.slice("worktree ".length),
+        branch: null,
+        detached: false,
+        locked: false,
+        prunable: false,
+      };
       continue;
     }
     if (current === null) {
@@ -1103,6 +1114,12 @@ function parseWorktreeListPorcelainZ(output: string): WorktreeListEntry[] {
     }
     if (token.startsWith("branch ")) {
       current.branch = token.slice("branch ".length);
+    } else if (token === "detached") {
+      current.detached = true;
+    } else if (token === "locked" || token.startsWith("locked ")) {
+      current.locked = true;
+    } else if (token === "prunable" || token.startsWith("prunable ")) {
+      current.prunable = true;
     }
   }
   flush();
@@ -1156,6 +1173,221 @@ async function removeLinkedWorktreeForCleanup(
 }
 
 /**
+ * Lists all worktrees of the repository containing `repoRoot`. Index 0 is always
+ * the primary repository checkout; the remaining entries are linked worktrees.
+ */
+export async function listGitWorktrees(repoRoot: string): Promise<WorktreeListEntry[]> {
+  const res = await execGitOrThrow(
+    ["worktree", "list", "--porcelain", "-z"],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    "Failed to list worktrees",
+  );
+  return parseWorktreeListPorcelainZ(res.stdout);
+}
+
+/**
+ * Resolves `path` against `repoRoot` and follows symlinks. For a path that no
+ * longer exists, the nearest existing ancestor is resolved so a deleted worktree
+ * still compares equal to the real path git recorded for it.
+ */
+function canonicalizeWorktreePath(repoRoot: string, path: string): string {
+  const absolute = resolve(repoRoot, path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    const parent = dirname(absolute);
+    return parent === absolute
+      ? absolute
+      : join(canonicalizeWorktreePath(repoRoot, parent), basename(absolute));
+  }
+}
+
+/**
+ * Removes the registered linked worktree at `worktreePath`, preferring a clean
+ * removal and falling back to forced removal for dirty or locked worktrees.
+ * Never removes the primary checkout or an unregistered directory, and never
+ * deletes a branch.
+ */
+export async function removeLinkedWorktreeCleanly(
+  repoRoot: string,
+  worktreePath: string,
+): Promise<void> {
+  const worktrees = await listGitWorktrees(repoRoot);
+  const primary = worktrees[0];
+  const target = canonicalizeWorktreePath(repoRoot, worktreePath);
+  const matchesTarget = (entry: WorktreeListEntry) =>
+    canonicalizeWorktreePath(repoRoot, entry.path) === target;
+
+  if (primary && matchesTarget(primary)) {
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Refusing to remove primary worktree "${worktreePath}"`,
+    );
+  }
+  const entry = worktrees.slice(1).find(matchesTarget);
+  if (!entry) {
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Refusing to remove "${worktreePath}": not a linked worktree of ${repoRoot}`,
+    );
+  }
+
+  // `repoRoot` may itself be the linked worktree being removed.
+  const commandCwd = primary && existsSync(primary.path) ? primary.path : repoRoot;
+
+  // A missing directory, or one recreated without the worktree's `.git` file, is a
+  // stale registration: git refuses to `remove` it, so only its metadata is pruned
+  // and whatever is at that path is left alone. Git never reports a locked entry as
+  // prunable, hence the explicit `.git` check.
+  const stale = entry.prunable || !existsSync(join(entry.path, ".git"));
+  if (!stale) {
+    const res = await runGit(["worktree", "remove", "--", entry.path], commandCwd);
+    if (res.exitCode !== 0) {
+      await removeLinkedWorktreeForCleanup(entry.path, commandCwd);
+    }
+  } else if (entry.locked) {
+    // `git worktree prune` skips locked registrations.
+    await execGitOrThrow(
+      ["worktree", "unlock", "--", entry.path],
+      commandCwd,
+      "GIT_COMMAND_FAILED",
+      `Failed to unlock worktree "${entry.path}"`,
+    );
+  }
+
+  await execGitOrThrow(
+    ["worktree", "prune"],
+    commandCwd,
+    "GIT_COMMAND_FAILED",
+    "Failed to prune worktrees",
+  );
+}
+
+/**
+ * Returns the sorted local branches equal to `prefix` or nested under `prefix/`,
+ * so `pato/run-1` never matches `pato/run-10/t1`.
+ */
+export async function listLocalBranchesByPrefix(
+  repoRoot: string,
+  prefix: string,
+): Promise<string[]> {
+  const cleanPrefix = prefix.replace(/\/+$/, "");
+  const res = await execGitOrThrow(
+    // `lstrip=2` rather than `short`: the latter yields `heads/<name>` when a tag
+    // shares the branch's name.
+    ["for-each-ref", "--format=%(refname:lstrip=2)", `refs/heads/${cleanPrefix}`],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    `Failed to list branches under "${cleanPrefix}"`,
+  );
+  return res.stdout
+    .split("\n")
+    .filter((branch) => branch === cleanPrefix || branch.startsWith(`${cleanPrefix}/`))
+    .sort();
+}
+
+/** Returns `true` when local `branch` is an ancestor of `targetRef`. */
+export async function isBranchMerged(
+  repoRoot: string,
+  branch: string,
+  targetRef = "HEAD",
+): Promise<boolean> {
+  const res = await runGit(
+    ["merge-base", "--is-ancestor", `refs/heads/${branch}`, targetRef],
+    repoRoot,
+  );
+  return res.exitCode === 0;
+}
+
+/**
+ * Deletes a local branch, refusing `main`, `master`, and the checked-out branch.
+ * `branch` must be the literal name of an existing local branch: git would expand
+ * shorthand such as `@{-1}` to another, possibly protected, branch.
+ *
+ * Without `force`, the branch must be merged into `HEAD`. `git branch -d` checks
+ * the upstream instead when one is configured, so both checks have to pass.
+ */
+export async function deleteLocalBranch(
+  repoRoot: string,
+  branch: string,
+  options: { force: boolean },
+): Promise<void> {
+  if (branch === "main" || branch === "master") {
+    throw new GitError("GIT_COMMAND_FAILED", `Refusing to delete protected branch "${branch}"`);
+  }
+  // Exact comparison against listed refs, which also rejects case variants such as
+  // `Main` on case-insensitive filesystems.
+  const ref = `refs/heads/${branch}`;
+  const refsRes = await execGitOrThrow(
+    ["for-each-ref", "--format=%(refname)", ref],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    `Failed to look up branch "${branch}"`,
+  );
+  if (!refsRes.stdout.split("\n").includes(ref)) {
+    throw new GitError(
+      "BRANCH_NOT_FOUND",
+      `Refusing to delete "${branch}": not the literal name of a local branch`,
+    );
+  }
+  if ((await getCurrentBranch(repoRoot)) === branch) {
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Refusing to delete currently checked-out branch "${branch}"`,
+    );
+  }
+  if (!options.force && !(await isBranchMerged(repoRoot, branch))) {
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Refusing to delete branch "${branch}": not merged into HEAD`,
+    );
+  }
+  await execGitOrThrow(
+    ["branch", options.force ? "-D" : "-d", "--", branch],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    `Failed to delete branch "${branch}"`,
+  );
+}
+
+function assertRunnerRef(ref: string): void {
+  if (!ref.startsWith("refs/pato/") || ref.includes("..")) {
+    throw new GitError(
+      "GIT_COMMAND_FAILED",
+      `Refusing to use non-runner-owned ref "${ref}": must start with "refs/pato/"`,
+    );
+  }
+}
+
+/** Returns the runner-owned refs matching `prefix`, which must be under `refs/pato/`. */
+export async function listRunnerRefsByPrefix(
+  repoRoot: string,
+  prefix: string,
+): Promise<string[]> {
+  assertRunnerRef(prefix);
+  const res = await execGitOrThrow(
+    ["for-each-ref", "--format=%(refname)", prefix],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    "Failed to list runner refs",
+  );
+  return res.stdout.split("\n").filter((ref) => ref.length > 0);
+}
+
+/** Deletes one runner-owned ref under `refs/pato/`. */
+export async function deleteRunnerRef(repoRoot: string, ref: string): Promise<void> {
+  assertRunnerRef(ref);
+  await execGitOrThrow(
+    // `--no-deref`: a symbolic runner ref must not delete its target branch.
+    ["update-ref", "--no-deref", "-d", ref],
+    repoRoot,
+    "GIT_COMMAND_FAILED",
+    `Failed to delete runner ref "${ref}"`,
+  );
+}
+
+/**
  * Removes linked worktrees checked out on `pato/<runId>/*` branches (never the
  * primary checkout), prunes worktree metadata, and deletes all runner-owned refs
  * under `refs/pato/<runId>` and `refs/heads/pato/<runId>`.
@@ -1167,14 +1399,7 @@ export async function cleanupRunRefs(
   repoRoot: string,
   runId: string,
 ): Promise<CleanupRunRefsResult> {
-  const worktreeListRes = await execGitOrThrow(
-    ["worktree", "list", "--porcelain", "-z"],
-    repoRoot,
-    "GIT_COMMAND_FAILED",
-    "Failed to list worktrees",
-  );
-
-  const worktrees = parseWorktreeListPorcelainZ(worktreeListRes.stdout);
+  const worktrees = await listGitWorktrees(repoRoot);
   const branchPrefix = `refs/heads/pato/${runId}/`;
   // `git worktree list` reports the primary worktree first; never remove it.
   const primaryWorktreePath = worktrees[0]?.path;

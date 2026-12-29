@@ -139,6 +139,7 @@ clear error listing candidate runs.
 | `pato merge <run-id> [--squash] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up |
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
 | `pato abort <run-id>` | Stop the daemon and clean up worktrees |
+| `pato prune [options]` | Remove finished runs, their logs, worktrees, and `pato/*` branches (see below) |
 
 Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`,
 and `-h, --help`.
@@ -152,6 +153,55 @@ Run `pato --help` for the authoritative, up-to-date usage text.
 be `completed`, each feature branch must exist locally, and each repository's remote must be a
 GitHub remote. Use `--dry-run` to print the planned pushes and PR titles without pushing; a dry run
 does not call `gh` and does not require a login.
+
+### Pruning finished runs (`pato prune`)
+
+`pato prune` removes finished runs: their task worktrees, their local `pato/<run-id>/*` branches and
+`refs/pato/<run-id>/*` refs, and their state and log directory. The runs directory is shared, so it
+covers runs from **every repository**, not just the current one. Preview with `--dry-run` first.
+
+**Default scope.** Only `merged` runs (completed and merged with `pato merge`) and `aborted` runs.
+`failed` runs (`planning_failed`, `partial_failure`) need `--failed` or `--all`. Runs that are
+`planning`, `awaiting_approval`, or `running`, `completed` runs not yet merged (including ones whose
+pull requests were merged on GitHub), and any run with a live agent or daemon process are never
+pruned.
+
+| Flag | Effect |
+| --- | --- |
+| `--failed` | Also prune failed runs. |
+| `--all` | Prune all terminal runs: merged, aborted, and failed. |
+| `--older-than <duration>` | Only runs that finished longer ago than this, e.g. `30m`, `24h`, `7d`, `4w` (`s` is also accepted). |
+| `--keep <N>` | Keep the N most recent matching runs (applied after the status and age filters). |
+| `--orphans` | Also remove state directories with a missing or invalid `state.json`, and `pato/*` worktrees, branches, and refs that no surviving run owns (in repositories recorded by known runs, plus the current one). |
+| `--dry-run`, `-n` | Print what would be removed and the estimated disk space, without changing anything. |
+| `--keep-branches` | Remove state, logs, and worktrees, but keep local branches. |
+| `--force`, `-f` | Also delete unmerged branches of failed runs and orphans, and skip the confirmation prompt. |
+| `--json` | Print a machine-readable summary (runs, worktrees, branches, warnings, bytes). Never prompts. |
+
+**Safety.**
+
+- On a terminal, `pato prune` shows the plan and asks before deleting. When stdin or stdout is not a
+  terminal (scripts, CI, pipes), and with `--json`, it **proceeds without asking**.
+- Branches of merged and aborted runs are deleted even if unmerged. Branches of failed runs and
+  orphans are deleted only if merged into `HEAD`, unless `--force` is passed. Use `--keep-branches`
+  to keep them all. Feature branches (`feat/...`) are not touched.
+- Uncommitted changes in a pruned run's worktrees are discarded.
+- Runs and orphans are checked again right before removal, so one that becomes active while the
+  prompt is open is kept.
+- Primary checkouts, `main`/`master`, checked-out branches of retained worktrees, and everything owned
+  by a surviving run are left alone.
+- If a run's repository has been moved or deleted, its state and logs are still removed and a warning
+  is printed.
+
+When nothing matches, it prints `Nothing to prune.` and exits `0`.
+
+```bash
+pato prune --dry-run                 # preview merged and aborted runs
+pato prune --older-than 7d --keep 5  # older than a week, but keep the 5 newest of those
+pato prune --failed --force          # include failed runs and their unmerged branches
+pato prune --all --orphans -f        # full cleanup without a prompt
+pato prune --json -n | jq .summary   # scriptable preview
+```
 
 ## `pato logs`
 
