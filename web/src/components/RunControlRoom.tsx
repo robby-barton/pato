@@ -1,5 +1,6 @@
 import { ArrowLeft, ChevronRight } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
+import { RunActionBar } from "@/components/RunActionBar";
 import { RunDiffView } from "@/components/RunDiffView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { TaskCard } from "@/components/TaskCard";
@@ -23,7 +24,13 @@ function resolveRepos({ state, tasks_file }: UiRunDetail): ReposMap {
   return { default: { path: repo_root, base_branch, feature_branch } };
 }
 
-function RunHeader({ detail, logs }: { detail: UiRunDetail; logs: UiLogSummary[] }) {
+interface RunHeaderProps {
+  detail: UiRunDetail;
+  logs: UiLogSummary[];
+  onRefresh: () => void;
+}
+
+function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
   const { state } = detail;
   const plannerModel = extractPlannerModel(logs);
   const errors = new Set([state.planning_error, state.error].filter(Boolean));
@@ -52,6 +59,7 @@ function RunHeader({ detail, logs }: { detail: UiRunDetail; logs: UiLogSummary[]
               planner: {plannerModel}
             </Badge>
           )}
+          <RunActionBar detail={detail} onActionComplete={onRefresh} />
         </div>
         <p>{detail.goal}</p>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -235,7 +243,7 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
       )}
       {data ? (
         <>
-          <RunHeader detail={data.detail} logs={data.logs} />
+          <RunHeader detail={data.detail} logs={data.logs} onRefresh={onRefresh} />
           <E2eGates gates={data.detail.state.e2e_gates} />
           <Tabs defaultValue="pipeline">
             <TabsList aria-label="Run view">

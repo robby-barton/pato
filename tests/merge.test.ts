@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { getUsageText, runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
@@ -315,6 +315,8 @@ describe("pato merge", () => {
     expect(reportedMergedAt).not.toBeNull();
     expect(state.merged_at).toBe(reportedMergedAt);
     expect(state.merge_commit).toBe(headSha);
+    expect(state.merge_base).toBe(baseHeadBefore);
+    expect(state.merge_bases).toBeUndefined();
 
     const statusIo = createIoCapture();
     expect(
@@ -784,6 +786,26 @@ describe("pato merge", () => {
     expect(state.merge_commits).toBeUndefined();
   });
 
+  test("records every merge SHA from a recovery marker without merging again", async () => {
+    const repoRoot = await initRepo();
+    const runId = "20261228-100900-merge-recover";
+    const statePath = writeRunFixture({ runId, repoRoot, featureBranch: `feat/${runId}` });
+    const metadata = {
+      merged_at: "2026-12-28T10:09:00.000Z",
+      merge_commit: "aaaaaaa",
+      merge_commits: { api: "aaaaaaa", web: "bbbbbbb" },
+      merge_base: "ccccccc",
+      merge_bases: { api: "ccccccc", web: "ddddddd" },
+    };
+    writeFileSync(
+      join(dirname(statePath), "merge-pending.json"),
+      JSON.stringify({ run_id: runId, ...metadata }),
+    );
+
+    expect((await merge(runId, [], repoRoot)).code).toBe(0);
+    expect(readStateFile(statePath)).toMatchObject(metadata);
+  });
+
   test("legacy state.json without merged_at/merge_commit fields merges cleanly", async () => {
     const repoRoot = await initRepo();
     const runId = "20261228-101000-merge-legacy";
@@ -1164,6 +1186,7 @@ describe("pato merge --resolve", () => {
     const api = await createCleanRepo(featureBranch);
     const { repoRoot: web } = await createConflictRepo(featureBranch, RESOLVED_GATE);
     const statePath = writeMultiRunFixture(runId, { api, web }, featureBranch);
+    const merge_bases = { api: await getHeadSha(api), web: await getHeadSha(web) };
 
     const result = await mergeResolving(runId);
 
@@ -1178,6 +1201,8 @@ describe("pato merge --resolve", () => {
       api: await getHeadSha(api),
       web: await getHeadSha(web),
     });
+    expect(state.merge_bases).toEqual(merge_bases);
+    expect(state.merge_base).toBe(merge_bases.api);
     await expectNoLeftovers(api);
     await expectNoLeftovers(web);
   });

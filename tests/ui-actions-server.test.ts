@@ -1,0 +1,485 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { MergeRunResult } from "../src/cli.ts";
+import { runGit } from "../src/engine/git.ts";
+import { readStateFile } from "../src/engine/runner.ts";
+import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
+import type { UiActionHandlers } from "../src/ui/actions.ts";
+import { type StartUiServerOptions, startUiServer, type UiServerHandle } from "../src/ui/server.ts";
+
+const RUN_ID = "20260301-000000-action-run";
+const JSON_TYPE = "application/json";
+const MUTATIONS = [
+  "/api/runs/prune",
+  `/api/runs/${RUN_ID}/approve`,
+  `/api/runs/${RUN_ID}/sync`,
+  `/api/runs/${RUN_ID}/merge`,
+  `/api/runs/${RUN_ID}/abort`,
+];
+
+const tempDirs: string[] = [];
+const handles: UiServerHandle[] = [];
+
+afterEach(() => {
+  for (const handle of handles.splice(0)) handle.stop();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pato-ui-actions-server-")));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeRun(runsDir: string, state: Partial<StateFileInput> = {}, runId = RUN_ID): string {
+  const runDir = join(runsDir, runId);
+  mkdirSync(runDir, { recursive: true });
+  const full = StateFileSchema.parse({
+    run_id: runId,
+    status: "completed",
+    pid: null,
+    started_at: "2026-03-01T00:00:00.000Z",
+    updated_at: "2026-03-01T00:00:00.000Z",
+    tasks: {},
+    ...state,
+  });
+  writeFileSync(join(runDir, "state.json"), JSON.stringify(full));
+  return runDir;
+}
+
+function start(runsDir: string, options: StartUiServerOptions = {}): UiServerHandle {
+  const handle = startUiServer({
+    port: 0,
+    host: "127.0.0.1",
+    runsDir,
+    cwd: runsDir,
+    globalConfigPath: join(runsDir, "missing-config.yaml"),
+    ...options,
+  });
+  handles.push(handle);
+  return handle;
+}
+
+/** Sends a `POST`; a `null` content type omits the header. */
+async function post(
+  handle: UiServerHandle,
+  path: string,
+  body = "",
+  contentType: string | null = JSON_TYPE,
+) {
+  const res = await fetch(`${handle.url}${path}`, {
+    method: "POST",
+    headers: contentType === null ? {} : { "Content-Type": contentType },
+    // A byte body keeps `fetch` from adding a Content-Type of its own.
+    body: new TextEncoder().encode(body),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+/** `POST` sent verbatim: `fetch` resolves `..` and `%2e%2e` before sending. */
+function rawPostStatus(handle: UiServerHandle, path: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let response = "";
+    const socket = connect(handle.port, handle.host, () => {
+      socket.write(
+        `POST ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: ${JSON_TYPE}\r\n` +
+          "Content-Length: 0\r\nConnection: close\r\n\r\n",
+      );
+    });
+    socket.on("data", (chunk) => {
+      response += chunk;
+    });
+    socket.on("error", reject);
+    socket.on("close", () => resolve(Number(response.split(" ")[1])));
+  });
+}
+
+/** Handlers that record every call and succeed with minimal results. */
+function recordingHandlers(calls: Array<[string, unknown]>): UiActionHandlers {
+  const record = (name: string, result: unknown) => async (options: unknown) => {
+    calls.push([name, options]);
+    return result as never;
+  };
+  return {
+    approve: record("approve", { runId: RUN_ID, status: "completed" }),
+    sync: record("sync", { runId: RUN_ID, strategy: "rebase", dryRun: false, repos: [] }),
+    merge: record("merge", mergeResult()),
+    abort: record("abort", {
+      runId: RUN_ID,
+      status: "aborted",
+      stage: "done",
+      cleanedWorktrees: 2,
+      warnings: ["stale ref"],
+    }),
+    prune: record("prune", {}),
+  };
+}
+
+function mergeResult(): MergeRunResult {
+  return {
+    runId: RUN_ID,
+    mergedAt: "2026-03-02T00:00:00.000Z",
+    mergeCommit: "abc1234",
+    mergeCommits: {},
+    mergeBase: "def5678",
+    mergeBases: {},
+    squash: false,
+    repos: [],
+    warnings: [],
+    recovered: false,
+  };
+}
+
+describe("request validation", () => {
+  test.each(MUTATIONS)("POST %s requires a JSON Content-Type", async (path) => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const type of [null, "text/plain", "application/x-www-form-urlencoded"]) {
+      expect({ type, ...(await post(handle, path, "{}", type)) }).toEqual({
+        type,
+        status: 415,
+        body: { error: "Content-Type must be application/json" },
+      });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("accepts Content-Type parameters in any case and treats an empty body as {}", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+    const path = `/api/runs/${RUN_ID}/merge`;
+
+    for (const type of ["application/json; charset=utf-8", "Application/JSON ;charset=UTF-8"]) {
+      expect((await post(handle, path, "", type)).status).toBe(200);
+    }
+    expect(calls.map(([name]) => name)).toEqual(["merge", "merge"]);
+    expect(calls[0]![1]).not.toHaveProperty("squash");
+  });
+
+  test("rejects malformed and non-object JSON bodies with 400", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const path of MUTATIONS) {
+      for (const body of ["{nope", "null", "[]", "7", '"text"']) {
+        expect({ path, body, res: await post(handle, path, body) }).toEqual({
+          path,
+          body,
+          res: { status: 400, body: { error: "Invalid JSON body" } },
+        });
+      }
+    }
+    expect((await post(handle, `/api/runs/${RUN_ID}/merge`, '{"squash":"yes"}')).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  test("validates run IDs and status preconditions", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir, { status: "aborted" });
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const action of ["approve", "sync", "merge", "abort"]) {
+      for (const id of ["%2e%2e", "a%2fb", "a%5cb", "a%00"]) {
+        const path = `/api/runs/${id}/${action}`;
+        expect({ path, status: await rawPostStatus(handle, path) }).toEqual({ path, status: 400 });
+      }
+      expect((await post(handle, `/api/runs/-flag/${action}`)).status).toBe(400);
+      expect((await post(handle, `/api/runs/20990101-000000-nope/${action}`)).status).toBe(404);
+
+      const conflict = await post(handle, `/api/runs/${RUN_ID}/${action}`);
+      expect({ action, status: conflict.status }).toEqual({ action, status: 409 });
+      expect(conflict.body.error).toContain('status is "aborted"');
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("matches each route to its method and 404s unknown POST routes", async () => {
+    const handle = start(tempDir());
+
+    for (const path of MUTATIONS) {
+      const res = await fetch(`${handle.url}${path}`);
+      expect({ path, status: res.status, allow: res.headers.get("allow") }).toEqual({
+        path,
+        status: 405,
+        allow: "POST",
+      });
+    }
+    for (const path of [
+      "/api/health",
+      "/api/events",
+      "/api/runs",
+      `/api/runs/${RUN_ID}`,
+      `/api/runs/${RUN_ID}/logs`,
+      `/api/runs/${RUN_ID}/logs/t1`,
+      `/api/runs/${RUN_ID}/diff`,
+    ]) {
+      const res = await fetch(`${handle.url}${path}`, { method: "POST" });
+      expect({ path, status: res.status, allow: res.headers.get("allow") }).toEqual({
+        path,
+        status: 405,
+        allow: "GET",
+      });
+    }
+    for (const path of [
+      "/api",
+      `/api/runs/${RUN_ID}/nope`,
+      `/api/runs/${RUN_ID}/toString`,
+      `/api/runs/${RUN_ID}/merge/extra`,
+      "/api/health/extra",
+    ]) {
+      expect({ path, res: await post(handle, path) }).toEqual({
+        path,
+        res: { status: 404, body: { error: "Not found" } },
+      });
+    }
+  });
+});
+
+describe("actions", () => {
+  test("approve answers 202 while the engine is pending and then releases the lock", async () => {
+    const runsDir = tempDir();
+    const statePath = join(writeRun(runsDir, { status: "awaiting_approval" }), "state.json");
+    let engine = Promise.withResolvers<{ runId: string; status: "completed" }>();
+    let calls = 0;
+    const handle = start(runsDir, {
+      actions: {
+        approve: () => {
+          calls++;
+          return engine.promise;
+        },
+      },
+    });
+    const approve = () => post(handle, `/api/runs/${RUN_ID}/approve`);
+    const started = { status: 202, body: { ok: true, status: "started", run_id: RUN_ID } };
+
+    expect(await approve()).toEqual(started);
+    expect((await approve()).status).toBe(409);
+    expect(calls).toBe(1);
+
+    engine.resolve({ runId: RUN_ID, status: "completed" });
+    engine = Promise.withResolvers();
+    expect(await approve()).toEqual(started);
+
+    engine.reject(new Error("orchestrator crashed"));
+    engine = Promise.withResolvers();
+    expect(await approve()).toEqual(started);
+    expect(readStateFile(statePath).error).toBe("orchestrator crashed");
+    expect(calls).toBe(3);
+  });
+
+  test("an in-flight action blocks the run until it succeeds or throws", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    let engine = Promise.withResolvers<MergeRunResult>();
+    let entered = Promise.withResolvers<void>();
+    const handle = start(runsDir, {
+      actions: {
+        merge: () => {
+          entered.resolve();
+          return engine.promise;
+        },
+      },
+    });
+    const merge = () => post(handle, `/api/runs/${RUN_ID}/merge`);
+
+    for (const outcome of ["success", "error"] as const) {
+      const first = merge();
+      await entered.promise;
+      for (const action of ["merge", "sync"]) {
+        const conflict = await post(handle, `/api/runs/${RUN_ID}/${action}`);
+        expect(conflict.status).toBe(409);
+        expect(conflict.body.error).toContain("Another action is in progress");
+      }
+      if (outcome === "success") engine.resolve(mergeResult());
+      else engine.reject(new Error("merge exploded"));
+      expect((await first).status).toBe(outcome === "success" ? 200 : 409);
+      engine = Promise.withResolvers();
+      entered = Promise.withResolvers();
+    }
+
+    const third = merge();
+    await entered.promise;
+    engine.resolve(mergeResult());
+    expect((await third).status).toBe(200);
+  });
+
+  test("merge and sync forward their options to the engine", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    const merged = await post(
+      handle,
+      `/api/runs/${RUN_ID}/merge`,
+      '{"squash":true,"resolve":false}',
+    );
+    expect(merged).toMatchObject({ status: 200, body: { ok: true, merge_commit: "abc1234" } });
+    const synced = await post(
+      handle,
+      `/api/runs/${RUN_ID}/sync`,
+      '{"strategy":"merge","resolve":true}',
+    );
+    expect(synced).toMatchObject({ status: 200, body: { run_id: RUN_ID } });
+
+    expect(calls.map(([name]) => name)).toEqual(["merge", "sync"]);
+    expect(calls[0]![1]).toMatchObject({ runId: RUN_ID, squash: true, resolve: false });
+    expect(calls[1]![1]).toMatchObject({ runId: RUN_ID, strategy: "merge", resolve: true });
+  });
+
+  test("abort returns the engine result", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir, { status: "running" });
+    const handle = start(runsDir, { actions: recordingHandlers([]) });
+
+    expect(await post(handle, `/api/runs/${RUN_ID}/abort`)).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        run_id: RUN_ID,
+        status: "aborted",
+        stage: "done",
+        cleaned_worktrees: 2,
+        warnings: ["stale ref"],
+      },
+    });
+  });
+
+  test("engine failures are 409 for sync and a generic 500 for abort", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    writeRun(runsDir, { status: "running" }, "20260302-000000-busy-run");
+    const fail = async (): Promise<never> => {
+      throw new Error("engine detail");
+    };
+    const handle = start(runsDir, { actions: { sync: fail, abort: fail } });
+
+    expect(await post(handle, `/api/runs/${RUN_ID}/sync`)).toEqual({
+      status: 409,
+      body: { error: "engine detail" },
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await post(handle, "/api/runs/20260302-000000-busy-run/abort")).toEqual({
+        status: 500,
+        body: { error: "Internal server error" },
+      });
+    }
+  });
+
+  test("prune previews with dryRun and deletes only prunable runs without it", async () => {
+    const runsDir = tempDir();
+    const aborted = writeRun(runsDir, { status: "aborted" });
+    const waiting = writeRun(runsDir, { status: "awaiting_approval" }, "20260302-000000-waiting");
+    const handle = start(runsDir);
+    const expected = {
+      ok: true,
+      runs: [{ run_id: RUN_ID, status: "aborted", run_dir: aborted }],
+      summary: { runs_pruned: 1 },
+    };
+
+    const preview = await post(handle, "/api/runs/prune", '{"dryRun":true}');
+    expect(preview).toMatchObject({ status: 200, body: { ...expected, dry_run: true } });
+    expect(existsSync(aborted)).toBe(true);
+
+    const pruned = await post(handle, "/api/runs/prune", '{"dryRun":false}');
+    expect(pruned).toMatchObject({ status: 200, body: { ...expected, dry_run: false } });
+    expect(existsSync(aborted)).toBe(false);
+    expect(existsSync(waiting)).toBe(true);
+  });
+});
+
+async function git(repo: string, ...args: string[]): Promise<string> {
+  const res = await runGit(args, repo);
+  if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+/** A completed run whose feature branch is one commit ahead of `main`. */
+async function initMergeableRun(): Promise<{ runsDir: string; repo: string }> {
+  const repo = tempDir();
+  await git(repo, "init", "-b", "main");
+  await git(repo, "config", "user.name", "Pato Test");
+  await git(repo, "config", "user.email", "pato@example.com");
+  await git(repo, "config", "commit.gpgsign", "false");
+  const commit = async (file: string) => {
+    writeFileSync(join(repo, file), `content of ${file}\n`);
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-m", file);
+  };
+  await commit("README.md");
+  await git(repo, "checkout", "-b", "feat/action");
+  await commit("feature.txt");
+  await git(repo, "checkout", "main");
+
+  const runsDir = tempDir();
+  const runDir = writeRun(runsDir, { repo_root: repo });
+  writeFileSync(
+    join(runDir, "tasks.json"),
+    JSON.stringify({
+      run_id: RUN_ID,
+      repo_root: repo,
+      base_branch: "main",
+      feature_branch: "feat/action",
+      tasks: [],
+    }),
+  );
+  return { runsDir, repo };
+}
+
+async function getDiff(handle: UiServerHandle) {
+  const res = await fetch(`${handle.url}/api/runs/${RUN_ID}/diff`);
+  return { status: res.status, body: await res.json() };
+}
+
+describe("end-to-end merge with the real engine", () => {
+  test.each([false, true])("merged diff survives branch deletion (squash: %p)", async (squash) => {
+    const { runsDir, repo } = await initMergeableRun();
+    const handle = start(runsDir);
+    const base = await git(repo, "rev-parse", "main");
+    const path = `/api/runs/${RUN_ID}/merge`;
+
+    writeFileSync(join(repo, "README.md"), "uncommitted\n");
+    const dirty = await post(handle, path, JSON.stringify({ squash }));
+    expect(dirty.status).toBe(409);
+    expect(dirty.body.error).toContain(`working tree at ${repo} is not clean`);
+    await git(repo, "checkout", "README.md");
+
+    const merged = await post(handle, path, JSON.stringify({ squash }));
+    const head = await git(repo, "rev-parse", "main");
+    expect(merged).toMatchObject({ status: 200, body: { squash, merge_commit: head } });
+    expect(await git(repo, "branch", "--list", "feat/action")).toBe("");
+    expect(readStateFile(join(runsDir, RUN_ID, "state.json"))).toMatchObject({
+      merge_commit: head,
+      merge_base: base,
+    });
+
+    const diff = await getDiff(handle);
+    expect(diff.status).toBe(200);
+    expect(diff.body.diffs[0].available).toBe(true);
+    expect(diff.body.diffs[0].diff).toContain("+content of feature.txt");
+    expect(diff.body.diffs[0].diff).not.toContain("content of README.md");
+  });
+
+  test("a legacy merged run without merge_commit has a clean empty diff", async () => {
+    const { runsDir, repo } = await initMergeableRun();
+    writeRun(runsDir, { repo_root: repo, merged_at: "2026-03-02T00:00:00.000Z" });
+    await git(repo, "branch", "-D", "feat/action");
+
+    const diff = await getDiff(start(runsDir));
+
+    expect(diff.status).toBe(200);
+    expect(diff.body.diffs).toHaveLength(1);
+    expect(diff.body.diffs[0]).toMatchObject({ available: false, diff: "" });
+  });
+});

@@ -1,6 +1,7 @@
 /**
  * Read-only data layer for the `pato ui` HTTP API: run discovery, detail serialization, and
- * per-repo branch diffs. Nothing here writes to the runs directory or to a git repository.
+ * per-repo branch or merged-commit diffs. Nothing here writes to the runs directory or to a git
+ * repository.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -24,10 +25,10 @@ import {
 } from "../schemas.ts";
 
 export class UiApiError extends Error {
-  readonly status: 400 | 404 | 500;
+  readonly status: 400 | 404 | 409 | 415 | 500;
   readonly code: string;
 
-  constructor(status: 400 | 404 | 500, code: string, message: string) {
+  constructor(status: UiApiError["status"], code: string, message: string) {
     super(message);
     this.name = "UiApiError";
     this.status = status;
@@ -292,7 +293,15 @@ function resolveDiffRepos({ state, tasksFile }: ResolvedUiRun): ReposMap {
   };
 }
 
-async function diffRepo(repo: string, target: RepoTarget): Promise<UiRepoDiff> {
+/** Recorded SHAs come from a hand-editable file and end up on a git command line. */
+const SHA_PATTERN = /^[0-9a-fA-F]{7,40}$/;
+
+async function diffRepo(
+  repo: string,
+  target: RepoTarget,
+  state: StateFile,
+  isSingleRepo: boolean,
+): Promise<UiRepoDiff> {
   const { path, base_branch, feature_branch } = target;
   const result = { repo, path, base_branch, feature_branch };
   const unavailable = (reason: string): UiRepoDiff => ({
@@ -303,18 +312,29 @@ async function diffRepo(repo: string, target: RepoTarget): Promise<UiRepoDiff> {
   });
 
   if (!existsSync(path)) return unavailable(`Repository path "${path}" does not exist`);
-  for (const branch of [base_branch, feature_branch]) {
-    if (!(await branchExists(path, branch))) return unavailable(`Branch "${branch}" not found`);
+
+  let range: string;
+  const merged =
+    state.merged_at !== null ||
+    state.merge_commit !== null ||
+    Object.keys(state.merge_commits ?? {}).length > 0;
+  if (merged) {
+    // The live branches have moved on or are gone, so diff what the merge recorded.
+    const mergeCommit =
+      state.merge_commits?.[repo] ?? (isSingleRepo ? state.merge_commit : undefined);
+    const mergeBase = state.merge_bases?.[repo] ?? (isSingleRepo ? state.merge_base : undefined);
+    if (!mergeCommit) return unavailable("No merge commit recorded for this repo");
+    if ([mergeCommit, mergeBase].some((sha) => sha && !SHA_PATTERN.test(sha))) {
+      return unavailable("Recorded merge commit SHA is invalid");
+    }
+    range = `${mergeBase || `${mergeCommit}^1`}..${mergeCommit}`;
+  } else {
+    for (const branch of [base_branch, feature_branch]) {
+      if (!(await branchExists(path, branch))) return unavailable(`Branch "${branch}" not found`);
+    }
+    range = `refs/heads/${base_branch}...refs/heads/${feature_branch}`;
   }
-  const res = await runGit(
-    [
-      "--no-optional-locks",
-      "diff",
-      "--no-color",
-      `refs/heads/${base_branch}...refs/heads/${feature_branch}`,
-    ],
-    path,
-  );
+  const res = await runGit(["--no-optional-locks", "diff", "--no-color", range], path);
   if (res.exitCode !== 0) return unavailable(`git diff failed: ${res.stderr.trim()}`);
   return { ...result, available: true, diff: res.stdout };
 }
@@ -331,8 +351,11 @@ export async function getUiRunDiff(
     throw new UiApiError(404, "NOT_FOUND", `Repo "${repo}" not found in run`);
   }
   const selected = Object.entries(repos).filter(([alias]) => repo === undefined || alias === repo);
+  const isSingleRepo = Object.keys(repos).length === 1;
   return {
     run_id: run.runId,
-    diffs: await Promise.all(selected.map(([alias, target]) => diffRepo(alias, target))),
+    diffs: await Promise.all(
+      selected.map(([alias, target]) => diffRepo(alias, target, run.state, isSingleRepo)),
+    ),
   };
 }

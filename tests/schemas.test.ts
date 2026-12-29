@@ -132,6 +132,8 @@ describe("StateFileSchema", () => {
     });
     expect(parsed.merge_commit).toBe("abc123");
     expect(parsed.merge_commits).toBeUndefined();
+    expect("merge_base" in parsed).toBe(false);
+    expect("merge_bases" in parsed).toBe(false);
     expect(parsed.e2e_gates.repos).toBeUndefined();
     expect(parsed.e2e_gates.results[0]?.repo).toBeUndefined();
   });
@@ -160,6 +162,25 @@ describe("StateFileSchema", () => {
     expect(parsed.merge_commits).toEqual({ api: "abc123", web: "def456" });
     expect(parsed.e2e_gates.repos?.api?.status).toBe("passed");
     expect(parsed.e2e_gates.repos?.web?.results[0]?.repo).toBe("web");
+  });
+
+  test("parses optional merge_base and merge_bases", () => {
+    const parsed = StateFileSchema.parse({
+      ...baseState,
+      merge_commit: "abc123",
+      merge_commits: { api: "abc123", web: "def456" },
+      merge_base: "111aaa",
+      merge_bases: { api: "111aaa", web: "222bbb" },
+    });
+    expect(parsed.merge_base).toBe("111aaa");
+    expect(parsed.merge_bases).toEqual({ api: "111aaa", web: "222bbb" });
+    expect(StateFileSchema.parse({ ...baseState, merge_base: null }).merge_base).toBeNull();
+  });
+
+  test("rejects empty repo alias and empty SHA in merge_bases", () => {
+    for (const merge_bases of [{ "": "abc123" }, { api: "" }]) {
+      expect(StateFileSchema.safeParse({ ...baseState, merge_bases }).success).toBe(false);
+    }
   });
 
   test("rejects empty repo alias in merge_commits", () => {

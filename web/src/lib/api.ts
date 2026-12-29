@@ -1,10 +1,18 @@
-/** Typed `GET` wrappers for the read-only `pato ui` API. */
+/** Typed `GET` and `POST` wrappers for the `pato ui` API. */
 import type {
+  AbortRunResponse,
+  ApproveRunResponse,
   FilterableLogRole,
   HealthResponse,
+  MergeRunRequest,
+  MergeRunResponse,
+  PruneRunsRequest,
+  PruneRunsResponse,
   RunDiffResponse,
   RunLogsResponse,
   RunsListResponse,
+  SyncRunRequest,
+  SyncRunResponse,
   TaskLogsResponse,
   UiRunDetail,
 } from "./types.ts";
@@ -24,15 +32,34 @@ export interface TaskLogsFilter {
   attempt?: number;
 }
 
-async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(path, { signal });
+export function extractApiErrorMessage(status: number, body: unknown): string {
+  const error = (body as { error?: unknown } | null | undefined)?.error;
+  return typeof error === "string" && error.trim() !== ""
+    ? error
+    : `Request failed with status ${status}`;
+}
+
+async function readJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
-    const message =
-      typeof body?.error === "string" ? body.error : `Request failed with status ${res.status}`;
-    throw new ApiError(res.status, message);
+    const body: unknown = await res.json().catch(() => null);
+    throw new ApiError(res.status, extractApiErrorMessage(res.status, body));
   }
   return (await res.json()) as T;
+}
+
+async function requestJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return readJson(await fetch(path, { signal }));
+}
+
+/** The server rejects a `POST` without a JSON content type (415), so a body is always sent. */
+async function postJson<T>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  return readJson(res);
 }
 
 function runPath(runId: string): string {
@@ -75,4 +102,35 @@ export function fetchTaskLogs(
   if (filter.attempt !== undefined) query.set("attempt", String(filter.attempt));
   const suffix = query.size > 0 ? `?${query}` : "";
   return requestJson(`${runPath(runId)}/logs/${encodeURIComponent(taskId)}${suffix}`, signal);
+}
+
+export function approveRun(runId: string, signal?: AbortSignal): Promise<ApproveRunResponse> {
+  return postJson(`${runPath(runId)}/approve`, {}, signal);
+}
+
+export function syncRunAction(
+  runId: string,
+  options?: SyncRunRequest,
+  signal?: AbortSignal,
+): Promise<SyncRunResponse> {
+  return postJson(`${runPath(runId)}/sync`, options, signal);
+}
+
+export function mergeRun(
+  runId: string,
+  options?: MergeRunRequest,
+  signal?: AbortSignal,
+): Promise<MergeRunResponse> {
+  return postJson(`${runPath(runId)}/merge`, options, signal);
+}
+
+export function abortRun(runId: string, signal?: AbortSignal): Promise<AbortRunResponse> {
+  return postJson(`${runPath(runId)}/abort`, {}, signal);
+}
+
+export function pruneRuns(
+  options?: PruneRunsRequest,
+  signal?: AbortSignal,
+): Promise<PruneRunsResponse> {
+  return postJson("/api/runs/prune", options, signal);
 }

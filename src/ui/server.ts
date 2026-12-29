@@ -1,10 +1,16 @@
 /**
- * Read-only HTTP API and static asset server for `pato ui`.
- * Only `GET` (plus `HEAD` for assets) is served; nothing here mutates runs or repositories.
+ * HTTP API and static asset server for `pato ui`. Reads are `GET` (plus `HEAD` for assets); the
+ * only mutations are the `POST` run actions, which require a JSON `Content-Type`.
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createUiActionDispatcher,
+  type UiActionDispatcher,
+  type UiActionHandlers,
+  type UiActionResponse,
+} from "./actions.ts";
 import { createUiEventsResponse } from "./events.ts";
 import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
 import { getUiRunDetail, getUiRunDiff, listUiRuns, resolveUiRunsRoot, UiApiError } from "./runs.ts";
@@ -15,6 +21,10 @@ export interface StartUiServerOptions {
   staticDir?: string;
   runsDir?: string;
   globalConfigPath?: string;
+  /** Working directory for engine actions. */
+  cwd?: string;
+  /** Replaces engine action handlers, for tests. */
+  actions?: Partial<UiActionHandlers>;
   signal?: AbortSignal;
 }
 
@@ -28,6 +38,20 @@ export interface UiServerHandle {
 }
 
 const MAX_ROUTE_SEGMENTS = 16;
+
+type RunAction = (
+  dispatcher: UiActionDispatcher,
+  runId: string,
+  body: string,
+) => Promise<UiActionResponse>;
+
+/** Handlers for `POST /api/runs/:id/<action>`. */
+const RUN_ACTIONS: Record<string, RunAction> = {
+  approve: (dispatcher, runId) => dispatcher.approve(runId),
+  sync: (dispatcher, runId, body) => dispatcher.sync(runId, body),
+  merge: (dispatcher, runId, body) => dispatcher.merge(runId, body),
+  abort: (dispatcher, runId) => dispatcher.abort(runId),
+};
 
 const PLACEHOLDER_HTML = `<!doctype html>
 <html lang="en">
@@ -52,7 +76,57 @@ function isTraversalSegment(segment: string): boolean {
   return segment === ".." || /[/\\\0]/.test(segment);
 }
 
-async function handleApi(
+/** The one method an API route answers to; `undefined` for unknown routes. */
+function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
+  const [, resource, id, sub, task, ...rest] = segments;
+  if (resource === "health" || resource === "events") return id === undefined ? "GET" : undefined;
+  if (resource !== "runs" || rest.length > 0) return undefined;
+  if (sub === undefined) return id === "prune" ? "POST" : "GET";
+  if (sub === "logs") return "GET";
+  if (task !== undefined) return undefined;
+  if (sub === "diff") return "GET";
+  return Object.hasOwn(RUN_ACTIONS, sub) ? "POST" : undefined;
+}
+
+function isJsonContentType(header: string | null): boolean {
+  return header?.split(";")[0]?.trim().toLowerCase() === "application/json";
+}
+
+/** The raw body, checked to be a JSON object; an empty body counts as `{}`. */
+async function readJsonObjectBody(req: Request): Promise<string> {
+  const text = (await req.text()) || "{}";
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // `value` stays undefined and is rejected below.
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new UiApiError(400, "INVALID_BODY", "Invalid JSON body");
+  }
+  return text;
+}
+
+async function handleApiPost(
+  dispatcher: UiActionDispatcher,
+  segments: string[],
+  req: Request,
+): Promise<Response> {
+  if (!isJsonContentType(req.headers.get("content-type"))) {
+    throw new UiApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+  }
+  const body = await readJsonObjectBody(req);
+  if (apiRouteMethod(segments) !== "POST") return jsonError(404, "Not found");
+  const [, , id = "", action] = segments;
+  // The only `POST` route without an action is `/api/runs/prune`.
+  const result =
+    action === undefined
+      ? await dispatcher.prune(body)
+      : await RUN_ACTIONS[action]!(dispatcher, id, body);
+  return Response.json(result.body, { status: result.status });
+}
+
+async function handleApiGet(
   runsRoot: string,
   segments: string[],
   url: URL,
@@ -109,6 +183,12 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     options.staticDir ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/ui");
   const runsRoot = resolveUiRunsRoot(options);
   const streams = new AbortController();
+  const dispatcher = createUiActionDispatcher({
+    runsRoot,
+    globalConfigPath: options.globalConfigPath,
+    cwd: options.cwd,
+    actions: options.actions,
+  });
 
   const handle = async (req: Request & { params?: Record<string, string> }): Promise<Response> => {
     const url = new URL(req.url);
@@ -124,7 +204,9 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     }
 
     const isApi = segments[0] === "api";
-    const allowed = isApi ? ["GET"] : ["GET", "HEAD"];
+    const routeMethod = isApi ? apiRouteMethod(segments) : undefined;
+    let allowed = isApi ? ["GET", "POST"] : ["GET", "HEAD"];
+    if (routeMethod && allowed.includes(req.method)) allowed = [routeMethod];
     if (!allowed.includes(req.method)) {
       return jsonError(405, "Method not allowed", { Allow: allowed.join(", ") });
     }
@@ -135,9 +217,11 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
       return response;
     };
     try {
-      return isApi
-        ? await handleApi(runsRoot, segments, url, openEvents)
-        : serveStatic(staticDir, segments.join("/"));
+      if (!isApi) return serveStatic(staticDir, segments.join("/"));
+      if (req.method === "GET") return await handleApiGet(runsRoot, segments, url, openEvents);
+      // Merge and sync can outlast Bun's 10s idle timeout.
+      server.timeout(req, 0);
+      return await handleApiPost(dispatcher, segments, req);
     } catch (err) {
       if (err instanceof UiApiError) return jsonError(err.status, err.message);
       return jsonError(500, "Internal server error");

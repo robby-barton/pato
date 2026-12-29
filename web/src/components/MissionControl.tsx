@@ -1,4 +1,6 @@
+import { XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { PruneRunsDialog } from "@/components/PruneRunsDialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,7 +26,7 @@ import {
   RUN_GROUP_ORDER,
   type RunGroupKey,
 } from "@/lib/runs-utils";
-import type { UiRunSummary } from "@/lib/types";
+import type { PruneRunsResponse, UiRunSummary } from "@/lib/types";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 
 type Filter = "all" | RunGroupKey;
@@ -121,7 +123,12 @@ function Notice({ children }: { children: React.ReactNode }) {
   );
 }
 
-function RunsList({ runs }: { runs: UiRunSummary[] }) {
+interface RunsListProps {
+  runs: UiRunSummary[];
+  onPruned: (result: PruneRunsResponse) => void;
+}
+
+function RunsList({ runs, onPruned }: RunsListProps) {
   const [filter, setFilter] = useState<Filter>("all");
   const groups = groupRunsByStatus(runs);
   const sections = (filter === "all" ? RUN_GROUP_ORDER : [filter]).filter(
@@ -130,16 +137,19 @@ function RunsList({ runs }: { runs: UiRunSummary[] }) {
 
   return (
     <Tabs value={filter} onValueChange={(value) => setFilter(value as Filter)}>
-      <TabsList>
-        {(["all", ...RUN_GROUP_ORDER] as const).map((key) => (
-          <TabsTrigger key={key} value={key}>
-            {key === "all" ? "All" : RUN_GROUP_LABELS[key]}
-            <span data-mono className="text-xs text-muted-foreground">
-              {key === "all" ? runs.length : groups[key].length}
-            </span>
-          </TabsTrigger>
-        ))}
-      </TabsList>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <TabsList>
+          {(["all", ...RUN_GROUP_ORDER] as const).map((key) => (
+            <TabsTrigger key={key} value={key}>
+              {key === "all" ? "All" : RUN_GROUP_LABELS[key]}
+              <span data-mono className="text-xs text-muted-foreground">
+                {key === "all" ? runs.length : groups[key].length}
+              </span>
+            </TabsTrigger>
+          ))}
+        </TabsList>
+        <PruneRunsDialog onPruned={onPruned} />
+      </div>
       <TabsContent value={filter} className="space-y-4">
         {sections.map((key) => (
           <section key={key} className="space-y-2">
@@ -175,6 +185,7 @@ export function MissionControl({ refreshKey, onRefresh, subscribe }: MissionCont
   const [runs, setRuns] = useState<UiRunSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [liveKey, setLiveKey] = useState(0);
+  const [pruned, setPruned] = useState<PruneRunsResponse | null>(null);
 
   useEffect(
     () =>
@@ -203,8 +214,30 @@ export function MissionControl({ refreshKey, onRefresh, subscribe }: MissionCont
     return () => controller.abort();
   }, [refreshKey, liveKey]);
 
+  const handlePruned = (result: PruneRunsResponse) => {
+    setPruned(result);
+    onRefresh();
+  };
+
   return (
     <div className="space-y-4">
+      {pruned && (
+        <div
+          role="status"
+          className="flex items-start justify-between gap-2 rounded-md bg-emerald-500/10 p-2 text-xs text-emerald-300"
+        >
+          <span className="max-h-40 overflow-auto wrap-anywhere whitespace-pre-wrap">
+            {[
+              `Pruned ${pruned.summary.runs_pruned} run(s), reclaimed ${pruned.summary.reclaimed_human}.`,
+              ...pruned.warnings,
+            ].join("\n")}
+          </span>
+          <Button variant="ghost" size="icon-xs" onClick={() => setPruned(null)}>
+            <XIcon />
+            <span className="sr-only">Dismiss</span>
+          </Button>
+        </div>
+      )}
       {error !== null && (
         <Card role="alert" className="ring-destructive/40">
           <CardContent className="flex items-center justify-between gap-4">
@@ -215,7 +248,11 @@ export function MissionControl({ refreshKey, onRefresh, subscribe }: MissionCont
           </CardContent>
         </Card>
       )}
-      {runs ? <RunsList runs={runs} /> : error === null && <Notice>Loading runs…</Notice>}
+      {runs ? (
+        <RunsList runs={runs} onPruned={handlePruned} />
+      ) : (
+        error === null && <Notice>Loading runs…</Notice>
+      )}
     </div>
   );
 }

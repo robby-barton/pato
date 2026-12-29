@@ -138,6 +138,8 @@ export interface MergeFeatureBranchOptions {
 
 export interface MergeFeatureBranchResult {
   mergeCommit: string;
+  /** Base branch head before the merge. */
+  mergeBase: string;
   branchDeleted: boolean;
   /**
    * Set when the merge succeeded but the feature branch could not be deleted
@@ -1055,6 +1057,7 @@ export async function mergeFeatureBranch(
 
   return {
     mergeCommit,
+    mergeBase: baseHeadBefore,
     branchDeleted,
     ...(branchDeleteError ? { branchDeleteError } : {}),
     ...(alreadyIntegrated ? { alreadyIntegrated } : {}),

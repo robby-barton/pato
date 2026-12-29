@@ -1541,11 +1541,23 @@ async function ensureRunFeatureBranches(
   }
 }
 
+/** De-duplicates warnings, keeping them for the caller while forwarding each one once. */
+function collectWarnings(forward?: (message: string) => void) {
+  const warnings = new Set<string>();
+  const warn = (message: string) => {
+    if (!warnings.has(message)) {
+      warnings.add(message);
+      forward?.(message);
+    }
+  };
+  return { warnings, warn };
+}
+
 /**
  * Resolves a config path (CLI override or env var) against the invoking cwd once so the
  * foreground commands, detached daemon spawn, and runs-dir lookup all read the same files.
  */
-function resolveConfigPath(configPath: string | undefined, cwd: string): string | undefined {
+export function resolveConfigPath(configPath: string | undefined, cwd: string): string | undefined {
   if (configPath === undefined) {
     return undefined;
   }
@@ -1935,19 +1947,26 @@ async function handleReplan(
   return 0;
 }
 
-async function handleApprove(
-  args: string[],
-  flags: Map<string, string | boolean>,
-  cliOverrides: CliConfigOverrides,
-  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
-): Promise<number> {
-  const rawRunId = args[0];
-  if (!rawRunId) {
-    throw new Error("Usage: pato approve <run-id> [--foreground]");
-  }
+/** Inputs shared by the programmatic run actions behind the CLI and `pato ui`. */
+export interface RunActionOptions {
+  /** Full run ID or short hash prefix. */
+  runId: string;
+  cwd: string;
+  globalConfigPath?: string;
+  runsDir?: string;
+  log?: (text: string) => void;
+  warn?: (message: string) => void;
+}
 
-  const loaded = loadRunByInput(rawRunId, deps);
+export interface EngineRunActionOptions extends RunActionOptions {
+  adapters: AdapterRegistry;
+  gatesConfigPath?: string;
+  cliOverrides?: CliConfigOverrides;
+}
+
+/** Validates an approvable run, normalizes its task files, and ensures its feature branches. */
+async function prepareApproval(options: RunActionOptions) {
+  const loaded = loadRunByInput(options.runId, options);
   const { runsRoot, runId, paths } = loaded;
   let state = loaded.state;
 
@@ -1967,7 +1986,7 @@ async function handleApprove(
     runId,
     state,
     diskTasksFile,
-    deps.cwd,
+    options.cwd,
   );
   const prepared = prepareDag(diskTasksFile.tasks);
   const { repo_root: _diskRepoRoot, ...tasksWithoutRepoRoot } = diskTasksFile;
@@ -1991,44 +2010,83 @@ async function handleApprove(
   // Ensure feature branch exists from base_branch in every touched repo
   await ensureRunFeatureBranches(validatedTasksFile, repos);
 
-  const repoRootPatch = isMultiRepo ? {} : { repo_root: primaryRepoRoot };
-  const foreground = flags.get("--foreground") === true;
-  if (foreground) {
-    writeStateAtomic(paths.statePath, {
-      ...state,
-      ...repoRootPatch,
-      status: "running",
-      stage: "executing",
-      error: null,
-      pid: process.pid,
-    });
+  return {
+    runsRoot,
+    runId,
+    paths,
+    state,
+    isMultiRepo,
+    primaryRepoRoot,
+    repoRootPatch: isMultiRepo ? {} : { repo_root: primaryRepoRoot },
+  };
+}
 
-    const config = loadRunConfig({
-      repoRoot: primaryRepoRoot,
-      runDir: paths.runDir,
-      isMultiRepo,
-      globalConfigPath: deps.globalConfigPath,
-      gatesConfigPath: deps.gatesConfigPath,
+/** Approves a run and executes it in this process (`pato approve --foreground`). */
+export async function executeApproveRun(
+  options: EngineRunActionOptions,
+): Promise<{ runId: string; status: RunStatus }> {
+  const { runId, paths, state, isMultiRepo, primaryRepoRoot, repoRootPatch } =
+    await prepareApproval(options);
+  writeStateAtomic(paths.statePath, {
+    ...state,
+    ...repoRootPatch,
+    status: "running",
+    stage: "executing",
+    error: null,
+    pid: process.pid,
+  });
+
+  const cliOverrides = options.cliOverrides ?? {};
+  const config = loadRunConfig({
+    repoRoot: primaryRepoRoot,
+    runDir: paths.runDir,
+    isMultiRepo,
+    globalConfigPath: options.globalConfigPath,
+    gatesConfigPath: options.gatesConfigPath,
+    cliOverrides,
+    warn: (msg) => options.warn?.(msg),
+  });
+
+  const result = await runOrchestrator({
+    repoRoot: primaryRepoRoot,
+    runDir: paths.runDir,
+    config,
+    adapters: options.adapters,
+    pid: process.pid,
+    log: (msg) => options.log?.(`[${new Date().toISOString()}] ${msg}\n`),
+    globalConfigPath: options.globalConfigPath,
+    gatesConfigPath: isMultiRepo ? undefined : options.gatesConfigPath,
+    cliOverrides,
+  });
+  return { runId, status: result.state.status };
+}
+
+async function handleApprove(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  cliOverrides: CliConfigOverrides,
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
+): Promise<number> {
+  const rawRunId = args[0];
+  if (!rawRunId) {
+    throw new Error("Usage: pato approve <run-id> [--foreground]");
+  }
+
+  const options = { ...deps, runId: rawRunId };
+  if (flags.get("--foreground") === true) {
+    const result = await executeApproveRun({
+      ...options,
       cliOverrides,
+      log: deps.stdout,
       warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
     });
-
-    const result = await runOrchestrator({
-      repoRoot: primaryRepoRoot,
-      runDir: paths.runDir,
-      config,
-      adapters: deps.adapters,
-      pid: process.pid,
-      log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
-      globalConfigPath: deps.globalConfigPath,
-      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
-      cliOverrides,
-    });
-
-    deps.stdout(`Run "${runId}" finished with status: ${result.state.status}\n`);
+    deps.stdout(`Run "${result.runId}" finished with status: ${result.status}\n`);
     return 0;
   }
 
+  const { runsRoot, runId, paths, state, isMultiRepo, primaryRepoRoot, repoRootPatch } =
+    await prepareApproval(options);
   const pid = deps.spawnDaemon({
     repoRoot: primaryRepoRoot,
     runDir: paths.runDir,
@@ -2966,6 +3024,8 @@ interface PendingMergeMetadata {
   merged_at: string;
   merge_commit: string;
   merge_commits?: Record<string, string>;
+  merge_base?: string;
+  merge_bases?: Record<string, string>;
 }
 
 function getPendingMergePath(runDir: string): string {
@@ -2983,6 +3043,8 @@ function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata |
       merged_at?: unknown;
       merge_commit?: unknown;
       merge_commits?: unknown;
+      merge_base?: unknown;
+      merge_bases?: unknown;
     };
     if (typeof parsed.run_id === "string" && parsed.run_id.length > 0 && parsed.run_id !== runId) {
       // Recovery metadata must belong to this run.
@@ -2995,11 +3057,16 @@ function readPendingMerge(runDir: string, runId: string): PendingMergeMetadata |
       parsed.merge_commit.length > 0
     ) {
       const mergeCommits = parseMergeCommitsMetadata(parsed.merge_commits);
+      const mergeBases = parseMergeCommitsMetadata(parsed.merge_bases);
       return {
         ...(typeof parsed.run_id === "string" ? { run_id: parsed.run_id } : {}),
         merged_at: parsed.merged_at,
         merge_commit: parsed.merge_commit,
         ...(mergeCommits !== undefined ? { merge_commits: mergeCommits } : {}),
+        ...(typeof parsed.merge_base === "string" && parsed.merge_base.length > 0
+          ? { merge_base: parsed.merge_base }
+          : {}),
+        ...(mergeBases !== undefined ? { merge_bases: mergeBases } : {}),
       };
     }
   } catch {
@@ -3066,6 +3133,8 @@ export function persistMergeMetadata(
       merged_at: metadata.merged_at,
       merge_commit: metadata.merge_commit,
       ...(metadata.merge_commits !== undefined ? { merge_commits: metadata.merge_commits } : {}),
+      ...(metadata.merge_base !== undefined ? { merge_base: metadata.merge_base } : {}),
+      ...(metadata.merge_bases !== undefined ? { merge_bases: metadata.merge_bases } : {}),
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -3578,35 +3647,36 @@ async function resolveMergeConflicts(
   }
 }
 
-async function handleMerge(
-  args: string[],
-  flags: Map<string, string | boolean>,
-  cliOverrides: CliConfigOverrides,
-  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
-): Promise<number> {
-  const rawRunId = args[0];
-  if (!rawRunId) {
-    throw new Error(
-      "Usage: pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]",
-    );
-  }
+export interface MergeRunResult {
+  runId: string;
+  mergedAt: string;
+  mergeCommit: string;
+  mergeCommits: Record<string, string>;
+  mergeBase?: string;
+  mergeBases: Record<string, string>;
+  squash: boolean;
+  /** One entry per merged checkout; several aliases may share it. */
+  repos: MergedBranch[];
+  warnings: string[];
+  /** Metadata of an earlier merge was recorded; nothing was merged by this call. */
+  recovered: boolean;
+}
 
-  const messageFlag = flags.get("--message");
-  let customMessage: string | undefined;
-  if (typeof messageFlag === "string") {
-    const trimmed = messageFlag.trim();
-    if (trimmed.length === 0) {
-      throw new Error("--message must be a non-empty string");
-    }
-    customMessage = trimmed;
-  }
-
-  const squash = flags.get("--squash") === true;
-  const keepBranch = flags.get("--keep-branch") === true;
-  const resolveRequested = flags.get("--resolve") === true;
-
-  const { runsRoot, runId, paths, state } = loadRunByInput(rawRunId, deps);
+/** Merges a completed run's feature branches and records the result in `state.json`. */
+export async function executeMergeRun(
+  options: EngineRunActionOptions & {
+    squash?: boolean;
+    resolve?: boolean;
+    keepBranch?: boolean;
+    message?: string;
+  },
+): Promise<MergeRunResult> {
+  const squash = options.squash === true;
+  const keepBranch = options.keepBranch === true;
+  const resolveRequested = options.resolve === true;
+  const customMessage = options.message;
+  const cliOverrides = options.cliOverrides ?? {};
+  const { runsRoot, runId, paths, state } = loadRunByInput(options.runId, options);
   // Hash the stored run_id so the short ID resolves via short-ID lookup; fall back to the
   // directory name (`runId`) when the runs root cannot be listed.
   const shortId = computeShortIdForRun(runsRoot, state.run_id, runId);
@@ -3622,10 +3692,18 @@ async function handleMerge(
       !stateHasMergeCommits
     ) {
       persistMergeMetadata(runId, paths, state, pendingMerge, "Merge of this run", shortId);
-      deps.stdout(
-        `Recorded merge metadata for run "${runId}" at commit ${pendingMerge.merge_commit} (merged at ${pendingMerge.merged_at}); no additional merge was performed.\n`,
-      );
-      return 0;
+      return {
+        runId,
+        mergedAt: pendingMerge.merged_at,
+        mergeCommit: pendingMerge.merge_commit,
+        mergeCommits: pendingMerge.merge_commits ?? {},
+        mergeBase: pendingMerge.merge_base,
+        mergeBases: pendingMerge.merge_bases ?? {},
+        squash,
+        repos: [],
+        warnings: [],
+        recovered: true,
+      };
     }
     clearPendingMerge(paths.runDir);
   }
@@ -3648,7 +3726,7 @@ async function handleMerge(
     runId,
     state,
     tasksFile,
-    deps.cwd,
+    options.cwd,
   );
   const hasReposMetadata = tasksFile.repos !== undefined || state.repos !== undefined;
 
@@ -3743,15 +3821,9 @@ async function handleMerge(
 
   const specContent = existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null;
 
+  // Config loading and each sync phase can report the same problem.
+  const { warnings, warn } = collectWarnings(options.warn);
   if (resolveRequested) {
-    // Config loading and each sync phase can report the same problem.
-    const warnings = new Set<string>();
-    const warn = (message: string) => {
-      if (!warnings.has(message)) {
-        warnings.add(message);
-        deps.stderr(`[warn] ${message}\n`);
-      }
-    };
     await resolveMergeConflicts({
       runId,
       runDir: paths.runDir,
@@ -3760,23 +3832,24 @@ async function handleMerge(
         repoRoot: primaryRepoRoot,
         runDir: paths.runDir,
         isMultiRepo,
-        globalConfigPath: deps.globalConfigPath,
-        gatesConfigPath: deps.gatesConfigPath,
+        globalConfigPath: options.globalConfigPath,
+        gatesConfigPath: options.gatesConfigPath,
         cliOverrides,
         warn,
       }),
-      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : options.gatesConfigPath,
       cliOverrides,
-      adapters: deps.adapters,
+      adapters: options.adapters,
       specContent,
       tasksFile,
       isMultiRepo,
       warn,
-      stdout: deps.stdout,
+      stdout: (text) => options.log?.(text),
     });
   }
 
   const mergedCommits: Record<string, string> = {};
+  const mergedBases: Record<string, string> = {};
   const mergedBranches: MergedBranch[] = [];
 
   for (const target of mergeTargets) {
@@ -3795,6 +3868,7 @@ async function handleMerge(
       });
       for (const alias of target.aliases) {
         mergedCommits[alias] = result.mergeCommit;
+        mergedBases[alias] = result.mergeBase;
       }
       mergedBranches.push({ aliases: target.aliases, repo, result });
     } catch (err) {
@@ -3822,11 +3896,15 @@ async function handleMerge(
 
   const primaryAlias = Object.hasOwn(repos, "default") ? "default" : Object.keys(repos)[0]!;
   const mergeCommit = mergedCommits[primaryAlias] ?? Object.values(mergedCommits)[0] ?? "";
+  const mergeBase = mergedBases[primaryAlias] ?? Object.values(mergedBases)[0] ?? "";
   const mergedAt = new Date().toISOString();
   const mergeMetadata: PendingMergeMetadata = {
     merged_at: mergedAt,
     merge_commit: mergeCommit,
-    ...(hasReposMetadata || isMultiRepo ? { merge_commits: mergedCommits } : {}),
+    merge_base: mergeBase,
+    ...(hasReposMetadata || isMultiRepo
+      ? { merge_commits: mergedCommits, merge_bases: mergedBases }
+      : {}),
   };
   const mergeContext =
     mergeTargets.length === 1
@@ -3836,8 +3914,72 @@ async function handleMerge(
 
   for (const { result } of mergedBranches) {
     if (result.branchDeleteError !== undefined) {
-      deps.stderr(`[warn] ${result.branchDeleteError}\n`);
+      warn(result.branchDeleteError);
     }
+  }
+
+  return {
+    runId,
+    mergedAt,
+    mergeCommit,
+    mergeCommits: mergedCommits,
+    mergeBase,
+    mergeBases: mergedBases,
+    squash,
+    repos: mergedBranches,
+    warnings: [...warnings],
+    recovered: false,
+  };
+}
+
+async function handleMerge(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  cliOverrides: CliConfigOverrides,
+  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
+): Promise<number> {
+  const rawRunId = args[0];
+  if (!rawRunId) {
+    throw new Error(
+      "Usage: pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]",
+    );
+  }
+
+  const messageFlag = flags.get("--message");
+  let customMessage: string | undefined;
+  if (typeof messageFlag === "string") {
+    const trimmed = messageFlag.trim();
+    if (trimmed.length === 0) {
+      throw new Error("--message must be a non-empty string");
+    }
+    customMessage = trimmed;
+  }
+
+  const keepBranch = flags.get("--keep-branch") === true;
+  const {
+    runId,
+    mergedAt,
+    mergeCommit,
+    squash,
+    repos: mergedBranches,
+    recovered,
+  } = await executeMergeRun({
+    ...deps,
+    runId: rawRunId,
+    cliOverrides,
+    squash: flags.get("--squash") === true,
+    resolve: flags.get("--resolve") === true,
+    keepBranch,
+    message: customMessage,
+    log: deps.stdout,
+    warn: (message) => deps.stderr(`[warn] ${message}\n`),
+  });
+  if (recovered) {
+    deps.stdout(
+      `Recorded merge metadata for run "${runId}" at commit ${mergeCommit} (merged at ${mergedAt}); no additional merge was performed.\n`,
+    );
+    return 0;
   }
 
   const branchStatusFor = (result: Awaited<ReturnType<typeof mergeFeatureBranch>>): string =>
@@ -3909,8 +4051,8 @@ function readSyncableState(runId: string, statePath: string): StateFile {
   return state;
 }
 
-function formatSyncJson(result: SyncRunResult): string {
-  const output = {
+export function toSyncJson(result: SyncRunResult) {
+  return {
     run_id: result.runId,
     strategy: result.strategy,
     dry_run: result.dryRun,
@@ -3942,7 +4084,89 @@ function formatSyncJson(result: SyncRunResult): string {
     })),
     sync_log: result.syncLogPath,
   };
-  return `${JSON.stringify(output, null, 2)}\n`;
+}
+
+/** Resolves a run's sync targets and brings their feature branches up to date. */
+export async function executeSyncRun(
+  options: EngineRunActionOptions & {
+    strategy?: SyncStrategy;
+    repo?: string;
+    resolve?: boolean;
+    runGates?: boolean;
+    dryRun?: boolean;
+  },
+): Promise<SyncRunResult> {
+  const strategy = options.strategy ?? "rebase";
+  const repoAlias = options.repo;
+  const cliOverrides = options.cliOverrides ?? {};
+  const { runId, paths } = resolveRunByInput(options.runId, options);
+  const state = readSyncableState(runId, paths.statePath);
+
+  let tasksFile: TasksFile;
+  try {
+    tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Cannot sync run "${runId}": failed to read ${paths.tasksPath}: ${detail}`);
+  }
+  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
+    runId,
+    state,
+    tasksFile,
+    options.cwd,
+  );
+  if (repoAlias !== undefined && !Object.hasOwn(repos, repoAlias)) {
+    throw new Error(
+      `Unknown repository alias "${repoAlias}" for run "${runId}". Available aliases: ${Object.keys(repos).join(", ")}`,
+    );
+  }
+
+  // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
+  // untouched repo that still has a feature branch.
+  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
+  const targets: RepoSyncTarget[] = [];
+  for (const [alias, repo] of Object.entries(repos)) {
+    if (repoAlias !== undefined && alias !== repoAlias) {
+      continue;
+    }
+    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
+    if (isTouched || (await branchExists(repo.path, repo.feature_branch))) {
+      targets.push({ alias, repo });
+    }
+  }
+  if (targets.length === 0) {
+    throw new Error(`Cannot sync run "${runId}": no repositories with a feature branch to sync`);
+  }
+
+  // Loading the base config and resolving each repo's config can report the same problem.
+  const { warn } = collectWarnings(options.warn);
+  const baseConfig = loadRunConfig({
+    repoRoot: primaryRepoRoot,
+    runDir: paths.runDir,
+    isMultiRepo,
+    globalConfigPath: options.globalConfigPath,
+    gatesConfigPath: options.gatesConfigPath,
+    cliOverrides,
+    warn,
+  });
+
+  return syncRun({
+    runId,
+    runDir: paths.runDir,
+    targets,
+    strategy,
+    resolveConflicts: options.resolve !== false,
+    runGates: options.runGates !== false,
+    dryRun: options.dryRun === true,
+    baseConfig,
+    gatesConfigPath: options.gatesConfigPath,
+    cliOverrides,
+    adapters: options.adapters,
+    specContent: existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null,
+    tasksFile,
+    isMultiRepo,
+    warn,
+  });
 }
 
 /**
@@ -3976,106 +4200,41 @@ async function handleSync(
   if (strategyFlag !== "rebase" && strategyFlag !== "merge") {
     throw new Error(`--strategy must be "rebase" or "merge", got "${strategyFlag}"`);
   }
-  const strategy: SyncStrategy = strategyFlag;
-
   const repoFlags = multiFlags.get("--repo") ?? [];
   if (repoFlags.length > 1) {
     throw new Error("--repo may only be specified once for pato sync");
   }
-  const repoAlias = repoFlags[0];
 
-  const { runId, paths } = resolveRunByInput(rawRunId, deps);
-  const state = readSyncableState(runId, paths.statePath);
-
-  let tasksFile: TasksFile;
-  try {
-    tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(`Cannot sync run "${runId}": failed to read ${paths.tasksPath}: ${detail}`);
-  }
-  const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
-    runId,
-    state,
-    tasksFile,
-    deps.cwd,
-  );
-  if (repoAlias !== undefined && !Object.hasOwn(repos, repoAlias)) {
-    throw new Error(
-      `Unknown repository alias "${repoAlias}" for run "${runId}". Available aliases: ${Object.keys(repos).join(", ")}`,
-    );
-  }
-
-  // Same target selection as `pato merge`: repos touched by the run's tasks, plus any
-  // untouched repo that still has a feature branch.
-  const touchedAliases = new Set(tasksFile.tasks.map((task) => task.repo ?? "default"));
-  const targets: RepoSyncTarget[] = [];
-  for (const [alias, repo] of Object.entries(repos)) {
-    if (repoAlias !== undefined && alias !== repoAlias) {
-      continue;
-    }
-    const isTouched = tasksFile.tasks.length === 0 || touchedAliases.has(alias);
-    if (isTouched || (await branchExists(repo.path, repo.feature_branch))) {
-      targets.push({ alias, repo });
-    }
-  }
-  if (targets.length === 0) {
-    throw new Error(`Cannot sync run "${runId}": no repositories with a feature branch to sync`);
-  }
-
-  // Loading the base config and resolving each repo's config can report the same problem.
-  const warnings = new Set<string>();
-  const warn = (message: string) => {
-    if (!warnings.has(message)) {
-      warnings.add(message);
-      deps.stderr(`[warn] ${message}\n`);
-    }
-  };
-  const baseConfig = loadRunConfig({
-    repoRoot: primaryRepoRoot,
-    runDir: paths.runDir,
-    isMultiRepo,
-    globalConfigPath: deps.globalConfigPath,
-    gatesConfigPath: deps.gatesConfigPath,
+  const result = await executeSyncRun({
+    ...deps,
+    runId: rawRunId,
     cliOverrides,
-    warn,
-  });
-
-  const result = await syncRun({
-    runId,
-    runDir: paths.runDir,
-    targets,
-    strategy,
-    resolveConflicts: flags.get("--no-resolve") !== true,
+    strategy: strategyFlag,
+    repo: repoFlags[0],
+    resolve: flags.get("--no-resolve") !== true,
     runGates: flags.get("--no-gates") !== true,
     dryRun: flags.get("--dry-run") === true || flags.get("-n") === true,
-    baseConfig,
-    gatesConfigPath: deps.gatesConfigPath,
-    cliOverrides,
-    adapters: deps.adapters,
-    specContent: existsSync(paths.specPath) ? readFileSync(paths.specPath, "utf-8") : null,
-    tasksFile,
-    isMultiRepo,
-    warn,
+    warn: (message) => deps.stderr(`[warn] ${message}\n`),
   });
 
   deps.stdout(
-    flags.get("--json") === true ? formatSyncJson(result) : `${formatSyncSummary(result)}\n`,
+    flags.get("--json") === true
+      ? `${JSON.stringify(toSyncJson(result), null, 2)}\n`
+      : `${formatSyncSummary(result)}\n`,
   );
   return result.ok ? 0 : 1;
 }
 
-async function handleAbort(
-  args: string[],
-  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
-    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
-): Promise<number> {
-  const rawRunId = args[0];
-  if (!rawRunId) {
-    throw new Error("Usage: pato abort <run-id>");
-  }
-
-  const { runId, paths, state } = loadRunByInput(rawRunId, deps);
+/** Stops a run's daemon, removes its worktrees and runner refs, and marks it aborted. */
+export async function executeAbortRun(options: RunActionOptions): Promise<{
+  runId: string;
+  status: "aborted";
+  stage: "done";
+  cleanedWorktrees: number;
+  warnings: string[];
+}> {
+  const { warnings, warn } = collectWarnings(options.warn);
+  const { runId, paths, state } = loadRunByInput(options.runId, options);
 
   // Resolve all repositories before signaling the daemon so a failed legacy resolution
   // cannot leave a stopped daemon behind a run still marked running.
@@ -4107,7 +4266,7 @@ async function handleAbort(
       // discovery from cwd) so ref cleanup can still run for runs with no
       // recorded repo metadata, even when all task worktree fields are null.
       const recordedRepoRoot = metadata.repoRoot;
-      const resolvedRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, deps.cwd);
+      const resolvedRoot = await resolveRunRepoRoot(runId, recordedRepoRoot, options.cwd);
       repos = {
         default: {
           path: resolvedRoot,
@@ -4139,22 +4298,23 @@ async function handleAbort(
     writeStateAtomic(paths.statePath, state);
   }
 
-  if (pidToKill !== null && shouldSignalPid) {
+  // A run approved through `pato ui` records the server's own PID; never signal ourselves.
+  if (pidToKill !== null && pidToKill !== process.pid && shouldSignalPid) {
     try {
       process.kill(pidToKill, "SIGTERM");
-      deps.stdout(`Sent SIGTERM to daemon pid ${pidToKill}\n`);
+      options.log?.(`Sent SIGTERM to daemon pid ${pidToKill}\n`);
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "ESRCH") {
-        deps.stderr(
-          `[warn] Failed to kill pid ${pidToKill}: ${err instanceof Error ? err.message : String(err)}\n`,
+        warn(
+          `Failed to kill pid ${pidToKill}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
   }
 
   if (repoResolutionError !== undefined) {
-    deps.stderr(`[warn] Cannot clean up active worktrees: ${repoResolutionError}\n`);
+    warn(`Cannot clean up active worktrees: ${repoResolutionError}`);
   }
 
   let cleanedWorktrees = 0;
@@ -4170,9 +4330,7 @@ async function handleAbort(
     const alias = taskState.repo ?? taskRepoAliases.get(taskId) ?? "default";
     const targetRepo = repos[alias];
     if (targetRepo === undefined) {
-      deps.stderr(
-        `[warn] Failed to remove worktree ${taskState.worktree}: unknown repo alias "${alias}"\n`,
-      );
+      warn(`Failed to remove worktree ${taskState.worktree}: unknown repo alias "${alias}"`);
       continue;
     }
     try {
@@ -4189,8 +4347,8 @@ async function handleAbort(
         worktree: null,
       };
     } catch (err) {
-      deps.stderr(
-        `[warn] Failed to remove worktree ${taskState.worktree}: ${err instanceof Error ? err.message : String(err)}\n`,
+      warn(
+        `Failed to remove worktree ${taskState.worktree}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -4201,8 +4359,8 @@ async function handleAbort(
       try {
         await cleanupRunRefs(repoRoot, runId);
       } catch (err) {
-        deps.stderr(
-          `[warn] Failed to clean up runner refs in ${repoRoot}: ${err instanceof Error ? err.message : String(err)}\n`,
+        warn(
+          `Failed to clean up runner refs in ${repoRoot}: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }
@@ -4213,6 +4371,25 @@ async function handleAbort(
   state.pid = null;
   writeStateAtomic(paths.statePath, state);
 
+  return { runId, status: "aborted", stage: "done", cleanedWorktrees, warnings: [...warnings] };
+}
+
+async function handleAbort(
+  args: string[],
+  deps: Required<Pick<CliDependencies, "cwd" | "stdout" | "stderr">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir">,
+): Promise<number> {
+  const rawRunId = args[0];
+  if (!rawRunId) {
+    throw new Error("Usage: pato abort <run-id>");
+  }
+
+  const { runId, cleanedWorktrees } = await executeAbortRun({
+    ...deps,
+    runId: rawRunId,
+    log: deps.stdout,
+    warn: (message) => deps.stderr(`[warn] ${message}\n`),
+  });
   deps.stdout(`Aborted run "${runId}" (cleaned up ${cleanedWorktrees} active worktree(s)).\n`);
   return 0;
 }

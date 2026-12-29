@@ -1,6 +1,6 @@
 /**
- * JSON payloads of the read-only `pato ui` API. Mirrors `src/ui/runs.ts`, `src/ui/logs.ts`,
- * and `src/schemas.ts`; keep them in sync when the API contract changes.
+ * JSON payloads of the `pato ui` API. Mirrors `src/ui/runs.ts`, `src/ui/logs.ts`,
+ * `src/ui/actions.ts`, and `src/schemas.ts`; keep them in sync when the API contract changes.
  */
 export type RunStatus =
   | "planning"
@@ -100,6 +100,8 @@ export interface StateFile {
   merged_at: string | null;
   merge_commit: string | null;
   merge_commits?: Record<string, string>;
+  merge_base?: string | null;
+  merge_bases?: Record<string, string>;
   pr_url?: string | null;
   pr_urls?: Record<string, string>;
   pr_created_at?: string | null;
@@ -196,6 +198,132 @@ export interface UiRepoDiff {
 export interface RunDiffResponse {
   run_id: string;
   diffs: UiRepoDiff[];
+}
+
+export interface ApproveRunResponse {
+  ok: true;
+  status: "started";
+  run_id: string;
+}
+
+export type SyncStrategy = "rebase" | "merge";
+
+export interface SyncRunRequest {
+  strategy?: SyncStrategy;
+  repo?: string;
+  resolve?: boolean;
+  runGates?: boolean;
+  dryRun?: boolean;
+}
+
+export interface SyncRunRepoResult {
+  alias: string;
+  path: string;
+  base_branch: string;
+  feature_branch: string;
+  status: "up_to_date" | "synced" | "resolved" | "conflict" | "failed";
+  previous_sha: string | null;
+  new_sha: string | null;
+  conflicted_files: string[];
+  resolved_files: string[];
+  gates: {
+    ran: boolean;
+    skipped: boolean;
+    passed: boolean;
+    commands: Array<{
+      command: string;
+      exit_code: number;
+      passed: boolean;
+      duration_ms: number;
+      timed_out: boolean;
+    }>;
+  };
+  log_paths: string[];
+  error?: string;
+}
+
+export interface SyncRunResponse {
+  ok: boolean;
+  run_id: string;
+  strategy: SyncStrategy;
+  dry_run: boolean;
+  repos: SyncRunRepoResult[];
+  sync_log: string | null;
+}
+
+export interface MergeRunRequest {
+  squash?: boolean;
+  resolve?: boolean;
+}
+
+export interface MergeRunRepoResult {
+  alias: string;
+  path: string;
+  base_branch: string;
+  feature_branch: string;
+  merge_base: string;
+  merge_commit: string;
+  branch_deleted: boolean;
+  already_integrated?: boolean;
+}
+
+export interface MergeRunResponse {
+  ok: true;
+  run_id: string;
+  merged_at: string;
+  merge_commit: string;
+  merge_commits?: Record<string, string>;
+  merge_base?: string;
+  merge_bases?: Record<string, string>;
+  squash: boolean;
+  repos: MergeRunRepoResult[];
+  warnings: string[];
+}
+
+export interface AbortRunResponse {
+  ok: true;
+  run_id: string;
+  status: "aborted";
+  stage: "done";
+  cleaned_worktrees: number;
+  warnings: string[];
+}
+
+export interface PruneRunsRequest {
+  dryRun?: boolean;
+  includeFailed?: boolean;
+  includeAll?: boolean;
+  olderThan?: string;
+  keep?: number;
+  keepBranches?: boolean;
+  force?: boolean;
+}
+
+export interface PruneRunItem {
+  run_id: string;
+  short_id: string;
+  status: UiDisplayStatus;
+  category: "merged" | "aborted" | "failed";
+  run_dir: string;
+  bytes: number;
+}
+
+export interface PruneRunsResponse {
+  ok: true;
+  dry_run: boolean;
+  nothing_to_prune: boolean;
+  runs: PruneRunItem[];
+  worktrees_count: number;
+  branches_count: number;
+  warnings: string[];
+  summary: {
+    runs_pruned: number;
+    orphan_dirs_removed: number;
+    worktrees_removed: number;
+    branches_deleted: number;
+    bytes_reclaimed: number;
+    reclaimed_human: string;
+  };
 }
 
 export type EventStreamStatus = "connecting" | "live" | "reconnecting";

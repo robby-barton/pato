@@ -1,0 +1,487 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { MergeRunResult } from "../src/cli.ts";
+import { runGit } from "../src/engine/git.ts";
+import { formatShortIds } from "../src/engine/run-id.ts";
+import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
+import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
+import {
+  createUiActionDispatcher,
+  type UiActionDispatcher,
+  type UiActionHandlers,
+} from "../src/ui/actions.ts";
+import { UiApiError } from "../src/ui/runs.ts";
+
+const RUN_ID = "20260301-000000-action-run";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pato-ui-actions-")));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeRun(runsRoot: string, state: Partial<StateFileInput> = {}, runId = RUN_ID): string {
+  const runDir = join(runsRoot, runId);
+  mkdirSync(runDir, { recursive: true });
+  const full = StateFileSchema.parse({
+    run_id: runId,
+    status: "completed",
+    pid: null,
+    started_at: "2026-03-01T00:00:00.000Z",
+    updated_at: "2026-03-01T00:00:00.000Z",
+    tasks: {},
+    ...state,
+  });
+  writeFileSync(join(runDir, "state.json"), JSON.stringify(full));
+  return runDir;
+}
+
+function dispatch(runsRoot: string, actions: Partial<UiActionHandlers> = {}): UiActionDispatcher {
+  return createUiActionDispatcher({
+    runsRoot,
+    cwd: runsRoot,
+    globalConfigPath: join(runsRoot, "missing-config.yaml"),
+    actions,
+  });
+}
+
+/** Handlers that record every call and fail it, for tests that must never reach the engine. */
+function forbiddenHandlers(calls: string[]): UiActionHandlers {
+  const forbid = (name: string) => async (): Promise<never> => {
+    calls.push(name);
+    throw new Error(`${name} must not run`);
+  };
+  return {
+    approve: forbid("approve"),
+    sync: forbid("sync"),
+    merge: forbid("merge"),
+    abort: forbid("abort"),
+    prune: forbid("prune"),
+  };
+}
+
+async function apiError(promise: Promise<unknown>): Promise<UiApiError> {
+  const err = await promise.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(err).toBeInstanceOf(UiApiError);
+  return err as UiApiError;
+}
+
+const RUN_ACTIONS = {
+  approve: (d: UiActionDispatcher, id: string) => d.approve(id),
+  sync: (d: UiActionDispatcher, id: string) => d.sync(id, "{}"),
+  merge: (d: UiActionDispatcher, id: string) => d.merge(id, "{}"),
+  abort: (d: UiActionDispatcher, id: string) => d.abort(id),
+};
+
+const EMPTY_MERGE: MergeRunResult = {
+  runId: RUN_ID,
+  mergedAt: "2026-03-02T00:00:00.000Z",
+  mergeCommit: "abc1234",
+  mergeCommits: {},
+  mergeBases: {},
+  squash: false,
+  repos: [],
+  warnings: [],
+  recovered: false,
+};
+
+const ABORTED = {
+  runId: RUN_ID,
+  status: "aborted" as const,
+  stage: "done" as const,
+  cleanedWorktrees: 3,
+  warnings: ["stale ref"],
+};
+
+function task(status: "running" | "verifying") {
+  const empty = { investigated: false, worktree: null, commit_sha: null, last_error: null };
+  return { ...empty, status, attempts: 1 };
+}
+
+async function git(repo: string, ...args: string[]): Promise<string> {
+  const res = await runGit(args, repo);
+  if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+/** A completed run whose feature branch is one commit ahead of `main`. */
+async function initMergeableRun(): Promise<{ runsRoot: string; repo: string }> {
+  const repo = tempDir();
+  await git(repo, "init", "-b", "main");
+  await git(repo, "config", "user.name", "Pato Test");
+  await git(repo, "config", "user.email", "pato@example.com");
+  await git(repo, "config", "commit.gpgsign", "false");
+  const commit = async (file: string) => {
+    writeFileSync(join(repo, file), `content of ${file}\n`);
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-m", file);
+  };
+  await commit("README.md");
+  await git(repo, "checkout", "-b", "feat/action");
+  await commit("feature.txt");
+  await git(repo, "checkout", "main");
+
+  const runsRoot = tempDir();
+  const runDir = writeRun(runsRoot, { repo_root: repo });
+  writeFileSync(
+    join(runDir, "tasks.json"),
+    JSON.stringify({
+      run_id: RUN_ID,
+      repo_root: repo,
+      base_branch: "main",
+      feature_branch: "feat/action",
+      tasks: [],
+    }),
+  );
+  return { runsRoot, repo };
+}
+
+describe("run ID and status validation", () => {
+  test.each(Object.entries(RUN_ACTIONS))("%s rejects invalid and missing IDs", async (_, run) => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const calls: string[] = [];
+    const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
+
+    expect((await apiError(run(dispatcher, "../escape"))).status).toBe(400);
+    expect((await apiError(run(dispatcher, "-flag"))).status).toBe(400);
+    expect((await apiError(run(dispatcher, "20990101-000000-nope"))).status).toBe(404);
+    expect(calls).toEqual([]);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  const cases: Array<[keyof typeof RUN_ACTIONS, string, Partial<StateFileInput>]> = [
+    ["approve", "a completed run", { status: "completed" }],
+    ["approve", "a live PID", { status: "awaiting_approval", pid: process.pid }],
+    ["sync", "a running run", { status: "running" }],
+    ["sync", "an aborted run", { status: "aborted" }],
+    ["sync", "a merged run", { merged_at: "2026-03-02T00:00:00.000Z" }],
+    ["sync", "a live PID", { status: "partial_failure", pid: process.pid }],
+    ["sync", "an active task", { status: "partial_failure", tasks: { t1: task("running") } }],
+    ["merge", "a partially failed run", { status: "partial_failure" }],
+    ["merge", "a merged run", { merge_commit: "abc1234" }],
+    ["merge", "per-repo merge commits", { merge_commits: { api: "abc1234" } }],
+    ["abort", "a completed run", { status: "completed" }],
+    ["abort", "an aborted run", { status: "aborted" }],
+  ];
+  test.each(cases)("%s rejects %s with 409", async (action, _, state) => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot, state);
+    const calls: string[] = [];
+    const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
+
+    const err = await apiError(RUN_ACTIONS[action](dispatcher, RUN_ID));
+    expect(err.status).toBe(409);
+    expect(err.code).toBe("INVALID_STATE");
+    expect(calls).toEqual([]);
+  });
+
+  test.each(["planning", "awaiting_approval", "running", "partial_failure"] as const)(
+    "abort accepts a %s run and returns the engine result",
+    async (status) => {
+      const runsRoot = tempDir();
+      writeRun(runsRoot, { status });
+      const dispatcher = dispatch(runsRoot, { abort: async () => ABORTED });
+
+      expect(await dispatcher.abort(RUN_ID)).toEqual({
+        status: 200,
+        body: {
+          ok: true,
+          run_id: RUN_ID,
+          status: "aborted",
+          stage: "done",
+          cleaned_worktrees: 3,
+          warnings: ["stale ref"],
+        },
+      });
+    },
+  );
+});
+
+describe("locking", () => {
+  const shortId = formatShortIds([RUN_ID]).get(RUN_ID)!;
+
+  test("approve returns 202 at once and holds the run lock until the engine finishes", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot, { status: "awaiting_approval" });
+    const engine = Promise.withResolvers<{ runId: string; status: "completed" }>();
+    const calls: string[] = [];
+    const dispatcher = dispatch(runsRoot, {
+      approve: (options) => {
+        calls.push(options.runId);
+        return engine.promise;
+      },
+      abort: async () => ABORTED,
+    });
+
+    expect(await dispatcher.approve(shortId)).toEqual({
+      status: 202,
+      body: { ok: true, status: "started", run_id: RUN_ID },
+    });
+    expect([...dispatcher.locks.activeRuns]).toEqual([RUN_ID]);
+    expect((await apiError(dispatcher.approve(RUN_ID))).code).toBe("CONFLICT");
+    expect((await apiError(dispatcher.abort(shortId))).status).toBe(409);
+    expect(calls).toEqual([RUN_ID]);
+
+    engine.resolve({ runId: RUN_ID, status: "completed" });
+    await Bun.sleep(0);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+    expect((await dispatcher.abort(RUN_ID)).status).toBe(200);
+  });
+
+  test("a rejected background approve releases the lock and records the error", async () => {
+    const runsRoot = tempDir();
+    const runDir = writeRun(runsRoot, { status: "awaiting_approval" });
+    const statePath = join(runDir, "state.json");
+    const dispatcher = dispatch(runsRoot, {
+      approve: async () => {
+        throw new Error("invalid tasks.json");
+      },
+    });
+
+    await dispatcher.approve(RUN_ID);
+    await Bun.sleep(0);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+    expect(readStateFile(statePath)).toMatchObject({
+      status: "awaiting_approval",
+      error: "invalid tasks.json",
+    });
+  });
+
+  test("a synchronous approve failure after the run started frees it from this PID", async () => {
+    const runsRoot = tempDir();
+    const statePath = join(writeRun(runsRoot, { status: "awaiting_approval" }), "state.json");
+    const dispatcher = dispatch(runsRoot, {
+      approve: () => {
+        writeStateAtomic(statePath, {
+          ...readStateFile(statePath),
+          status: "running",
+          pid: process.pid,
+        });
+        throw new Error("orchestrator crashed");
+      },
+    });
+
+    await dispatcher.approve(RUN_ID);
+    await Bun.sleep(0);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+    expect(readStateFile(statePath)).toMatchObject({
+      status: "partial_failure",
+      stage: "done",
+      pid: null,
+      error: "orchestrator crashed",
+    });
+  });
+
+  test("short and full IDs share one lock, released after success and errors", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const engine = Promise.withResolvers<MergeRunResult>();
+    let syncFails: "sync" | "async" = "sync";
+    const dispatcher = dispatch(runsRoot, {
+      merge: () => engine.promise,
+      sync: () => {
+        if (syncFails === "sync") throw new Error("thrown synchronously");
+        return Promise.reject(new Error("rejected later"));
+      },
+    });
+
+    const first = dispatcher.merge(RUN_ID, "{}");
+    expect((await apiError(dispatcher.merge(shortId, "{}"))).code).toBe("CONFLICT");
+    expect((await apiError(dispatcher.sync(shortId, "{}"))).code).toBe("CONFLICT");
+    engine.resolve(EMPTY_MERGE);
+    expect((await first).status).toBe(200);
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+
+    expect((await apiError(dispatcher.sync(RUN_ID, "{}"))).message).toBe("thrown synchronously");
+    syncFails = "async";
+    expect((await apiError(dispatcher.sync(shortId, "{}"))).message).toBe("rejected later");
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test("concurrent prunes conflict and the global lock is released", async () => {
+    const runsRoot = tempDir();
+    const engine = Promise.withResolvers<never>();
+    const dispatcher = dispatch(runsRoot, { prune: () => engine.promise });
+
+    const first = dispatcher.prune('{"dryRun":true}');
+    const conflict = await apiError(dispatcher.prune('{"dryRun":true}'));
+    expect(conflict.status).toBe(409);
+    expect(conflict.code).toBe("CONFLICT");
+
+    engine.reject(new Error("disk error"));
+    expect(first).rejects.toThrow("disk error");
+    await first.catch(() => {});
+    expect(dispatcher.locks.pruneActive).toBe(false);
+  });
+});
+
+describe("request bodies", () => {
+  test.each([
+    ["merge", "not json"],
+    ["merge", '{"squash":"yes"}'],
+    ["merge", "[]"],
+    ["sync", '{"strategy":"octopus"}'],
+    ["sync", '{"runGates":1}'],
+    ["prune", '{"olderThan":"soon"}'],
+    ["prune", '{"keep":-1}'],
+    ["prune", '{"keep":1.5}'],
+    ["prune", '{"dry_run":true}'],
+  ] as const)("%s rejects %s with 400", async (action, body) => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const calls: string[] = [];
+    const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
+
+    const err = await apiError(
+      action === "prune" ? dispatcher.prune(body) : dispatcher[action](RUN_ID, body),
+    );
+    expect(err.status).toBe(400);
+    expect(err.code).toBe("INVALID_BODY");
+    expect(calls).toEqual([]);
+  });
+
+  test("merge, sync and prune pass their options to the engine", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const received: unknown[] = [];
+    const record = async (options: unknown): Promise<never> => {
+      received.push(options);
+      throw new Error("recorded");
+    };
+    const dispatcher = dispatch(runsRoot, { merge: record, sync: record, prune: record });
+
+    await apiError(dispatcher.merge(RUN_ID, '{"squash":true,"resolve":false}'));
+    await apiError(
+      dispatcher.sync(
+        RUN_ID,
+        '{"strategy":"merge","repo":"api","resolve":false,"runGates":true,"dryRun":true}',
+      ),
+    );
+    await dispatcher.prune('{"olderThan":"2h","keep":4,"force":true}').catch(() => {});
+
+    expect(received[0]).toMatchObject({ runId: RUN_ID, squash: true, resolve: false });
+    expect(received[1]).toMatchObject({
+      strategy: "merge",
+      repo: "api",
+      resolve: false,
+      runGates: true,
+      dryRun: true,
+    });
+    expect(received[2]).toMatchObject({ olderThanMs: 7_200_000, keep: 4, force: true });
+  });
+});
+
+describe("real engine", () => {
+  test("merge surfaces a dirty working tree, then merges once it is clean", async () => {
+    const { runsRoot, repo } = await initMergeableRun();
+    const dispatcher = dispatch(runsRoot);
+    const base = await git(repo, "rev-parse", "main");
+
+    writeFileSync(join(repo, "README.md"), "uncommitted\n");
+    const err = await apiError(dispatcher.merge(RUN_ID, "{}"));
+    expect(err.status).toBe(409);
+    expect(err.code).toBe("ACTION_FAILED");
+    expect(err.message).toBe(
+      `Cannot merge run "${RUN_ID}": repository "default" failed pre-flight checks: working tree at ${repo} is not clean; commit or stash local changes first`,
+    );
+    expect(dispatcher.locks.activeRuns.size).toBe(0);
+
+    await git(repo, "checkout", "README.md");
+    const response = await dispatcher.merge(RUN_ID, '{"squash":true}');
+    const head = await git(repo, "rev-parse", "main");
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      ok: true,
+      run_id: RUN_ID,
+      merge_commit: head,
+      merge_base: base,
+      squash: true,
+      warnings: [],
+      repos: [
+        {
+          alias: "default",
+          path: repo,
+          base_branch: "main",
+          feature_branch: "feat/action",
+          merge_base: base,
+          merge_commit: head,
+          branch_deleted: true,
+        },
+      ],
+    });
+    expect(readStateFile(join(runsRoot, RUN_ID, "state.json")).merge_commit).toBe(head);
+  });
+
+  test("sync dry run returns the structured result", async () => {
+    const { runsRoot, repo } = await initMergeableRun();
+
+    const response = await dispatch(runsRoot).sync(RUN_ID, '{"dryRun":true,"strategy":"merge"}');
+
+    expect(response.body).toMatchObject({
+      ok: true,
+      run_id: RUN_ID,
+      strategy: "merge",
+      dry_run: true,
+      repos: [{ alias: "default", path: repo, status: "up_to_date" }],
+    });
+  });
+
+  test("abort never signals the server's own process", async () => {
+    const runsRoot = tempDir();
+    const runDir = writeRun(runsRoot, { status: "running", pid: process.pid, repo_root: runsRoot });
+    let signalled = false;
+    const onSigterm = () => {
+      signalled = true;
+    };
+    process.on("SIGTERM", onSigterm);
+    try {
+      const response = await dispatch(runsRoot).abort(RUN_ID);
+      await Bun.sleep(20);
+      expect(response.body).toMatchObject({ ok: true, status: "aborted", cleaned_worktrees: 0 });
+    } finally {
+      process.off("SIGTERM", onSigterm);
+    }
+    expect(signalled).toBe(false);
+    expect(readStateFile(join(runDir, "state.json"))).toMatchObject({
+      status: "aborted",
+      pid: null,
+    });
+  });
+
+  test("prune previews with dryRun and deletes without it", async () => {
+    const runsRoot = tempDir();
+    const aborted = writeRun(runsRoot, { status: "aborted" });
+    const active = writeRun(runsRoot, { status: "awaiting_approval" }, "20260302-000000-waiting");
+    const dispatcher = dispatch(runsRoot);
+
+    const preview = await dispatcher.prune('{"dryRun":true}');
+    expect(preview.body).toMatchObject({
+      ok: true,
+      dry_run: true,
+      nothing_to_prune: false,
+      runs: [{ run_id: RUN_ID, status: "aborted", category: "aborted", run_dir: aborted }],
+      worktrees_count: 0,
+      branches_count: 0,
+      summary: { runs_pruned: 1 },
+    });
+    expect(existsSync(aborted)).toBe(true);
+
+    const pruned = await dispatcher.prune('{"dryRun":false}');
+    expect(pruned.body).toMatchObject({ dry_run: false, summary: { runs_pruned: 1 } });
+    expect(existsSync(aborted)).toBe(false);
+    expect(existsSync(active)).toBe(true);
+    expect((await dispatcher.prune("{}")).body).toMatchObject({ nothing_to_prune: true, runs: [] });
+  });
+});

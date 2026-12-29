@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runGit } from "../src/engine/git.ts";
+import { mergeFeatureBranch, runGit } from "../src/engine/git.ts";
 import { computeRunHash } from "../src/engine/run-id.ts";
 import { type StateFileInput, StateFileSchema, type TaskStatus } from "../src/schemas.ts";
 import {
@@ -355,5 +355,147 @@ describe("getUiRunDiff", () => {
         apiError(404, "NOT_FOUND"),
       );
     }
+  });
+});
+
+describe("getUiRunDiff for merged runs", () => {
+  const mergedAt = "2026-01-02T00:00:00.000Z";
+
+  /** Merges a two-commit `feat/x` into `main`, deletes it, then advances `main` again. */
+  async function mergeRepo(squash: boolean) {
+    const repo = await initRepo();
+    await git(repo, "checkout", "feat/x");
+    writeFileSync(join(repo, "second.txt"), "content of second.txt\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-m", "second");
+    await git(repo, "checkout", "main");
+    const result = await mergeFeatureBranch({
+      repoRoot: repo,
+      baseBranch: "main",
+      featureBranch: "feat/x",
+      message: "merge feat/x",
+      squash,
+    });
+    expect(result.branchDeleted).toBe(true);
+    writeFileSync(join(repo, "later.txt"), "content of later.txt\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-m", "later");
+    return { repo, ...result };
+  }
+
+  async function diffOfRun(repo: string, state: Partial<StateFileInput>) {
+    const root = tempDir();
+    writeRun(root, "merged-run", {
+      state: { status: "completed", merged_at: mergedAt, repo_root: repo, ...state },
+      tasksFile: tasksFile("merged-run"),
+    });
+    return (await getUiRunDiff(root, "merged-run")).diffs[0]!;
+  }
+
+  function expectFeaturePatch(diff: string) {
+    expect(diff).toContain("+content of feature.txt");
+    expect(diff).toContain("+content of second.txt");
+    expect(diff).not.toContain("main-only.txt");
+    expect(diff).not.toContain("later.txt");
+  }
+
+  test.each([false, true])(
+    "diffs the recorded commits after the branch is deleted (squash: %p)",
+    async (squash) => {
+      const { repo, mergeBase, mergeCommit } = await mergeRepo(squash);
+
+      const diff = await diffOfRun(repo, { merge_base: mergeBase, merge_commit: mergeCommit });
+      expect(diff.available).toBe(true);
+      expectFeaturePatch(diff.diff);
+
+      // Only the merge commit is recorded: diff against its first parent.
+      const fallback = await diffOfRun(repo, { merge_commit: mergeCommit });
+      expect(fallback.available).toBe(true);
+      expectFeaturePatch(fallback.diff);
+    },
+  );
+
+  test("prefers merge_base over the first parent of merge_commit", async () => {
+    const { repo, mergeBase } = await mergeRepo(false);
+    const head = (await git(repo, "rev-parse", "--short", "HEAD")).trim();
+
+    const diff = await diffOfRun(repo, { merge_base: mergeBase, merge_commit: head });
+    expect(diff.diff).toContain("+content of feature.txt");
+    expect(diff.diff).toContain("+content of later.txt");
+  });
+
+  test("diffs recorded commits even when the feature branch was kept", async () => {
+    const { repo, mergeBase, mergeCommit } = await mergeRepo(false);
+    await git(repo, "branch", "feat/x", mergeCommit);
+
+    const diff = await diffOfRun(repo, { merge_base: mergeBase, merge_commit: mergeCommit });
+    expectFeaturePatch(diff.diff);
+  });
+
+  test("uses each repo's own SHAs without falling back to the primary ones", async () => {
+    const api = await mergeRepo(false);
+    const web = await initRepo();
+    const webBase = (await git(web, "rev-parse", "main^")).trim();
+    const webCommit = (await git(web, "rev-parse", "main")).trim();
+    const target = { base_branch: "main", feature_branch: "feat/x" };
+    const root = tempDir();
+    writeRun(root, "multi", {
+      state: {
+        status: "completed",
+        merged_at: mergedAt,
+        repos: {
+          api: { path: api.repo, ...target },
+          web: { path: web, ...target },
+          docs: { path: api.repo, ...target },
+        },
+        merge_base: api.mergeBase,
+        merge_commit: api.mergeCommit,
+        merge_bases: { api: api.mergeBase, web: webBase },
+        merge_commits: { api: api.mergeCommit, web: webCommit },
+      },
+    });
+
+    const [apiDiff, webDiff, docsDiff] = (await getUiRunDiff(root, "multi")).diffs;
+    expectFeaturePatch(apiDiff!.diff);
+    expect(webDiff?.diff).toContain("+content of main-only.txt");
+    expect(webDiff?.diff).not.toContain("feature.txt");
+    expect(docsDiff).toMatchObject({ available: false, diff: "" });
+  });
+
+  test("rejects non-hex SHAs before invoking git", async () => {
+    // Not a git repository: any git invocation would report a git failure instead.
+    const notRepo = tempDir();
+    const valid = "0123456789abcdef";
+    const injected = join(notRepo, "injected");
+    for (const state of [
+      { merge_commit: `--output=${injected}` },
+      { merge_commit: "HEAD" },
+      { merge_commit: "abc123" },
+      { merge_commit: valid, merge_base: `--output=${injected}` },
+      { merge_commit: valid, merge_base: "main" },
+    ]) {
+      expect(await diffOfRun(notRepo, state)).toMatchObject({
+        available: false,
+        diff: "",
+        reason: "Recorded merge commit SHA is invalid",
+      });
+    }
+    expect(existsSync(injected)).toBe(false);
+  });
+
+  test("reports unreachable commits and legacy merged runs as unavailable", async () => {
+    const repo = await initRepo();
+    const missing = "0123456789abcdef0123456789abcdef01234567";
+
+    const unreachable = await diffOfRun(repo, { merge_commit: missing });
+    expect(unreachable).toMatchObject({ available: false, diff: "" });
+    expect(unreachable.reason).toContain("git diff failed");
+
+    // `feat/x` still exists, but a merged run must not fall back to the live branches.
+    expect(await diffOfRun(repo, {})).toMatchObject({
+      available: false,
+      diff: "",
+      reason: "No merge commit recorded for this repo",
+    });
   });
 });

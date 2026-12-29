@@ -854,6 +854,7 @@ describe("mergeFeatureBranch", () => {
     expect(await branchExists(repoRoot, featureBranch)).toBe(false);
     expect(await getCurrentBranch(repoRoot)).toBe("main");
     expect(await getHeadSha(repoRoot)).toBe(result.mergeCommit);
+    expect(result.mergeBase).toBe(baseBefore);
     expect(result.mergeCommit).not.toBe(baseBefore);
     expect(result.mergeCommit).not.toBe(featureSha);
 
@@ -893,6 +894,7 @@ describe("mergeFeatureBranch", () => {
     expect(result.branchDeleted).toBe(true);
     expect(await branchExists(repoRoot, featureBranch)).toBe(false);
     expect(await getHeadSha(repoRoot)).toBe(result.mergeCommit);
+    expect(result.mergeBase).toBe(baseBefore);
     expect(result.mergeCommit).not.toBe(baseBefore);
     expect(result.mergeCommit).not.toBe(featureSha);
 

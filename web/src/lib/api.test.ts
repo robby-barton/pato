@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   ApiError,
+  abortRun,
+  approveRun,
+  extractApiErrorMessage,
   fetchHealth,
   fetchRunDetail,
   fetchRunDiff,
   fetchRunLogs,
   fetchRuns,
   fetchTaskLogs,
+  mergeRun,
+  pruneRuns,
+  syncRunAction,
 } from "./api.ts";
 import { formatBytes, formatRelativeTime, formatStatusLabel, formatTimestamp } from "./format.ts";
 
@@ -103,6 +109,103 @@ describe("api", () => {
       const error = await fetchRuns().catch((err: unknown) => err);
       expect(error).toBeInstanceOf(ApiError);
       expect(error).toMatchObject({ status: 502, message: "Request failed with status 502" });
+    }
+  });
+});
+
+describe("api mutations", () => {
+  const sent = () =>
+    calls.map(({ url, init }) => ({
+      url,
+      method: init?.method,
+      contentType: new Headers(init?.headers).get("Content-Type"),
+      body: JSON.parse(String(init?.body)) as unknown,
+    }));
+  const post = (url: string, body: unknown) => ({
+    url,
+    method: "POST",
+    contentType: "application/json",
+    body,
+  });
+
+  test("POSTs JSON to each endpoint with encoded IDs, options, and the signal", async () => {
+    stubFetch(() => Response.json({ ok: true }));
+    const { signal } = new AbortController();
+    const sync = {
+      strategy: "merge",
+      repo: "web",
+      resolve: false,
+      runGates: true,
+      dryRun: false,
+    } as const;
+    const prune = { dryRun: true, includeFailed: false, olderThan: "7d", keep: 3 };
+
+    expect(await approveRun("a/1", signal)).toMatchObject({ ok: true });
+    await syncRunAction("s?2", sync, signal);
+    await mergeRun("m#3", { squash: true, resolve: false }, signal);
+    await abortRun("x y", signal);
+    await pruneRuns(prune, signal);
+
+    expect(sent()).toEqual([
+      post("/api/runs/a%2F1/approve", {}),
+      post("/api/runs/s%3F2/sync", sync),
+      post("/api/runs/m%233/merge", { squash: true, resolve: false }),
+      post("/api/runs/x%20y/abort", {}),
+      post("/api/runs/prune", prune),
+    ]);
+    for (const { init } of calls) expect(init?.signal).toBe(signal);
+  });
+
+  test("sends an empty JSON object when options are omitted", async () => {
+    stubFetch(() => Response.json({ ok: true }));
+
+    await syncRunAction("run-1");
+    await mergeRun("run-1");
+    await pruneRuns();
+
+    expect(sent()).toEqual([
+      post("/api/runs/run-1/sync", {}),
+      post("/api/runs/run-1/merge", {}),
+      post("/api/runs/prune", {}),
+    ]);
+  });
+
+  test("every mutation throws ApiError with the exact server message", async () => {
+    const message =
+      'Cannot merge run "r": working tree at /tmp/repo is not clean; commit or stash local changes first';
+    stubFetch(() => Response.json({ error: message }, { status: 409 }));
+
+    for (const mutate of [
+      () => approveRun("r"),
+      () => syncRunAction("r"),
+      () => mergeRun("r"),
+      () => abortRun("r"),
+      () => pruneRuns(),
+    ]) {
+      const error = await mutate().catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status: 409, message });
+    }
+  });
+
+  test("falls back to the status for non-JSON or blank error bodies", async () => {
+    for (const respond of [
+      () => new Response("Unsupported media type", { status: 415 }),
+      () => new Response(null, { status: 415 }),
+      () => Response.json({ error: "" }, { status: 415 }),
+      () => Response.json({ error: "   " }, { status: 415 }),
+    ]) {
+      stubFetch(respond);
+      const error = await mergeRun("r").catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status: 415, message: "Request failed with status 415" });
+    }
+  });
+
+  test("extractApiErrorMessage accepts only a non-empty string error", () => {
+    expect(extractApiErrorMessage(409, { error: "Run is locked" })).toBe("Run is locked");
+    for (const body of [null, undefined, "boom", {}, { error: 7 }, { error: "" }]) {
+      expect(extractApiErrorMessage(500, body)).toBe("Request failed with status 500");
     }
   });
 });

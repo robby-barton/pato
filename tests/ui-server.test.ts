@@ -260,15 +260,24 @@ describe("API routes", () => {
     expect(await rawStatus(handle, path)).toBe(400);
   });
 
-  test("rejects non-GET requests with 405", async () => {
+  test("allows POST only on mutation routes and rejects other methods with 405", async () => {
     for (const method of ["POST", "PUT", "DELETE", "HEAD"]) {
       const res = await get(handle, "/api/runs", { method });
       expect({ method, status: res.status }).toEqual({ method, status: 405 });
-      expect(res.headers.get("allow")).toBe("GET");
+      expect(res.headers.get("allow")).toBe(method === "POST" ? "GET" : "GET, POST");
     }
+    const prune = await get(handle, "/api/runs/prune");
+    expect(prune.status).toBe(405);
+    expect(prune.headers.get("allow")).toBe("POST");
+
     expect(await getJson(handle, "/api/nope", { method: "POST" })).toEqual({
-      status: 405,
-      body: { error: "Method not allowed" },
+      status: 415,
+      body: { error: "Content-Type must be application/json" },
+    });
+    const json = { method: "POST", headers: { "Content-Type": "application/json" } };
+    expect(await getJson(handle, "/api/nope", json)).toEqual({
+      status: 404,
+      body: { error: "Not found" },
     });
   });
 });
