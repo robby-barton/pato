@@ -221,6 +221,11 @@ export interface PlanRunRequest {
   repo?: string;
   base?: string;
   thinking?: ThinkingLevel;
+  autoApprove?: boolean;
+}
+
+export interface UiConfigResponse {
+  auto_approve: boolean;
 }
 
 export interface PlanRunResponse {

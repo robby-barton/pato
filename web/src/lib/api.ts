@@ -20,6 +20,7 @@ import type {
   SyncRunRequest,
   SyncRunResponse,
   TaskLogsResponse,
+  UiConfigResponse,
   UiRunDetail,
 } from "./types.ts";
 
@@ -74,6 +75,10 @@ function runPath(runId: string): string {
 
 export function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   return requestJson("/api/health", signal);
+}
+
+export function fetchUiConfig(signal?: AbortSignal): Promise<UiConfigResponse> {
+  return requestJson("/api/config", signal);
 }
 
 export function fetchRuns(signal?: AbortSignal): Promise<RunsListResponse> {

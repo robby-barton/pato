@@ -211,6 +211,20 @@ describe("actions-utils", () => {
     ).toStrictEqual({ prompt: "Add search", base: "develop", thinking: "off" });
   });
 
+  test("buildPlanRequest omits an undefined autoApprove and keeps explicit values", () => {
+    const input = { prompt: "Add search", repo: "", base: "", thinking: "" } as const;
+
+    expect(buildPlanRequest({ ...input, autoApprove: undefined })).toStrictEqual({
+      prompt: "Add search",
+    });
+    for (const autoApprove of [true, false]) {
+      expect(buildPlanRequest({ ...input, autoApprove })).toStrictEqual({
+        prompt: "Add search",
+        autoApprove,
+      });
+    }
+  });
+
   test("extractRecentRepoPaths returns unique paths in run order", () => {
     expect(
       extractRecentRepoPaths([
