@@ -46,7 +46,7 @@ export function AppHeaderBrand({ onNavigate }: { onNavigate?: () => void }) {
     >
       <pre
         aria-hidden="true"
-        className="shrink-0 select-none whitespace-pre font-mono text-[8px] leading-none text-muted-foreground transition-colors group-hover:text-foreground"
+        className="shrink-0 select-none whitespace-pre text-left font-mono text-[9px] leading-[1.15] text-muted-foreground transition-colors group-hover:text-foreground"
       >
         {PATO_DUCK_ASCII}
       </pre>
