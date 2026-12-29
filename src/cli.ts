@@ -1558,9 +1558,10 @@ function getTouchedRepoEntries(
 async function ensureRunFeatureBranches(
   tasksFile: Pick<TasksFile, "tasks">,
   repos: ReposMap,
+  log?: (message: string) => void,
 ): Promise<void> {
   for (const [, repo] of getTouchedRepoEntries(tasksFile, repos)) {
-    await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch);
+    await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch, { log });
   }
 }
 
@@ -2031,7 +2032,7 @@ async function prepareApproval(options: RunActionOptions) {
   }
 
   // Ensure feature branch exists from base_branch in every touched repo
-  await ensureRunFeatureBranches(validatedTasksFile, repos);
+  await ensureRunFeatureBranches(validatedTasksFile, repos, (msg) => options.log?.(`${msg}\n`));
 
   return {
     runsRoot,
@@ -2096,12 +2097,11 @@ async function handleApprove(
     throw new Error("Usage: pato approve <run-id> [--foreground]");
   }
 
-  const options = { ...deps, runId: rawRunId };
+  const options = { ...deps, runId: rawRunId, log: deps.stdout };
   if (flags.get("--foreground") === true) {
     const result = await executeApproveRun({
       ...options,
       cliOverrides,
-      log: deps.stdout,
       warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
     });
     deps.stdout(`Run "${result.runId}" finished with status: ${result.status}\n`);
@@ -2864,7 +2864,7 @@ async function handleResume(
     }
   }
 
-  await ensureRunFeatureBranches(tasksFile, repos);
+  await ensureRunFeatureBranches(tasksFile, repos, (msg) => deps.stdout(`${msg}\n`));
 
   const repoRootPatch = isMultiRepo ? {} : { repo_root: primaryRepoRoot };
   const foreground = flags.get("--foreground") === true;
@@ -3011,7 +3011,7 @@ async function handleRetry(
     state.repo_root = primaryRepoRoot;
   }
 
-  await ensureRunFeatureBranches(tasksFile, repos);
+  await ensureRunFeatureBranches(tasksFile, repos, (msg) => deps.stdout(`${msg}\n`));
 
   const preservedWorktree =
     existingTaskState.worktree !== null &&
@@ -4892,7 +4892,7 @@ async function handleDaemon(
       unknown
     >;
     const tasksFile = TasksFileSchema.parse(rawTasksJson);
-    const { repos, isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
+    const { isMultiRepo, primaryRepoRoot } = await resolveRunRepos(
       runId,
       state,
       tasksFile,
@@ -4916,7 +4916,6 @@ async function handleDaemon(
       state.repo_root = primaryRepoRoot;
       writeStateAtomic(paths.statePath, state);
     }
-    await ensureRunFeatureBranches(tasksFile, repos);
     const config = loadRunConfig({
       repoRoot: primaryRepoRoot,
       runDir: paths.runDir,

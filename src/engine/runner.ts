@@ -633,7 +633,7 @@ export async function runOrchestrator(
       if (!repo) {
         continue;
       }
-      await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch);
+      await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch, { log });
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -768,6 +768,8 @@ export async function runOrchestrator(
           featureBranch: taskRepo.feature_branch,
           worktreeSetup: taskConfig.worktree_setup,
           force: true,
+          // Synced once above; parallel tasks must not contend on `git fetch`.
+          syncRemote: false,
         });
         updateTaskState(task.id, { worktree: worktree.path });
       } catch (err) {
