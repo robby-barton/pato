@@ -14,7 +14,7 @@ import { parseCliArgs } from "../src/cli.ts";
 
 const COMMANDS_BY_GROUP = {
   "Planning & Execution": ["plan", "replan", "approve", "resume", "retry"],
-  Inspection: ["status", "list", "show", "logs"],
+  Inspection: ["status", "list", "show", "logs", "ui"],
   Integration: ["merge", "sync", "pr"],
   Maintenance: ["abort", "prune"],
 };
@@ -40,6 +40,7 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
     "-f, --follow",
     "-n, --tail",
   ],
+  ui: ["--port", "--host"],
   merge: ["--squash", "--resolve", "--message", "--keep-branch"],
   sync: ["--strategy", "--repo", "--no-resolve", "--no-gates", "-n, --dry-run", "--json"],
   pr: ["--draft", "--title", "--remote", "--dry-run"],
@@ -134,6 +135,8 @@ describe("help registry", () => {
       entryFor(command).options.find((option) => option.flag === flag)?.default;
     expect(defaultOf("sync", "--strategy")).toBe("rebase");
     expect(defaultOf("pr", "--remote")).toBe("origin");
+    expect(defaultOf("ui", "--port")).toBe("4242");
+    expect(defaultOf("ui", "--host")).toBe("127.0.0.1");
   });
 });
 

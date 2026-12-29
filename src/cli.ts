@@ -116,6 +116,7 @@ import {
   TasksFileSchema,
   ThinkingLevelSchema,
 } from "./schemas.ts";
+import { startUiServer } from "./ui/server.ts";
 
 export const STALE_ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
@@ -160,7 +161,7 @@ export interface CliDependencies {
   isTTY?: boolean;
   /** Environment used for `NO_COLOR` detection (defaults to `process.env`). */
   env?: NodeJS.ProcessEnv;
-  /** Aborts `pato logs --follow`. When omitted, SIGINT/SIGTERM stop the follow instead. */
+  /** Aborts `pato logs --follow` and `pato ui`. When omitted, SIGINT/SIGTERM stop them instead. */
   signal?: AbortSignal;
   /** Poll interval for `pato logs --follow` (tests lower it to keep runs fast). */
   followPollIntervalMs?: number;
@@ -198,6 +199,8 @@ const VALUE_FLAGS = new Set([
   "--older-than",
   "--keep",
   "--strategy",
+  "--port",
+  "--host",
 ]);
 
 export const REPEATABLE_VALUE_FLAGS = new Set(["--repo"]);
@@ -2559,6 +2562,51 @@ async function handleLogs(
   return exitCode;
 }
 
+/** `pato ui`: serves the read-only web UI and API until SIGINT/SIGTERM. */
+async function handleUi(
+  args: string[],
+  flags: Map<string, string | boolean>,
+  deps: Required<Pick<CliDependencies, "stdout">> &
+    Pick<CliDependencies, "globalConfigPath" | "runsDir" | "signal">,
+): Promise<number> {
+  if (args.length > 0) {
+    throw new Error(`Unexpected argument "${args[0]}". Usage: pato ui [options]`);
+  }
+  const portFlag = String(flags.get("--port") ?? "4242");
+  const port = Number(portFlag);
+  if (!/^[0-9]+$/.test(portFlag) || port < 1 || port > 65535) {
+    throw new Error(`--port must be an integer between 1 and 65535, got "${portFlag}"`);
+  }
+  const host = String(flags.get("--host") ?? "127.0.0.1");
+  if (host.trim().length === 0) {
+    throw new Error("--host must be a non-empty address");
+  }
+
+  const ownController = deps.signal === undefined ? new AbortController() : undefined;
+  const onShutdownSignal = (): void => ownController?.abort();
+  if (ownController !== undefined) {
+    process.once("SIGINT", onShutdownSignal);
+    process.once("SIGTERM", onShutdownSignal);
+  }
+  try {
+    const handle = startUiServer({
+      port,
+      host,
+      runsDir: deps.runsDir,
+      globalConfigPath: deps.globalConfigPath,
+      signal: deps.signal ?? ownController?.signal,
+    });
+    deps.stdout(`Pato UI server listening at ${handle.url}\n`);
+    await handle.closed;
+  } finally {
+    if (ownController !== undefined) {
+      process.removeListener("SIGINT", onShutdownSignal);
+      process.removeListener("SIGTERM", onShutdownSignal);
+    }
+  }
+  return 0;
+}
+
 async function handleResume(
   args: string[],
   flags: Map<string, string | boolean>,
@@ -4566,6 +4614,8 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
         return handleShow(restArgs, deps);
       case "logs":
         return await handleLogs(restArgs, parsed.flags, deps);
+      case "ui":
+        return await handleUi(restArgs, parsed.flags, deps);
       case "resume":
         return await handleResume(restArgs, parsed.flags, parsed.cliOverrides, deps);
       case "retry":

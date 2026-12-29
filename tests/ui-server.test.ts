@@ -1,0 +1,386 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runGit } from "../src/engine/git.ts";
+import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
+import { type StartUiServerOptions, startUiServer, type UiServerHandle } from "../src/ui/server.ts";
+
+const RUN_ID = "20260301-000000-modern-run";
+const LEGACY_ID = "20260101-000000-legacy-run";
+
+const tempDirs: string[] = [];
+const handles: UiServerHandle[] = [];
+
+afterEach(() => {
+  for (const handle of handles.splice(0)) handle.stop();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pato-ui-server-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function start(options: StartUiServerOptions): UiServerHandle {
+  const handle = startUiServer({ port: 0, host: "127.0.0.1", ...options });
+  handles.push(handle);
+  return handle;
+}
+
+async function get(handle: UiServerHandle, path: string, init?: RequestInit) {
+  const res = await fetch(`${handle.url}${path}`, init);
+  return { status: res.status, headers: res.headers, text: await res.text() };
+}
+
+async function getJson(handle: UiServerHandle, path: string, init?: RequestInit) {
+  const res = await get(handle, path, init);
+  return { status: res.status, body: JSON.parse(res.text) };
+}
+
+/** Status of a request sent verbatim: `fetch` resolves `..` and `%2e%2e` before sending. */
+function rawStatus(handle: UiServerHandle, path: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let response = "";
+    const socket = connect(handle.port, handle.host, () => {
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+    });
+    socket.on("data", (chunk) => {
+      response += chunk;
+    });
+    socket.on("error", reject);
+    socket.on("close", () => resolve(Number(response.split(" ")[1])));
+  });
+}
+
+async function git(repo: string, ...args: string[]): Promise<void> {
+  expect((await runGit(args, repo)).exitCode).toBe(0);
+}
+
+/** Repo whose `branch` adds `<name>.txt` on top of `main`. */
+async function initRepo(branch: string, name: string): Promise<string> {
+  const repo = tempDir();
+  await git(repo, "init", "-b", "main");
+  await git(repo, "config", "user.name", "Pato Test");
+  await git(repo, "config", "user.email", "pato@example.com");
+  const commit = async (file: string) => {
+    writeFileSync(join(repo, file), `content of ${file}\n`);
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-m", file);
+  };
+  await commit("README.md");
+  await git(repo, "checkout", "-b", branch);
+  await commit(`${name}.txt`);
+  await git(repo, "checkout", "main");
+  return repo;
+}
+
+function writeRun(
+  runsRoot: string,
+  runId: string,
+  state: Partial<StateFileInput>,
+  tasksFile: Record<string, unknown>,
+  logs: Record<string, string> = {},
+): void {
+  const runDir = join(runsRoot, runId);
+  mkdirSync(join(runDir, "logs"), { recursive: true });
+  const parsed = StateFileSchema.parse({
+    run_id: runId,
+    status: "awaiting_approval",
+    pid: null,
+    tasks: {},
+    ...state,
+  });
+  writeFileSync(join(runDir, "state.json"), JSON.stringify(parsed));
+  writeFileSync(join(runDir, "tasks.json"), JSON.stringify({ run_id: runId, ...tasksFile }));
+  writeFileSync(join(runDir, "spec.md"), `# Goal of ${runId}\n`);
+  for (const [filename, content] of Object.entries(logs)) {
+    writeFileSync(join(runDir, "logs", filename), content);
+  }
+}
+
+describe("API routes", () => {
+  let handle: UiServerHandle;
+
+  beforeEach(async () => {
+    const runsDir = tempDir();
+    const apiRepo = await initRepo("feat/api", "endpoint");
+    const webRepo = await initRepo("feat/web", "widget");
+    writeRun(
+      runsDir,
+      RUN_ID,
+      {
+        started_at: "2026-03-01T00:00:00.000Z",
+        updated_at: "2026-03-02T00:00:00.000Z",
+        repos: {
+          api: { path: apiRepo, base_branch: "main", feature_branch: "feat/api" },
+          web: { path: webRepo, base_branch: "main", feature_branch: "feat/web" },
+        },
+      },
+      {
+        base_branch: "main",
+        feature_branch: "feat/api",
+        tasks: [
+          {
+            id: "t1",
+            title: "One",
+            instructions: "Do one",
+            approach_and_constraints: ["Keep it small"],
+          },
+          { id: "t2", title: "Two", instructions: "Do two", depends_on: ["t1"] },
+        ],
+      },
+      {
+        "t1.builder.1.jsonl": `${JSON.stringify({ type: "session" })}\n`,
+        "t1.builder.2.jsonl": "",
+        "t1.reviewer.2.jsonl": "",
+        "t2.builder.1.jsonl": "",
+      },
+    );
+    writeRun(
+      runsDir,
+      LEGACY_ID,
+      {
+        started_at: "2026-01-01T00:00:00.000Z",
+        updated_at: "2026-01-02T00:00:00.000Z",
+        repo_root: apiRepo,
+      },
+      {
+        base_branch: "main",
+        feature_branch: "feat/api",
+        tasks: [{ id: "t1", title: "Old", instructions: "Do old" }],
+      },
+    );
+    handle = start({ runsDir });
+  });
+
+  test("reports health and lists runs newest-first", async () => {
+    expect(await getJson(handle, "/api/health")).toEqual({ status: 200, body: { ok: true } });
+
+    const { status, body } = await getJson(handle, "/api/runs");
+    expect(status).toBe(200);
+    expect(body.runs.map((run: { id: string }) => run.id)).toEqual([RUN_ID, LEGACY_ID]);
+    expect(body.runs[0]).toMatchObject({ goal: `Goal of ${RUN_ID}`, wave_count: 2 });
+  });
+
+  test("returns run detail, including legacy runs without approach_and_constraints", async () => {
+    const modern = await getJson(handle, `/api/runs/${RUN_ID}`);
+    expect(modern.status).toBe(200);
+    expect(modern.body.id).toBe(RUN_ID);
+    expect(modern.body.tasks_file.tasks[0].approach_and_constraints).toEqual(["Keep it small"]);
+
+    const legacy = await getJson(handle, `/api/runs/${LEGACY_ID}`);
+    expect(legacy.status).toBe(200);
+    expect(legacy.body.goal).toBe(`Goal of ${LEGACY_ID}`);
+    expect(legacy.body.tasks_file.tasks[0].title).toBe("Old");
+    expect(legacy.body.tasks_file.tasks[0]).not.toHaveProperty("approach_and_constraints");
+  });
+
+  test("lists run logs and filters task logs by role and attempt", async () => {
+    const list = await getJson(handle, `/api/runs/${RUN_ID}/logs`);
+    expect(list.status).toBe(200);
+    expect(list.body.logs).toHaveLength(4);
+
+    const names = async (query: string) => {
+      const { status, body } = await getJson(handle, `/api/runs/${RUN_ID}/logs/t1${query}`);
+      expect(status).toBe(200);
+      return body.logs.map((log: { filename: string }) => log.filename);
+    };
+    expect(await names("")).toEqual([
+      "t1.builder.1.jsonl",
+      "t1.builder.2.jsonl",
+      "t1.reviewer.2.jsonl",
+    ]);
+    expect(await names("?role=builder")).toEqual(["t1.builder.1.jsonl", "t1.builder.2.jsonl"]);
+    expect(await names("?attempt=2")).toEqual(["t1.builder.2.jsonl", "t1.reviewer.2.jsonl"]);
+    expect(await names("?role=reviewer&attempt=2")).toEqual(["t1.reviewer.2.jsonl"]);
+
+    const parsed = await getJson(handle, `/api/runs/${RUN_ID}/logs/t1?role=builder&attempt=1`);
+    expect(parsed.body.logs[0].entries[0]).toMatchObject({ index: 0, type: "session" });
+  });
+
+  test("returns diffs for every repo, or only the ?repo= one", async () => {
+    const all = await getJson(handle, `/api/runs/${RUN_ID}/diff`);
+    expect(all.status).toBe(200);
+    expect(all.body.diffs.map((d: { repo: string }) => d.repo)).toEqual(["api", "web"]);
+    expect(all.body.diffs[0].diff).toContain("+content of endpoint.txt");
+    expect(all.body.diffs[1].diff).toContain("+content of widget.txt");
+
+    const web = await getJson(handle, `/api/runs/${RUN_ID}/diff?repo=web`);
+    expect(web.status).toBe(200);
+    expect(web.body.diffs).toHaveLength(1);
+    expect(web.body.diffs[0]).toMatchObject({ repo: "web", available: true });
+  });
+
+  test("returns 404 JSON for unknown runs, tasks, repos, and routes", async () => {
+    for (const path of [
+      "/api",
+      "/api/nope",
+      "/api/health/extra",
+      "/api/runs/no-such-run",
+      "/api/runs/no-such-run/logs",
+      "/api/runs/no-such-run/diff",
+      `/api/runs/${RUN_ID}/nope`,
+      `/api/runs/${RUN_ID}/logs/t99`,
+      `/api/runs/${RUN_ID}/logs/t1/extra`,
+      `/api/runs/${RUN_ID}/diff/extra`,
+      `/api/runs/${RUN_ID}/diff?repo=nope`,
+    ]) {
+      const { status, body } = await getJson(handle, path);
+      expect({ path, status }).toEqual({ path, status: 404 });
+      expect(body.error).toBeString();
+    }
+  });
+
+  test("returns 400 for invalid filters and repo names", async () => {
+    for (const path of [
+      `/api/runs/${RUN_ID}/logs/t1?attempt=0`,
+      `/api/runs/${RUN_ID}/logs/t1?role=nope`,
+      `/api/runs/${RUN_ID}/diff?repo=..%2Fx`,
+      "/api/runs/%zz",
+    ]) {
+      expect({ path, status: (await get(handle, path)).status }).toEqual({ path, status: 400 });
+    }
+  });
+
+  test.each([
+    "/api/%2e%2e/health",
+    "/api/runs/%2E%2E",
+    "/api/runs/.%2e/logs",
+    "/api/runs/../health",
+    `/api/runs/${RUN_ID}/logs/%2e%2e`,
+    "/api/runs/a%2fb",
+    "/api/runs/a%5cb",
+    "/api/runs/a\\b",
+    "/api/runs/a%00",
+    "/%2e%2e/api/health",
+  ])("rejects traversal path %s with 400", async (path) => {
+    expect(await rawStatus(handle, path)).toBe(400);
+  });
+
+  test("rejects non-GET requests with 405", async () => {
+    for (const method of ["POST", "PUT", "DELETE", "HEAD"]) {
+      const res = await get(handle, "/api/runs", { method });
+      expect({ method, status: res.status }).toEqual({ method, status: 405 });
+      expect(res.headers.get("allow")).toBe("GET");
+    }
+    expect(await getJson(handle, "/api/nope", { method: "POST" })).toEqual({
+      status: 405,
+      body: { error: "Method not allowed" },
+    });
+  });
+});
+
+test("maps unexpected errors to a generic 500", async () => {
+  const notADirectory = join(tempDir(), "file");
+  writeFileSync(notADirectory, "x");
+
+  expect(await getJson(start({ runsDir: notADirectory }), "/api/runs")).toEqual({
+    status: 500,
+    body: { error: "Internal server error" },
+  });
+});
+
+describe("static assets", () => {
+  test.each(["missing", "without index.html"])(
+    "serves a placeholder when staticDir is %s",
+    async (kind) => {
+      const dir = tempDir();
+      const staticDir = kind === "missing" ? join(dir, "nope") : dir;
+      const handle = start({ runsDir: tempDir(), staticDir });
+
+      const res = await get(handle, "/");
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(res.text).toContain("has not been built yet");
+      expect(res.text).toContain("/api/health");
+      expect(res.text).toContain("/api/runs");
+      expect(await rawStatus(handle, "/%2e%2e/secret")).toBe(400);
+    },
+  );
+
+  test("serves files confined to staticDir", async () => {
+    const parent = tempDir();
+    const staticDir = join(parent, "ui");
+    mkdirSync(join(staticDir, "assets"), { recursive: true });
+    writeFileSync(join(staticDir, "index.html"), "<h1>built</h1>");
+    writeFileSync(join(staticDir, "assets", "app name.js"), "console.log(1);");
+    writeFileSync(join(parent, "secret.txt"), "top secret");
+    symlinkSync(join(parent, "secret.txt"), join(staticDir, "leak.txt"));
+    symlinkSync(parent, join(staticDir, "outside"));
+    const handle = start({ runsDir: tempDir(), staticDir });
+
+    const index = await get(handle, "/");
+    expect(index).toMatchObject({ status: 200, text: "<h1>built</h1>" });
+    expect(index.headers.get("content-type")).toContain("text/html");
+    const script = await get(handle, "/assets/app%20name.js");
+    expect(script).toMatchObject({ status: 200, text: "console.log(1);" });
+    expect(script.headers.get("content-type")).toContain("javascript");
+    expect(await get(handle, "/index.html", { method: "HEAD" })).toMatchObject({
+      status: 200,
+      text: "",
+    });
+
+    for (const path of ["/nope.js", "/assets", "/assets/nope/deeper.js"]) {
+      expect({ path, status: (await get(handle, path)).status }).toEqual({ path, status: 404 });
+    }
+    for (const path of ["/leak.txt", "/outside/secret.txt"]) {
+      const res = await get(handle, path);
+      expect({ path, status: res.status }).toEqual({ path, status: 403 });
+      expect(res.text).not.toContain("top secret");
+    }
+    // A leading `//` must not turn the rest into an absolute filesystem path.
+    expect(await rawStatus(handle, `/${join(parent, "secret.txt")}`)).toBe(403);
+    for (const path of [
+      "/%2e%2e/secret.txt",
+      "/assets/../../secret.txt",
+      "/..%2fsecret.txt",
+      "/assets%5c..%5csecret.txt",
+      "/index.html%00",
+      "/%zz",
+    ]) {
+      expect({ path, status: await rawStatus(handle, path) }).toEqual({ path, status: 400 });
+    }
+
+    const post = await get(handle, "/", { method: "POST" });
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBe("GET, HEAD");
+  });
+});
+
+describe("lifecycle", () => {
+  test("reports the bound address and stops idempotently", async () => {
+    const handle = start({ runsDir: tempDir() });
+    expect(handle.port).toBeGreaterThan(0);
+    expect(handle.url).toBe(`http://127.0.0.1:${handle.port}`);
+
+    handle.stop();
+    handle.stop();
+    await handle.closed;
+    await expect(fetch(`${handle.url}/api/health`)).rejects.toThrow();
+  });
+
+  test("brackets IPv6 hosts in the URL", async () => {
+    const handle = start({ runsDir: tempDir(), host: "::1" });
+    expect(handle.url).toBe(`http://[::1]:${handle.port}`);
+    expect((await get(handle, "/api/health")).status).toBe(200);
+  });
+
+  test("stops when the signal aborts", async () => {
+    const controller = new AbortController();
+    const handle = start({ runsDir: tempDir(), signal: controller.signal });
+    expect((await get(handle, "/api/health")).status).toBe(200);
+
+    controller.abort();
+    await handle.closed;
+    await expect(fetch(`${handle.url}/api/health`)).rejects.toThrow();
+  });
+
+  test("stops immediately when the signal is already aborted", async () => {
+    const handle = start({ runsDir: tempDir(), signal: AbortSignal.abort() });
+    await handle.closed;
+    await expect(fetch(`${handle.url}/api/health`)).rejects.toThrow();
+  });
+});

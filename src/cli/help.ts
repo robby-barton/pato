@@ -191,6 +191,20 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     examples: ["pato logs -f", "pato logs 7ee25a7 -r builder -t t2", "pato logs --daemon -n 50"],
   },
   {
+    name: "ui",
+    group: "Inspection",
+    summary: "Start the local read-only web UI and API server",
+    usage: "pato ui [options]",
+    description:
+      "Serve a read-only HTTP API (runs, logs, diffs) and the web UI, if built, until\n" +
+      "interrupted with Ctrl-C. There is no authentication or TLS.",
+    options: [
+      { flag: "--port", args: "<number>", description: "Port to listen on", default: "4242" },
+      { flag: "--host", args: "<addr>", description: "Address to bind to", default: "127.0.0.1" },
+    ],
+    examples: ["pato ui", "pato ui --port 8080", "pato ui --host 0.0.0.0 --port 4242"],
+  },
+  {
     name: "merge",
     group: "Integration",
     summary: "Merge a completed run into its base branch",
