@@ -370,6 +370,36 @@ export interface MergeRunPrResponse {
   warnings: string[];
 }
 
+export type PrCheckBucket = "pass" | "fail" | "pending" | "skipping" | "cancel" | "unknown";
+
+export interface PrRequiredCheck {
+  name: string;
+  state: string;
+  bucket: PrCheckBucket;
+}
+
+export type PrChecksStatus = "passed" | "pending" | "failing" | "merged" | "closed" | "unavailable";
+
+export interface RepoPrChecksResult {
+  alias: string;
+  /** Null when no PR could be read. */
+  pr: { url: string; number: number } | null;
+  mergeable: boolean;
+  status: PrChecksStatus;
+  checks: PrRequiredCheck[];
+  pending_checks: PrRequiredCheck[];
+  failing_checks: PrRequiredCheck[];
+  reason: string | null;
+}
+
+export interface RunPrChecksResponse {
+  run_id: string;
+  mergeable: boolean;
+  status: PrChecksStatus;
+  reason: string | null;
+  repos: RepoPrChecksResult[];
+}
+
 export interface AbortRunResponse {
   ok: true;
   run_id: string;

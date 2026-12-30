@@ -10,10 +10,22 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { resolveRunPr } from "@/lib/actions-utils";
-import { fetchRunDetail, fetchRunLogs } from "@/lib/api";
+import {
+  getAvailableRunActions,
+  getErrorMessage,
+  getPrMergeAvailability,
+  type PrMergeAvailability,
+  resolveRunPr,
+} from "@/lib/actions-utils";
+import { fetchRunDetail, fetchRunLogs, fetchRunPrChecks } from "@/lib/api";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
-import type { E2eGatesState, ReposMap, UiLogSummary, UiRunDetail } from "@/lib/types";
+import type {
+  E2eGatesState,
+  ReposMap,
+  RunPrChecksResponse,
+  UiLogSummary,
+  UiRunDetail,
+} from "@/lib/types";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 import { buildWaveColumns, extractPlannerModel, extractTaskModels } from "@/lib/waves-utils";
 
@@ -26,16 +38,57 @@ function resolveRepos({ state, tasks_file }: UiRunDetail): ReposMap {
   return { default: { path: repo_root, base_branch, feature_branch } };
 }
 
+const CHECKS_BADGE_CLASSES: Record<NonNullable<PrMergeAvailability["badgeTone"]>, string> = {
+  pending: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+  failing: "border-red-500/30 bg-red-500/10 text-red-300",
+  passed: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+  unavailable: "border-slate-500/30 bg-slate-500/10 text-slate-300",
+};
+
+const PR_CHECKS_POLL_MS = 15_000;
+
+/** Fetches a run's PR checks, again every 15s while they are pending. Returns the cleanup. */
+export function watchPrChecks(
+  runId: string,
+  onResult: (result: RunPrChecksResponse) => void,
+): () => void {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const load = async () => {
+    const result = await fetchRunPrChecks(runId, controller.signal).catch(
+      (err: unknown): RunPrChecksResponse => ({
+        run_id: runId,
+        mergeable: false,
+        status: "unavailable",
+        reason: getErrorMessage(err),
+        repos: [],
+      }),
+    );
+    if (controller.signal.aborted) return;
+    onResult(result);
+    if (result.status === "pending") timer = setTimeout(load, PR_CHECKS_POLL_MS);
+  };
+  load();
+  return () => {
+    controller.abort();
+    clearTimeout(timer);
+  };
+}
+
 interface RunHeaderProps {
   detail: UiRunDetail;
   logs: UiLogSummary[];
   onRefresh: () => void;
+  prChecks?: RunPrChecksResponse | null;
+  prChecksLoading?: boolean;
 }
 
-export function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
+export function RunHeader({ detail, logs, onRefresh, prChecks, prChecksLoading }: RunHeaderProps) {
   const { state } = detail;
   const plannerModel = extractPlannerModel(logs);
   const pr = resolveRunPr(detail);
+  const { mergePr } = getAvailableRunActions(detail.display_status, pr);
+  const { badgeLabel, badgeTone, reason } = getPrMergeAvailability(prChecks, prChecksLoading);
   const errors = new Set([state.planning_error, state.error].filter(Boolean));
   const times = [
     ["Started", state.started_at],
@@ -62,12 +115,26 @@ export function RunHeader({ detail, logs, onRefresh }: RunHeaderProps) {
             {formatStatusLabel(state.stage)}
           </Badge>
           {pr && <PrLinkBadge pr={pr} />}
+          {mergePr && badgeLabel && badgeTone && (
+            <Badge
+              variant="outline"
+              className={CHECKS_BADGE_CLASSES[badgeTone]}
+              title={reason ?? undefined}
+            >
+              {badgeLabel}
+            </Badge>
+          )}
           {plannerModel && (
             <Badge variant="outline" className="max-w-full font-mono" title={plannerModel}>
               <span className="truncate">planner: {plannerModel}</span>
             </Badge>
           )}
-          <RunActionBar detail={detail} onActionComplete={onRefresh} />
+          <RunActionBar
+            detail={detail}
+            onActionComplete={onRefresh}
+            prChecks={prChecks}
+            prChecksLoading={prChecksLoading}
+          />
         </div>
         <p>{detail.goal}</p>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -238,6 +305,19 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
     return () => controller.abort();
   }, [runId, refreshKey, liveKey]);
 
+  const pr = data && resolveRunPr(data.detail);
+  const checkedPrUrl =
+    pr && getAvailableRunActions(data.detail.display_status, pr).mergePr ? pr.url : null;
+  // Keyed by PR URL: a re-fetch keeps the last result, but never one for another PR.
+  const [checks, setChecks] = useState<{ url: string; result: RunPrChecksResponse } | null>(null);
+  const prChecks = checks && checks.url === checkedPrUrl ? checks.result : null;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the two keys trigger a re-fetch.
+  useEffect(() => {
+    if (checkedPrUrl === null) return;
+    return watchPrChecks(runId, (result) => setChecks({ url: checkedPrUrl, result }));
+  }, [runId, checkedPrUrl, refreshKey, liveKey]);
+
   return (
     <div className="space-y-4">
       <Button variant="ghost" size="sm" asChild>
@@ -260,7 +340,13 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
       )}
       {data ? (
         <>
-          <RunHeader detail={data.detail} logs={data.logs} onRefresh={onRefresh} />
+          <RunHeader
+            detail={data.detail}
+            logs={data.logs}
+            onRefresh={onRefresh}
+            prChecks={prChecks}
+            prChecksLoading={checkedPrUrl !== null && prChecks === null}
+          />
           <E2eGates gates={data.detail.state.e2e_gates} />
           <Tabs defaultValue="pipeline">
             <TabsList aria-label="Run view">

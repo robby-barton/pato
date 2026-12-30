@@ -9,6 +9,7 @@ import {
   fetchRunDetail,
   fetchRunDiff,
   fetchRunLogs,
+  fetchRunPrChecks,
   fetchRuns,
   fetchTaskLogs,
   fetchUiConfig,
@@ -69,6 +70,33 @@ describe("api", () => {
     expect(calls.map((call) => call.url)).toEqual(["/api/config"]);
     expect(calls[0]?.init?.method).toBeUndefined();
     expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("fetchRunPrChecks GETs the encoded checks endpoint with the signal", async () => {
+    const body = {
+      run_id: "a/1 b",
+      mergeable: false,
+      status: "pending",
+      reason: "wait",
+      repos: [],
+    };
+    stubFetch(() => Response.json(body));
+    const { signal } = new AbortController();
+
+    expect(await fetchRunPrChecks("a/1 b", signal)).toEqual(body as never);
+
+    expect(calls.map((call) => call.url)).toEqual(["/api/runs/a%2F1%20b/pr/checks"]);
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("fetchRunPrChecks throws ApiError on a non-2xx response", async () => {
+    stubFetch(() => Response.json({ error: "Run has no pull request" }, { status: 409 }));
+
+    const error = await fetchRunPrChecks("run-1").catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 409, message: "Run has no pull request" });
   });
 
   test("encodes run and task IDs and appends only the given filters", async () => {

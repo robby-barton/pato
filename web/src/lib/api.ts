@@ -16,6 +16,7 @@ import type {
   PruneRunsResponse,
   RunDiffResponse,
   RunLogsResponse,
+  RunPrChecksResponse,
   RunsListResponse,
   SyncRunRequest,
   SyncRunResponse,
@@ -100,6 +101,13 @@ export function fetchRunDiff(
 
 export function fetchRunLogs(runId: string, signal?: AbortSignal): Promise<RunLogsResponse> {
   return requestJson(`${runPath(runId)}/logs`, signal);
+}
+
+export function fetchRunPrChecks(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<RunPrChecksResponse> {
+  return requestJson(`${runPath(runId)}/pr/checks`, signal);
 }
 
 export function fetchTaskLogs(

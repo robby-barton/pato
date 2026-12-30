@@ -6,6 +6,7 @@ import type {
   PrMergeMethod,
   PrMetadata,
   PruneRunsRequest,
+  RunPrChecksResponse,
   StateFile,
   ThinkingLevel,
   UiDisplayStatus,
@@ -64,6 +65,72 @@ export function resolveRunPr(
   run: Pick<UiRunDetail, "pr" | "prs"> & { state?: Pick<StateFile, "pr" | "prs"> },
 ): PrMetadata | null {
   return run.pr ?? run.state?.pr ?? run.prs?.default ?? run.state?.prs?.default ?? null;
+}
+
+export interface PrMergeAvailability {
+  mergeable: boolean;
+  reason: string | null;
+  badgeLabel: string | null;
+  badgeTone: "pending" | "failing" | "passed" | "unavailable" | null;
+}
+
+/** Fails closed: a PR is mergeable only once the server has reported that it is. */
+export function getPrMergeAvailability(
+  prChecks: RunPrChecksResponse | null | undefined,
+  loading = false,
+): PrMergeAvailability {
+  const blocked = (
+    reason: string,
+    badgeLabel: string | null,
+    badgeTone: PrMergeAvailability["badgeTone"],
+  ): PrMergeAvailability => ({ mergeable: false, reason, badgeLabel, badgeTone });
+
+  if (loading) {
+    return blocked("Checking required PR checks...", "Checking checks...", "pending");
+  }
+  if (!prChecks) {
+    return blocked("Required PR checks have not been verified yet", null, null);
+  }
+  const { status, reason, repos } = prChecks;
+  const counted = (label: string, key: "pending_checks" | "failing_checks") => {
+    const count = repos.flatMap((repo) => repo[key]).length;
+    return count > 0 ? `${label} (${count})` : label;
+  };
+  switch (status) {
+    case "pending":
+      return blocked(
+        reason ?? "Required PR checks have not completed",
+        counted("Checks pending", "pending_checks"),
+        "pending",
+      );
+    case "failing":
+      return blocked(
+        reason ?? "Required PR checks failed",
+        counted("Checks failing", "failing_checks"),
+        "failing",
+      );
+    case "closed":
+      return blocked(reason ?? "Pull request is closed", "PR closed", "unavailable");
+    case "unavailable":
+      return blocked(
+        reason ?? "Required PR checks could not be verified",
+        "Checks unavailable",
+        "unavailable",
+      );
+    case "passed":
+    case "merged": {
+      if (!prChecks.mergeable) {
+        return blocked(reason ?? "Pull request is not mergeable", null, null);
+      }
+      const passed = status === "passed";
+      return {
+        mergeable: true,
+        reason: null,
+        badgeLabel: passed ? "Checks passed" : null,
+        badgeTone: passed ? "passed" : null,
+      };
+    }
+  }
 }
 
 export const PR_MERGE_METHODS: readonly { value: PrMergeMethod; label: string }[] = [

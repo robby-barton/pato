@@ -25,6 +25,7 @@ import {
   buildMergePrRequest,
   getAvailableRunActions,
   getErrorMessage,
+  getPrMergeAvailability,
   PR_MERGE_METHODS,
   resolveRunPr,
 } from "@/lib/actions-utils";
@@ -34,6 +35,7 @@ import type {
   MergeRunPrResponse,
   MergeRunResponse,
   PrMergeMethod,
+  RunPrChecksResponse,
   SyncRunResponse,
   UiRunDetail,
 } from "@/lib/types";
@@ -117,6 +119,7 @@ interface ConfirmDialogProps {
   pending: boolean;
   error: string | null;
   onConfirm: () => void;
+  confirmDisabled?: boolean;
   onOpenAutoFocus?: React.ComponentProps<typeof DialogContent>["onOpenAutoFocus"];
   children?: React.ReactNode;
 }
@@ -146,7 +149,11 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
               Cancel
             </Button>
           </DialogClose>
-          <Button variant={props.confirmVariant} disabled={pending} onClick={props.onConfirm}>
+          <Button
+            variant={props.confirmVariant}
+            disabled={pending || props.confirmDisabled}
+            onClick={props.onConfirm}
+          >
             <ActionIcon pending={pending} icon={props.icon} />
             {props.confirmLabel}
           </Button>
@@ -164,7 +171,10 @@ function focusDialogContent(event: Event) {
 }
 
 interface MergePrDialogProps
-  extends Pick<ConfirmDialogProps, "open" | "onOpenChange" | "pending" | "error" | "onConfirm"> {
+  extends Pick<
+    ConfirmDialogProps,
+    "open" | "onOpenChange" | "pending" | "error" | "onConfirm" | "confirmDisabled"
+  > {
   shortId: string;
   disabled: boolean;
   method: PrMergeMethod;
@@ -185,6 +195,7 @@ export function MergePrDialog(props: MergePrDialogProps) {
       pending={props.pending}
       error={props.error}
       onConfirm={props.onConfirm}
+      confirmDisabled={props.confirmDisabled}
       onOpenAutoFocus={focusDialogContent}
     >
       <label className="block space-y-1">
@@ -215,10 +226,17 @@ export function MergePrDialog(props: MergePrDialogProps) {
 interface RunActionBarProps {
   detail: UiRunDetail;
   onActionComplete: () => void;
+  prChecks?: RunPrChecksResponse | null;
+  prChecksLoading?: boolean;
 }
 
 /** Renders into a wrapping flex row: buttons (own line on phones, else right), then feedback. */
-export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
+export function RunActionBar({
+  detail,
+  onActionComplete,
+  prChecks,
+  prChecksLoading,
+}: RunActionBarProps) {
   const [inFlightAction, setInFlightAction] = useState<RunAction | null>(null);
   const [mergeOpen, setMergeOpen] = useState(false);
   const [abortOpen, setAbortOpen] = useState(false);
@@ -233,6 +251,7 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const actions = getAvailableRunActions(detail.display_status, resolveRunPr(detail));
   const busy = inFlightAction !== null;
+  const mergeAvailability = getPrMergeAvailability(prChecks, prChecksLoading);
   const dialogError = feedback?.variant === "error" ? feedback.message : null;
 
   async function runAction(action: RunAction, submit: () => Promise<Feedback>) {
@@ -317,8 +336,14 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
             Create PR
           </Button>
         )}
+        {/* A disabled button keeps pointer events so that its reason shows on hover. */}
         {actions.mergePr && (
-          <Button disabled={busy} onClick={() => openDialog(setMergePrOpen)}>
+          <Button
+            className="disabled:pointer-events-auto disabled:cursor-not-allowed"
+            disabled={busy || !mergeAvailability.mergeable}
+            title={mergeAvailability.reason ?? undefined}
+            onClick={() => openDialog(setMergePrOpen)}
+          >
             <ActionIcon pending={inFlightAction === "mergePr"} icon={GitMerge} />
             Merge PR
           </Button>
@@ -415,6 +440,7 @@ export function RunActionBar({ detail, onActionComplete }: RunActionBarProps) {
         disabled={busy}
         error={dialogError}
         onConfirm={mergePr}
+        confirmDisabled={!mergeAvailability.mergeable}
         method={method}
         onMethodChange={setMethod}
         deleteBranch={deleteBranch}

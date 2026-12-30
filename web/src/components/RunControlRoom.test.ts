@@ -1,8 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { E2eGatesState, UiLogSummary, UiRunDetail, UiTaskItem } from "../lib/types.ts";
-import { E2eGates, Pipeline, RunHeader } from "./RunControlRoom.tsx";
+import type {
+  E2eGatesState,
+  PrChecksStatus,
+  RunPrChecksResponse,
+  UiLogSummary,
+  UiRunDetail,
+  UiTaskItem,
+} from "../lib/types.ts";
+import { E2eGates, Pipeline, RunHeader, watchPrChecks } from "./RunControlRoom.tsx";
 
 const RUN_ID = "20261229-185609-a-very-long-run-identifier-that-never-wraps";
 const PLANNER_MODEL = "openrouter/vendor/an-extremely-long-planner-model-name";
@@ -145,6 +152,170 @@ describe("RunHeader pull request controls", () => {
     const html = render({ display_status: "merged", state });
     expectPrLink(html, url, "PR #56 Merged");
     expect(buttonLabels(html)).toEqual([]);
+  });
+});
+
+function checksResult(status: PrChecksStatus, reason: string | null = null): RunPrChecksResponse {
+  const mergeable = status === "passed" || status === "merged";
+  return { run_id: RUN_ID, mergeable, status, reason, repos: [] };
+}
+
+describe("RunHeader required PR checks", () => {
+  const pr = { url: "https://github.com/acme/api/pull/78", number: 78, state: "open" as const };
+
+  function render(
+    checks: { prChecks?: RunPrChecksResponse | null; prChecksLoading?: boolean },
+    overrides: Partial<UiRunDetail> = { display_status: "completed", pr },
+  ): string {
+    const props = { detail: { ...detail, ...overrides }, logs: [], onRefresh: () => {} };
+    return renderToStaticMarkup(createElement(RunHeader, { ...props, ...checks }));
+  }
+
+  /** The opening tag of the `Merge PR` button. */
+  function mergeButton(html: string): string {
+    const tag = /(<button[^>]*>)(?:<svg(?:(?!<\/svg>).)*<\/svg>)?Merge PR<\/button>/.exec(
+      html,
+    )?.[1];
+    expect(tag).toBeDefined();
+    return tag!;
+  }
+
+  const badge = (html: string, label: string) =>
+    new RegExp(`<span data-slot="badge"[^>]*>${label}</span>`).exec(html)?.[0];
+
+  test.each([
+    ["loading", { prChecksLoading: true }, "Checking required PR checks...", "Checking checks..."],
+    ["pending", { prChecks: checksResult("pending", "ci waits") }, "ci waits", "Checks pending"],
+    ["failing", { prChecks: checksResult("failing", "ci broke") }, "ci broke", "Checks failing"],
+    [
+      "unavailable",
+      { prChecks: checksResult("unavailable", "gh missing") },
+      "gh missing",
+      "Checks unavailable",
+    ],
+  ])("disables Merge PR with a reason while %s", (_name, checks, reason, label) => {
+    const html = render(checks);
+    expect(mergeButton(html)).toContain('disabled=""');
+    expect(mergeButton(html)).toContain(`title="${reason}"`);
+    expect(badge(html, label)).toContain(`title="${reason}"`);
+  });
+
+  test("disables Merge PR before any checks are loaded, without a badge", () => {
+    const html = render({});
+    expect(mergeButton(html)).toContain('disabled=""');
+    expect(mergeButton(html)).toContain('title="Required PR checks have not been verified yet"');
+    expect(html).not.toContain(">Checks ");
+  });
+
+  test("enables Merge PR and shows the badge once the checks passed", () => {
+    const html = render({ prChecks: checksResult("passed") });
+    expect(mergeButton(html)).not.toContain('disabled=""');
+    expect(mergeButton(html)).not.toContain("title=");
+    expect(badge(html, "Checks passed")).toBeDefined();
+  });
+
+  test("enables Merge PR without a badge for a PR already merged on GitHub", () => {
+    const html = render({ prChecks: checksResult("merged") });
+    expect(mergeButton(html)).not.toContain('disabled=""');
+    expect(html).not.toContain(">Checks ");
+  });
+
+  test("leaves the local Merge button enabled while checks are pending", () => {
+    const html = render({ prChecks: checksResult("pending") });
+    const merge = /(<button[^>]*>)(?:<svg(?:(?!<\/svg>).)*<\/svg>)?Merge<\/button>/.exec(html)?.[1];
+    expect(merge).toBeDefined();
+    expect(merge).not.toContain('disabled=""');
+  });
+
+  test("shows no checks badge without an open PR on a completed run", () => {
+    const checks = { prChecks: checksResult("passed") };
+    for (const overrides of [
+      { display_status: "completed" as const },
+      { display_status: "merged" as const, pr: { ...pr, state: "merged" as const } },
+      { display_status: "running" as const, pr },
+    ]) {
+      expect(render(checks, overrides)).not.toContain("Checks passed");
+    }
+  });
+});
+
+describe("watchPrChecks", () => {
+  const realFetch = globalThis.fetch;
+  let signals: AbortSignal[] = [];
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    jest.useRealTimers();
+  });
+
+  /** Answers successive requests with `responses`, then repeats the last one. */
+  function stubChecks(...responses: Array<() => Response>) {
+    jest.useFakeTimers();
+    signals = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      signals.push(init!.signal!);
+      return responses[Math.min(signals.length, responses.length) - 1]!();
+    }) as typeof fetch;
+  }
+
+  const answer = (status: PrChecksStatus) => () => Response.json(checksResult(status));
+
+  /** Lets the stubbed request and its body settle. */
+  const settle = () => new Promise<void>((done) => setImmediate(done));
+
+  async function advance(ms: number) {
+    jest.advanceTimersByTime(ms);
+    await settle();
+  }
+
+  test("polls every 15s only while the checks are pending", async () => {
+    stubChecks(answer("pending"), answer("pending"), answer("passed"));
+    const seen: PrChecksStatus[] = [];
+    const stop = watchPrChecks(RUN_ID, (result) => seen.push(result.status));
+    await settle();
+
+    await advance(14_999);
+    expect(signals).toHaveLength(1);
+    await advance(1);
+    await advance(15_000);
+    await advance(60_000);
+
+    expect(seen).toEqual(["pending", "pending", "passed"]);
+    expect(signals).toHaveLength(3);
+    stop();
+  });
+
+  test("reports a failed request as unavailable and stops polling", async () => {
+    stubChecks(() => Response.json({ error: "gh is not installed" }, { status: 500 }));
+    const results: RunPrChecksResponse[] = [];
+    const stop = watchPrChecks(RUN_ID, (result) => results.push(result));
+    await settle();
+    await advance(60_000);
+
+    expect(results).toEqual([{ ...checksResult("unavailable", "gh is not installed"), repos: [] }]);
+    expect(signals).toHaveLength(1);
+    stop();
+  });
+
+  test("cleanup cancels the scheduled refresh", async () => {
+    stubChecks(answer("pending"));
+    const stop = watchPrChecks(RUN_ID, () => {});
+    await settle();
+    stop();
+    await advance(60_000);
+
+    expect(signals).toHaveLength(1);
+  });
+
+  test("cleanup aborts an in-flight request and drops its result", async () => {
+    stubChecks(answer("pending"));
+    const results: RunPrChecksResponse[] = [];
+    watchPrChecks(RUN_ID, (result) => results.push(result))();
+    await settle();
+    await advance(60_000);
+
+    expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+    expect(results).toEqual([]);
   });
 });
 
