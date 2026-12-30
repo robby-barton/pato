@@ -131,6 +131,7 @@ function recordingHandlers(calls: Array<[string, unknown]>): UiActionHandlers {
     plan: record("plan", {}),
     createPr: record("createPr", prResult()),
     mergePr: record("mergePr", prMergeResult()),
+    prChecks: record("prChecks", prChecksResult()),
   };
 }
 
@@ -167,6 +168,32 @@ function prMergeResult(): Awaited<ReturnType<UiActionHandlers["mergePr"]>> {
     reconciled: false,
     cleanedWorktrees: 4,
     warnings: [],
+  };
+}
+
+function prChecksResult(): Awaited<ReturnType<UiActionHandlers["prChecks"]>> {
+  const lint = { name: "lint", state: "QUEUED", bucket: "pending" as const };
+  return {
+    runId: RUN_ID,
+    mergeable: false,
+    status: "pending",
+    reason: "lint is queued",
+    checks: [lint],
+    pendingChecks: [lint],
+    failingChecks: [],
+    repos: [
+      {
+        alias: "default",
+        mergeable: false,
+        status: "pending",
+        url: PR_URL,
+        number: 12,
+        checks: [lint],
+        pendingChecks: [lint],
+        failingChecks: [],
+        reason: "lint is queued",
+      },
+    ],
   };
 }
 
@@ -275,6 +302,7 @@ describe("request validation", () => {
       `/api/runs/${RUN_ID}/logs`,
       `/api/runs/${RUN_ID}/logs/t1`,
       `/api/runs/${RUN_ID}/diff`,
+      `/api/runs/${RUN_ID}/pr/checks`,
     ]) {
       const res = await fetch(`${handle.url}${path}`, { method: "POST" });
       expect({ path, status: res.status, allow: res.headers.get("allow") }).toEqual({
@@ -289,6 +317,7 @@ describe("request validation", () => {
       `/api/runs/${RUN_ID}/toString`,
       `/api/runs/${RUN_ID}/merge/extra`,
       `/api/runs/${RUN_ID}/pr/other`,
+      `/api/runs/${RUN_ID}/pr/checks/extra`,
       `/api/runs/${RUN_ID}/pr/merge/extra`,
       "/api/health/extra",
     ]) {
@@ -486,6 +515,89 @@ describe("pull requests", () => {
     expect(calls.map(([name]) => name)).toEqual(["createPr", "mergePr"]);
     expect(calls[0]![1]).toMatchObject({ runId: RUN_ID, draft: true, title: "Ship it" });
     expect(calls[1]![1]).toMatchObject({ runId: RUN_ID, method: "merge", deleteBranch: false });
+  });
+
+  async function getChecks(handle: UiServerHandle, query = "", id = RUN_ID) {
+    const res = await fetch(`${handle.url}/api/runs/${id}/pr/checks${query}`);
+    return { status: res.status, body: await res.json() };
+  }
+
+  test("GET pr/checks returns the check status and forwards ?remote", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const path of ["/api/runs", `/api/runs/${RUN_ID}`]) {
+      expect((await fetch(`${handle.url}${path}`)).status).toBe(200);
+    }
+    expect(calls).toEqual([]);
+
+    const lint = { name: "lint", state: "QUEUED", bucket: "pending" as const };
+    expect(await getChecks(handle)).toEqual({
+      status: 200,
+      body: {
+        run_id: RUN_ID,
+        mergeable: false,
+        status: "pending",
+        reason: "lint is queued",
+        repos: [
+          {
+            alias: "default",
+            pr: { url: PR_URL, number: 12 },
+            mergeable: false,
+            status: "pending",
+            checks: [lint],
+            pending_checks: [lint],
+            failing_checks: [],
+            reason: "lint is queued",
+          },
+        ],
+      },
+    });
+    expect((await getChecks(handle, "?remote=upstream")).status).toBe(200);
+    expect(calls.map(([name]) => name)).toEqual(["prChecks", "prChecks"]);
+    expect(calls[0]![1]).not.toHaveProperty("remote");
+    expect(calls[1]![1]).toMatchObject({ runId: RUN_ID, remote: "upstream" });
+  });
+
+  test("GET pr/checks rejects bad requests and run states without calling the engine", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const query of ["?remote=", "?remote=%20%20"]) {
+      expect((await getChecks(handle, query)).status).toBe(400);
+    }
+    expect((await getChecks(handle, "", "-flag")).status).toBe(400);
+    expect((await getChecks(handle, "", "a%2fb")).status).toBe(400);
+    expect((await getChecks(handle, "", "20990101-000000-nope")).status).toBe(404);
+
+    writeRun(runsDir, { status: "running" });
+    const running = await getChecks(handle);
+    expect(running.status).toBe(409);
+    expect(running.body.error).toContain('status is "running"');
+
+    writeRun(runsDir, { merged_at: "2026-03-02T00:00:00.000Z" });
+    const merged = await getChecks(handle);
+    expect(merged.status).toBe(409);
+    expect(merged.body.error).toContain("run is already merged");
+    expect(calls).toEqual([]);
+  });
+
+  test("GET pr/checks answers 409 when the engine fails", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const prChecks = async () => {
+      throw new Error("tasks.json is missing");
+    };
+    const handle = start(runsDir, { actions: { prChecks } });
+
+    expect(await getChecks(handle)).toEqual({
+      status: 409,
+      body: { error: "tasks.json is missing" },
+    });
   });
 
   test("rejects unsupported or invalid fields with 400", async () => {

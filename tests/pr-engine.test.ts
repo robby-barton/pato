@@ -16,15 +16,20 @@ import {
   appendRelatedPrsSection,
   buildPrBody,
   buildPrTitle,
+  checkRunPrs,
   defaultPrCommandRunner,
+  evaluateRequiredPrChecks,
   executePr,
   executePrMerge,
   extractPrNumberFromUrl,
   extractPrUrlFromOutput,
   extractRunGoal,
+  formatRequiredChecksReason,
   GH_NOT_FOUND_EXIT_CODE,
+  type PrCheckBucket,
   type PrCommandRunner,
   PrPreflightError,
+  type PrRequiredCheck,
   type PrTarget,
   type PrTasksFile,
   parseGitHubRepoSlug,
@@ -98,6 +103,9 @@ function createMockRunner(overrides: { git?: Handler; gh?: Handler } = {}) {
     }
     if (args[0] === "pr" && args[1] === "edit") {
       return ok("");
+    }
+    if (args[0] === "pr" && args[1] === "checks") {
+      return ok("[]");
     }
     return fail(`unexpected gh call: ${args.join(" ")}`);
   };
@@ -2514,8 +2522,17 @@ const PARENT_SHA = "b".repeat(40);
 const OLD_BASE_SHA = "c".repeat(40);
 const PR_URL = "https://github.com/acme/default/pull/31";
 
+const check = (name: string, state: string, bucket: PrCheckBucket): PrRequiredCheck => ({
+  name,
+  state,
+  bucket,
+});
+
 /** A mock GitHub holding one PR that `gh pr merge` flips to MERGED. */
-function createMergeRunner(initial: "OPEN" | "MERGED" | "CLOSED" | null = "OPEN") {
+function createMergeRunner(
+  initial: "OPEN" | "MERGED" | "CLOSED" | null = "OPEN",
+  checks: CommandResult = ok(JSON.stringify([check("build", "SUCCESS", "pass")])),
+) {
   let prState = initial;
   return createMockRunner({
     git: (args) => {
@@ -2535,6 +2552,9 @@ function createMergeRunner(initial: "OPEN" | "MERGED" | "CLOSED" | null = "OPEN"
       if (args[1] === "merge") {
         prState = "MERGED";
         return ok("");
+      }
+      if (args[1] === "checks") {
+        return checks;
       }
       if (prState === null) {
         return fail('no pull requests found for branch "feat/x"');
@@ -2756,6 +2776,9 @@ describe("executePrMerge with real git", () => {
             await mergeOnGithub();
             return ok();
           }
+          if (args[1] === "checks") {
+            return ok("[]");
+          }
           return ok(
             JSON.stringify({
               number: 31,
@@ -2798,4 +2821,260 @@ describe("executePrMerge with real git", () => {
       expect(await git(repo, "branch", "--format=%(refname:short)")).toBe("main");
     },
   );
+});
+
+// ============================================================================
+// Required checks
+// ============================================================================
+
+const BUILD_PASS = check("build", "SUCCESS", "pass");
+const DOCS_SKIP = check("docs", "SKIPPED", "skipping");
+const LINT_PENDING = check("lint", "IN_PROGRESS", "pending");
+const UNIT_FAIL = check("unit", "FAILURE", "fail");
+const E2E_CANCEL = check("e2e", "CANCELLED", "cancel");
+const checksJson = (...checks: PrRequiredCheck[]) => JSON.stringify(checks);
+
+describe("evaluateRequiredPrChecks", () => {
+  test.each([[[]], [[BUILD_PASS, DOCS_SKIP]]])("passes %p", (checks) => {
+    expect(evaluateRequiredPrChecks(checks)).toEqual({
+      mergeable: true,
+      status: "passed",
+      checks,
+      pendingChecks: [],
+      failingChecks: [],
+    });
+  });
+
+  test("a pending check outranks passed and failed ones", () => {
+    const result = evaluateRequiredPrChecks([BUILD_PASS, UNIT_FAIL, LINT_PENDING]);
+    expect(result).toMatchObject({ mergeable: false, status: "pending" });
+    expect(result.pendingChecks).toEqual([LINT_PENDING]);
+    expect(result.failingChecks).toEqual([UNIT_FAIL]);
+  });
+
+  test("completed checks with a failure or cancellation are failing", () => {
+    const result = evaluateRequiredPrChecks([BUILD_PASS, UNIT_FAIL, E2E_CANCEL]);
+    expect(result).toMatchObject({ mergeable: false, status: "failing", pendingChecks: [] });
+    expect(result.failingChecks).toEqual([UNIT_FAIL, E2E_CANCEL]);
+  });
+
+  test.each([
+    ["PENDING", "pending"],
+    ["QUEUED", "pending"],
+    ["IN_PROGRESS", "pending"],
+    ["WAITING", "pending"],
+    ["REQUESTED", "pending"],
+    ["EXPECTED", "pending"],
+    ["SUCCESS", "passed"],
+    ["SKIPPED", "passed"],
+    ["NEUTRAL", "passed"],
+    ["FAILURE", "failing"],
+    ["SOMETHING_NEW", "failing"],
+  ] as const)("falls back to state %s without a known bucket", (state, status) => {
+    expect(evaluateRequiredPrChecks([check("ci", state, "unknown")]).status).toBe(status);
+    const missing = { name: "ci", state } as PrRequiredCheck;
+    expect(evaluateRequiredPrChecks([missing]).status).toBe(status);
+  });
+
+  test("formatRequiredChecksReason names the blocking checks", () => {
+    const reason = formatRequiredChecksReason(
+      PR_URL,
+      evaluateRequiredPrChecks([BUILD_PASS, LINT_PENDING, UNIT_FAIL]),
+    );
+    expect(reason).toContain(PR_URL);
+    expect(reason).toContain("have not completed: lint (IN_PROGRESS)");
+    expect(reason).toContain("failed or were cancelled: unit (FAILURE)");
+    expect(reason).not.toContain("build");
+    expect(formatRequiredChecksReason(PR_URL, evaluateRequiredPrChecks([BUILD_PASS]))).toBeNull();
+  });
+});
+
+describe("executePrMerge required checks", () => {
+  test.each([
+    ["pending (exit 8)", fail("", 8, checksJson(BUILD_PASS, LINT_PENDING)), "have not completed"],
+    ["failing (exit 1)", fail("", 1, checksJson(UNIT_FAIL)), "failed or were cancelled: unit"],
+    ["cancelled", ok(checksJson(E2E_CANCEL)), "failed or were cancelled: e2e"],
+    ["an HTTP error", fail("HTTP 502: bad gateway"), "could not verify required checks"],
+    ["unreadable output", ok("not json"), "could not verify required checks"],
+  ])("blocks the merge when checks are %s", async (_label, checks, message) => {
+    const mock = createMergeRunner("OPEN", checks);
+    const run = await mergeWithMock(mock, { pr_url: PR_URL });
+    const before = readFileSync(run.statePath, "utf-8");
+    const error = await captureRejection(run.promise);
+
+    expect(error).toBeInstanceOf(PrPreflightError);
+    expect(error.message).toContain(message);
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+    expect(run.cleaned).toEqual([]);
+    expect(readFileSync(run.statePath, "utf-8")).toBe(before);
+  });
+
+  test.each([
+    ["all pass or skip", ok(checksJson(BUILD_PASS, DOCS_SKIP))],
+    ["none are required", fail("no required checks reported on the 'feat/x' branch")],
+    ["none exist", fail("no checks reported on the 'feat/x' branch")],
+  ])("merges when %s", async (_label, checks) => {
+    const mock = createMergeRunner("OPEN", checks);
+    const run = await mergeWithMock(mock);
+    await run.promise;
+
+    expect(mock.ghCalls("checks").map((c) => c.args)).toEqual([
+      [
+        "pr",
+        "checks",
+        "31",
+        "--repo",
+        "github.com/acme/default",
+        "--required",
+        "--json",
+        "name,state,bucket",
+      ],
+    ]);
+    expect(mock.ghCalls("merge")).toHaveLength(1);
+  });
+
+  test("reconciles a merged PR without reading its checks", async () => {
+    const mock = createMergeRunner("MERGED", fail("HTTP 502: bad gateway"));
+    const run = await mergeWithMock(mock);
+    expect((await run.promise).reconciled).toBe(true);
+    expect(mock.ghCalls("checks")).toHaveLength(0);
+  });
+
+  test("an incomplete check in the second repo stops the first from merging", async () => {
+    const root = createTempDir("pato-pr-checks-multi-");
+    const state = makeState();
+    const statePath = setupStatePath(root, state);
+    const mock = createRepoStatesRunner({
+      api: { checks: checksJson(BUILD_PASS) },
+      web: { checks: checksJson(LINT_PENDING) },
+    });
+
+    const error = await captureRejection(
+      executePrMerge({
+        runId: "run-1",
+        state,
+        statePath,
+        targets: makeTargets(root, ["api", "web"]),
+        runner: mock.runner,
+      }),
+    );
+
+    expect(error).toBeInstanceOf(PrPreflightError);
+    expect(error.message).toContain("https://github.com/acme/web/pull/1");
+    expect(mock.ghCalls("checks")).toHaveLength(2);
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+    expect(readStateFile(statePath).merged_at).toBeNull();
+  });
+});
+
+/** One PR per repo directory; a repo absent from `repos` has no PR. */
+function createRepoStatesRunner(repos: Record<string, { state?: string; checks?: string }>) {
+  return createMockRunner({
+    gh: (args, cwd) => {
+      const name = basename(cwd);
+      const repo = repos[name];
+      if (args[0] !== "pr" || repo === undefined) {
+        return undefined;
+      }
+      if (args[1] === "checks") {
+        return repo.checks === undefined ? fail("HTTP 502") : ok(repo.checks);
+      }
+      const url = `https://github.com/acme/${name}/pull/1`;
+      return args[1] === "view"
+        ? ok(JSON.stringify({ number: 1, url, state: repo.state ?? "OPEN", mergeCommit: null }))
+        : undefined;
+    },
+  });
+}
+
+describe("checkRunPrs", () => {
+  async function checkRepos(
+    aliases: string[],
+    repos: Parameters<typeof createRepoStatesRunner>[0],
+  ) {
+    const mock = createRepoStatesRunner(repos);
+    const result = await checkRunPrs({
+      runId: "run-1",
+      state: makeState(),
+      targets: makeTargets("/repos", aliases),
+      runner: mock.runner,
+    });
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+    return result;
+  }
+
+  test.each([
+    ["passed", { checks: checksJson(BUILD_PASS) }, true, null],
+    ["pending", { checks: checksJson(LINT_PENDING) }, false, "have not completed"],
+    ["failing", { checks: checksJson(UNIT_FAIL) }, false, "failed or were cancelled"],
+    ["merged", { state: "MERGED" }, true, null],
+    ["closed", { state: "CLOSED" }, false, "is closed"],
+    ["unavailable", {}, false, "could not verify required checks"],
+  ] as const)("reports a %s PR", async (status, repo, mergeable, reason) => {
+    const result = await checkRepos(["api"], { api: repo });
+
+    expect(result).toMatchObject({ runId: "run-1", status, mergeable });
+    expect(result.repos[0]).toMatchObject({
+      alias: "api",
+      status,
+      mergeable,
+      url: "https://github.com/acme/api/pull/1",
+      number: 1,
+    });
+    if (reason === null) {
+      expect(result.reason).toBeNull();
+      expect(result.repos[0]!.reason).toBeNull();
+    } else {
+      expect(result.reason).toContain(reason);
+      expect(result.repos[0]!.reason).toContain(reason);
+    }
+  });
+
+  test("collects checks across repos and reports the highest-precedence status", async () => {
+    const repos = {
+      api: { checks: checksJson(UNIT_FAIL) },
+      web: { checks: checksJson(BUILD_PASS, LINT_PENDING) },
+      docs: { state: "CLOSED" },
+      cli: { state: "MERGED" },
+    };
+    const result = await checkRepos(["api", "web", "docs", "cli", "gone"], repos);
+
+    expect(result).toMatchObject({ status: "pending", mergeable: false });
+    expect(result.checks).toEqual([UNIT_FAIL, BUILD_PASS, LINT_PENDING]);
+    expect(result.pendingChecks).toEqual([LINT_PENDING]);
+    expect(result.failingChecks).toEqual([UNIT_FAIL]);
+    expect(result.repos[4]).toMatchObject({ status: "unavailable", url: null, number: null });
+    expect(result.reason).toContain('no pull request found for repository "gone"');
+    expect((await checkRepos(["api", "docs"], repos)).status).toBe("failing");
+    expect((await checkRepos(["cli", "gone", "docs"], repos)).status).toBe("closed");
+    expect((await checkRepos(["cli", "gone"], repos)).status).toBe("unavailable");
+  });
+
+  test("a merged repo and a passed repo are mergeable together", async () => {
+    const result = await checkRepos(["api", "web"], {
+      api: { checks: checksJson(BUILD_PASS) },
+      web: { state: "MERGED" },
+    });
+    expect(result).toMatchObject({ status: "merged", mergeable: true, reason: null });
+  });
+
+  test("reports an unauthenticated gh instead of throwing", async () => {
+    const mock = createMockRunner({
+      gh: (args) => (args[0] === "auth" ? fail("You are not logged in") : undefined),
+    });
+    const result = await checkRunPrs({
+      runId: "run-1",
+      state: makeState(),
+      targets: makeTargets("/repos"),
+      runner: mock.runner,
+    });
+    expect(result).toMatchObject({ status: "unavailable", mergeable: false });
+    expect(result.reason).toContain("not installed or not authenticated");
+  });
+
+  test("a run with no targets is not mergeable", async () => {
+    const result = await checkRepos([], {});
+    expect(result).toMatchObject({ status: "unavailable", mergeable: false });
+    expect(result.reason).toContain("no target repositories");
+  });
 });

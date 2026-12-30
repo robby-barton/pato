@@ -7,6 +7,7 @@ import {
   extractRecentRepoPaths,
   getAvailableRunActions,
   getErrorMessage,
+  getPrMergeAvailability,
   hasAvailableRunActions,
   PR_MERGE_METHODS,
   type RunAvailableActions,
@@ -19,7 +20,9 @@ import type {
   PrMergeMethod,
   PrMetadata,
   PrState,
+  RepoPrChecksResult,
   RepoTarget,
+  RunPrChecksResponse,
   ThinkingLevel,
   UiDisplayStatus,
 } from "./types.ts";
@@ -237,5 +240,96 @@ describe("actions-utils", () => {
       ]),
     ).toEqual(["/work/zeta", "/work/web", "/work/api", "/work/alpha", "/work/lib"]);
     expect(extractRecentRepoPaths([])).toEqual([]);
+  });
+});
+
+describe("getPrMergeAvailability", () => {
+  const check = (name: string) => ({ name, state: "IN_PROGRESS", bucket: "pending" as const });
+  const repo = (pending: string[], failing: string[]): RepoPrChecksResult => ({
+    alias: "default",
+    pr: null,
+    mergeable: false,
+    status: "pending",
+    checks: [],
+    pending_checks: pending.map(check),
+    failing_checks: failing.map(check),
+    reason: null,
+  });
+  const response = (overrides: Partial<RunPrChecksResponse>): RunPrChecksResponse => ({
+    run_id: "run-1",
+    mergeable: false,
+    status: "unavailable",
+    reason: "server reason",
+    repos: [],
+    ...overrides,
+  });
+  // Two repos with distinct totals: 3 pending and 4 failing.
+  const repos = [repo(["a", "b"], ["c"]), repo(["d"], ["e", "f", "g"])];
+
+  test("fails closed while loading, even with a mergeable result", () => {
+    const passed = response({ mergeable: true, status: "passed" });
+    expect(getPrMergeAvailability(passed, true)).toEqual({
+      mergeable: false,
+      reason: "Checking required PR checks...",
+      badgeLabel: "Checking checks...",
+      badgeTone: "pending",
+    });
+  });
+
+  test("fails closed without a result", () => {
+    for (const missing of [null, undefined]) {
+      expect(getPrMergeAvailability(missing)).toEqual({
+        mergeable: false,
+        reason: "Required PR checks have not been verified yet",
+        badgeLabel: null,
+        badgeTone: null,
+      });
+    }
+  });
+
+  test.each([
+    ["pending", "Checks pending (3)", "pending"],
+    ["failing", "Checks failing (4)", "failing"],
+    ["closed", "PR closed", "unavailable"],
+    ["unavailable", "Checks unavailable", "unavailable"],
+  ] as const)("blocks a %s result with its badge and reason", (status, badgeLabel, badgeTone) => {
+    expect(getPrMergeAvailability(response({ status, repos }))).toEqual({
+      mergeable: false,
+      reason: "server reason",
+      badgeLabel,
+      badgeTone,
+    });
+  });
+
+  test("omits a zero count and falls back to a reason", () => {
+    for (const [status, badgeLabel] of [
+      ["pending", "Checks pending"],
+      ["failing", "Checks failing"],
+    ] as const) {
+      const availability = getPrMergeAvailability(response({ status, reason: null }));
+      expect(availability.badgeLabel).toBe(badgeLabel);
+      expect(availability.reason).toContain("Required PR checks");
+    }
+  });
+
+  test("allows a mergeable passed or merged result", () => {
+    expect(getPrMergeAvailability(response({ mergeable: true, status: "passed" }))).toEqual({
+      mergeable: true,
+      reason: null,
+      badgeLabel: "Checks passed",
+      badgeTone: "passed",
+    });
+    expect(getPrMergeAvailability(response({ mergeable: true, status: "merged" }))).toEqual({
+      mergeable: true,
+      reason: null,
+      badgeLabel: null,
+      badgeTone: null,
+    });
+  });
+
+  test("blocks a passed or merged status that is not mergeable", () => {
+    for (const status of ["passed", "merged"] as const) {
+      expect(getPrMergeAvailability(response({ status })).mergeable).toBe(false);
+    }
   });
 });

@@ -10,6 +10,7 @@ import {
   executeAbortRun,
   executeApproveRun,
   executeMergeRun,
+  executePrChecksRun,
   executePrMergeRun,
   executePrRun,
   executeSyncRun,
@@ -156,6 +157,7 @@ export interface UiActionHandlers {
   plan: typeof runPlanner;
   createPr: typeof executePrRun;
   mergePr: typeof executePrMergeRun;
+  prChecks: typeof executePrChecksRun;
 }
 
 export interface UiActionDispatcherOptions {
@@ -270,6 +272,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     plan: runPlanner,
     createPr: executePrRun,
     mergePr: executePrMergeRun,
+    prChecks: executePrChecksRun,
     ...options.actions,
   };
   const locks = new ActionLockManager();
@@ -300,7 +303,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     }
   };
 
-  /** Pull requests can only be opened or merged for a completed run that is not merged yet. */
+  /** Pull request actions apply only to a completed run that is not merged yet. */
   const resolvePrRun = (action: string, rawRunId: string): ResolvedUiRun => {
     const run = resolveUiRun(runsRoot, rawRunId);
     if (run.state.status !== "completed") {
@@ -469,6 +472,43 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
           },
         };
       });
+    },
+
+    /** Read-only, so it takes no run lock. */
+    async prChecks(rawRunId: string, remote?: string): Promise<UiActionResponse> {
+      const trimmedRemote = remote?.trim();
+      if (trimmedRemote === "") {
+        throw new UiApiError(400, "INVALID_QUERY", "remote must be a non-empty string");
+      }
+      const run = resolvePrRun("check pull request status for", rawRunId);
+      const result = await asActionFailure(() =>
+        handlers.prChecks({
+          ...engineOptions(run),
+          ...(trimmedRemote ? { remote: trimmedRemote } : {}),
+        }),
+      );
+      return {
+        status: 200,
+        body: {
+          run_id: result.runId,
+          mergeable: result.mergeable,
+          status: result.status,
+          reason: result.reason,
+          repos: result.repos.map((repo) => ({
+            alias: repo.alias,
+            pr:
+              repo.url === null || repo.number === null
+                ? null
+                : { url: repo.url, number: repo.number },
+            mergeable: repo.mergeable,
+            status: repo.status,
+            checks: repo.checks,
+            pending_checks: repo.pendingChecks,
+            failing_checks: repo.failingChecks,
+            reason: repo.reason,
+          })),
+        },
+      };
     },
 
     async abort(rawRunId: string): Promise<UiActionResponse> {

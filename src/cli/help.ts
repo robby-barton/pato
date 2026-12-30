@@ -266,8 +266,9 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     usage: "pato pr <run-id> [options]\n       pato pr merge <run-id> [options]",
     description:
       "Push the feature branches of a completed run and open pull requests via gh.\n" +
-      '"pato pr merge" merges them (or records ones already merged on GitHub), cleans up\n' +
-      "the run's worktrees, and marks the run merged.",
+      '"pato pr merge" merges them once their required checks have completed and passed\n' +
+      "(or reconciles ones already merged on GitHub), cleans up the run's worktrees, and\n" +
+      "marks the run merged.",
     options: [
       { flag: "--draft", description: "Open draft pull requests (not for pr merge)" },
       { flag: "--title", args: "<title>", description: "Override the PR title (not for pr merge)" },

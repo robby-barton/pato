@@ -12,7 +12,8 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import type { MergeRunResult } from "../src/cli.ts";
+import { executePrChecksRun, type MergeRunResult } from "../src/cli.ts";
+import { createDefaultAdapterRegistry } from "../src/engine/adapters/index.ts";
 import { runGit } from "../src/engine/git.ts";
 import type { RunPlannerOptions } from "../src/engine/planner.ts";
 import type { ExecutePrResult } from "../src/engine/pr.ts";
@@ -80,6 +81,7 @@ function forbiddenHandlers(calls: string[]): UiActionHandlers {
     plan: forbid("plan"),
     createPr: forbid("createPr"),
     mergePr: forbid("mergePr"),
+    prChecks: forbid("prChecks"),
   };
 }
 
@@ -99,6 +101,7 @@ const RUN_ACTIONS = {
   abort: (d: UiActionDispatcher, id: string) => d.abort(id),
   createPr: (d: UiActionDispatcher, id: string) => d.createPr(id, "{}"),
   mergePr: (d: UiActionDispatcher, id: string) => d.mergePr(id, "{}"),
+  prChecks: (d: UiActionDispatcher, id: string) => d.prChecks(id),
 };
 
 const EMPTY_MERGE: MergeRunResult = {
@@ -194,6 +197,9 @@ describe("run ID and status validation", () => {
     ["createPr", "per-repo merge commits", { merge_commits: { api: "abc1234" } }],
     ["mergePr", "a running run", { status: "running" }],
     ["mergePr", "a merged run", { merge_commit: "abc1234" }],
+    ["prChecks", "a partially failed run", { status: "partial_failure" }],
+    ["prChecks", "a merged run", { merged_at: "2026-03-02T00:00:00.000Z" }],
+    ["prChecks", "per-repo merge commits", { merge_commits: { api: "abc1234" } }],
     ["abort", "a completed run", { status: "completed" }],
     ["abort", "an aborted run", { status: "aborted" }],
   ];
@@ -945,6 +951,150 @@ describe("pull requests", () => {
     });
   });
 
+  test("prChecks maps the result to snake_case while another action holds the lock", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const build = { name: "build", state: "SUCCESS", bucket: "pass" as const };
+    const lint = { name: "lint", state: "QUEUED", bucket: "pending" as const };
+    const unit = { name: "unit", state: "FAILURE", bucket: "fail" as const };
+    const received: unknown[] = [];
+    const engine = Promise.withResolvers<ExecutePrResult>();
+    const dispatcher = dispatch(runsRoot, {
+      createPr: () => engine.promise,
+      prChecks: async (options) => {
+        received.push(options);
+        return {
+          runId: RUN_ID,
+          mergeable: false,
+          status: "pending",
+          reason: "run reason",
+          checks: [build, lint, unit],
+          pendingChecks: [lint],
+          failingChecks: [unit],
+          repos: [
+            {
+              alias: "api",
+              mergeable: false,
+              status: "pending",
+              url: API_URL,
+              number: 12,
+              checks: [build, lint, unit],
+              pendingChecks: [lint],
+              failingChecks: [unit],
+              reason: "api reason",
+            },
+            {
+              alias: "web",
+              mergeable: false,
+              status: "unavailable",
+              url: null,
+              number: null,
+              checks: [],
+              pendingChecks: [],
+              failingChecks: [],
+              reason: "web reason",
+            },
+          ],
+        };
+      },
+    });
+    const creating = dispatcher.createPr(RUN_ID, "{}");
+
+    const response = await dispatcher.prChecks(RUN_ID, " upstream ");
+
+    expect(received).toEqual([
+      expect.objectContaining({ runId: RUN_ID, runsDir: runsRoot, remote: "upstream" }),
+    ]);
+    expect(response).toEqual({
+      status: 200,
+      body: {
+        run_id: RUN_ID,
+        mergeable: false,
+        status: "pending",
+        reason: "run reason",
+        repos: [
+          {
+            alias: "api",
+            pr: { url: API_URL, number: 12 },
+            mergeable: false,
+            status: "pending",
+            checks: [build, lint, unit],
+            pending_checks: [lint],
+            failing_checks: [unit],
+            reason: "api reason",
+          },
+          {
+            alias: "web",
+            pr: null,
+            mergeable: false,
+            status: "unavailable",
+            checks: [],
+            pending_checks: [],
+            failing_checks: [],
+            reason: "web reason",
+          },
+        ],
+      },
+    });
+    engine.resolve(created);
+    await creating;
+  });
+
+  test("prChecks rejects a blank remote with 400", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const calls: string[] = [];
+    const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
+
+    for (const remote of ["", "   "]) {
+      const err = await apiError(dispatcher.prChecks(RUN_ID, remote));
+      expect([err.status, err.code]).toEqual([400, "INVALID_QUERY"]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("executePrChecksRun checks the pull request of a loaded run", async () => {
+    const { runsRoot, repo } = await initMergeableRun();
+    const url = "https://github.com/acme/app/pull/7";
+    const ghCalls: string[][] = [];
+    const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: "" });
+    const before = readFileSync(join(runsRoot, RUN_ID, "state.json"), "utf-8");
+
+    const result = await executePrChecksRun({
+      runId: RUN_ID,
+      runsDir: runsRoot,
+      cwd: repo,
+      adapters: createDefaultAdapterRegistry(),
+      remote: "upstream",
+      runner: {
+        runGit: async (args) => {
+          expect(args).toEqual(["remote", "get-url", "--push", "upstream"]);
+          return ok("git@github.com:acme/app.git\n");
+        },
+        runGh: async (args) => {
+          ghCalls.push(args.slice(0, 3));
+          if (args[1] === "view") {
+            return ok(JSON.stringify({ number: 7, url, state: "OPEN", mergeCommit: null }));
+          }
+          return ok('[{"name":"ci","state":"IN_PROGRESS","bucket":"pending"}]');
+        },
+      },
+    });
+
+    expect(result).toMatchObject({
+      runId: RUN_ID,
+      mergeable: false,
+      status: "pending",
+      repos: [{ alias: "default", url, number: 7 }],
+    });
+    expect(ghCalls).toEqual([
+      ["auth", "status", "--hostname"],
+      ["pr", "view", "feat/action"],
+      ["pr", "checks", "7"],
+    ]);
+    expect(readFileSync(join(runsRoot, RUN_ID, "state.json"), "utf-8")).toBe(before);
+  });
+
   test("an in-flight PR action blocks other mutations until it fails", async () => {
     const runsRoot = tempDir();
     writeRun(runsRoot);
@@ -972,5 +1122,9 @@ describe("pull requests", () => {
     const merge = await apiError(dispatcher.mergePr(RUN_ID, '{"remote":"upstream"}'));
     expect(merge.code).toBe("ACTION_FAILED");
     expect(merge.message).toContain('git remote "upstream" is not a GitHub remote');
+
+    const checks = await dispatcher.prChecks(RUN_ID, "upstream");
+    expect(checks.body).toMatchObject({ mergeable: false, status: "unavailable" });
+    expect(checks.body.reason).toContain('git remote "upstream" is not a GitHub remote');
   });
 });
