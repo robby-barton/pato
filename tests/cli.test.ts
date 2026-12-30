@@ -120,6 +120,8 @@ function createMockPlannerAdapter(
 beforeEach(() => {
   runsDir = createTempDir("pato-cli-runs-");
   process.env.PATO_RUNS_DIR = runsDir;
+  // Keep the developer's own global config (e.g. auto_approve) out of these tests.
+  process.env.PATO_GLOBAL_CONFIG = join(runsDir, "config.yaml");
 });
 
 afterEach(() => {

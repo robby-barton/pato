@@ -963,6 +963,160 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
 }
 
 // ============================================================================
+// Required checks
+// ============================================================================
+
+export type PrCheckBucket = "pass" | "fail" | "pending" | "skipping" | "cancel" | "unknown";
+
+export interface PrRequiredCheck {
+  name: string;
+  state: string;
+  bucket: PrCheckBucket;
+}
+
+export type PrChecksStatus = "passed" | "pending" | "failing" | "merged" | "closed" | "unavailable";
+
+export interface PrRequiredChecksEvaluation {
+  mergeable: boolean;
+  status: "passed" | "pending" | "failing";
+  checks: PrRequiredCheck[];
+  pendingChecks: PrRequiredCheck[];
+  failingChecks: PrRequiredCheck[];
+}
+
+export interface RepoPrChecksOutcome {
+  alias: string;
+  /** True when the required checks passed, or the PR is already merged (and reconcilable). */
+  mergeable: boolean;
+  status: PrChecksStatus;
+  /** Null when no PR could be read. */
+  url: string | null;
+  number: number | null;
+  checks: PrRequiredCheck[];
+  pendingChecks: PrRequiredCheck[];
+  failingChecks: PrRequiredCheck[];
+  /** Why the PR cannot be merged; null when it can. */
+  reason: string | null;
+}
+
+export interface CheckRunPrsOptions {
+  runId: string;
+  state: Pick<StateFile, "repos" | "pr" | "prs" | "pr_url" | "pr_urls">;
+  targets: PrTarget[];
+  remote?: string;
+  runner?: PrCommandRunner;
+}
+
+export interface CheckRunPrsResult {
+  runId: string;
+  mergeable: boolean;
+  status: PrChecksStatus;
+  repos: RepoPrChecksOutcome[];
+  checks: PrRequiredCheck[];
+  pendingChecks: PrRequiredCheck[];
+  failingChecks: PrRequiredCheck[];
+  reason: string | null;
+}
+
+/** Check states used when `gh` reports no recognised bucket. */
+const PENDING_CHECK_STATES = new Set([
+  "PENDING",
+  "QUEUED",
+  "IN_PROGRESS",
+  "WAITING",
+  "REQUESTED",
+  "EXPECTED",
+]);
+const PASSED_CHECK_STATES = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+
+function classifyCheck({ state, bucket }: PrRequiredCheck): PrRequiredChecksEvaluation["status"] {
+  switch (bucket) {
+    case "pending":
+      return "pending";
+    case "pass":
+    case "skipping":
+      return "passed";
+    case "fail":
+    case "cancel":
+      return "failing";
+    default:
+      if (PENDING_CHECK_STATES.has(state)) {
+        return "pending";
+      }
+      return PASSED_CHECK_STATES.has(state) ? "passed" : "failing";
+  }
+}
+
+/**
+ * Decides whether a PR's required checks allow a merge: every one must have completed and
+ * passed (or been skipped). An unfinished check outranks a failed one. No checks means passed.
+ */
+export function evaluateRequiredPrChecks(
+  checks: readonly PrRequiredCheck[],
+): PrRequiredChecksEvaluation {
+  const pendingChecks = checks.filter((check) => classifyCheck(check) === "pending");
+  const failingChecks = checks.filter((check) => classifyCheck(check) === "failing");
+  const status =
+    pendingChecks.length > 0 ? "pending" : failingChecks.length > 0 ? "failing" : "passed";
+  return {
+    mergeable: status === "passed",
+    status,
+    checks: [...checks],
+    pendingChecks,
+    failingChecks,
+  };
+}
+
+/** Describes the checks blocking `url` from being merged, or null when none do. */
+export function formatRequiredChecksReason(
+  url: string,
+  evaluation: PrRequiredChecksEvaluation,
+): string | null {
+  const list = (checks: PrRequiredCheck[]) =>
+    checks.map((check) => `${check.name} (${check.state || check.bucket})`).join(", ");
+  const problems: string[] = [];
+  if (evaluation.pendingChecks.length > 0) {
+    problems.push(`required checks have not completed: ${list(evaluation.pendingChecks)}`);
+  }
+  if (evaluation.failingChecks.length > 0) {
+    problems.push(`required checks failed or were cancelled: ${list(evaluation.failingChecks)}`);
+  }
+  return problems.length === 0
+    ? null
+    : `pull request ${url} is not mergeable: ${problems.join("; ")}`;
+}
+
+/**
+ * Reads and evaluates a PR's required checks; a string result describes why they could not be
+ * verified. `gh pr checks` exits non-zero for failed or pending checks, so JSON output is
+ * trusted whatever the exit code.
+ */
+async function fetchRequiredPrChecks(
+  runner: PrCommandRunner,
+  selector: string,
+  slug: string,
+  cwd: string,
+): Promise<PrRequiredChecksEvaluation | string> {
+  const args = ["pr", "checks", selector, "--repo", slug, "--required"];
+  const res = await runner.runGh([...args, "--json", "name,state,bucket"], cwd);
+  try {
+    const parsed: unknown = JSON.parse(res.stdout);
+    if (Array.isArray(parsed)) {
+      return evaluateRequiredPrChecks(parsed as PrRequiredCheck[]);
+    }
+  } catch {
+    // Not JSON: handled below.
+  }
+  if (res.exitCode === 0) {
+    return `unexpected output: ${redactCredentials(res.stdout.trim())}`;
+  }
+  if (/no (?:required )?checks reported/i.test(`${res.stderr}\n${res.stdout}`)) {
+    return evaluateRequiredPrChecks([]);
+  }
+  return describeFailure(res);
+}
+
+// ============================================================================
 // Merging
 // ============================================================================
 
@@ -1048,6 +1202,41 @@ async function viewPr(
   return `unexpected output: ${redactCredentials(res.stdout.trim())}`;
 }
 
+/**
+ * Finds a target's PR in the repository `remote` pushes to; a string result describes why it
+ * could not. Throws {@link PrPreflightError} when `gh` is not logged in to that host.
+ */
+async function locatePr(
+  { alias, repo }: PrTarget,
+  context: {
+    runner: PrCommandRunner;
+    remote: string;
+    stored: ReturnType<typeof resolveStoredPrMetadata>;
+    isMultiRepo: boolean;
+    authenticatedHosts: Set<string>;
+  },
+): Promise<{ slug: string; view: PrView } | string> {
+  const { runner, remote, stored, isMultiRepo, authenticatedHosts } = context;
+  const pushUrl = await resolvePushUrl(runner, remote, repo.path);
+  const slug = pushUrl === null ? null : parseGitHubRepoSlug(pushUrl);
+  if (slug === null) {
+    return `repository "${alias}": git remote "${remote}" is not a GitHub remote`;
+  }
+  const host = ghHostOfSlug(slug);
+  if (!authenticatedHosts.has(host)) {
+    await assertGhAuthenticated(runner, host, repo.path);
+    authenticatedHosts.add(host);
+  }
+  // The run-wide `pr` cannot be attributed to a repo in a multi-repo run.
+  const recorded = stored.prs[alias] ?? (isMultiRepo ? null : stored.pr);
+  const selector = recorded ? String(recorded.number) : repo.feature_branch;
+  const view = await viewPr(runner, selector, slug, repo.path);
+  if (typeof view === "string") {
+    return `no pull request found for repository "${alias}" (gh pr view ${selector}: ${view}). Open one with "pato pr" first.`;
+  }
+  return { slug, view };
+}
+
 async function resolveCommit(
   runner: PrCommandRunner,
   rev: string,
@@ -1067,8 +1256,9 @@ const removeRunWorktrees: CleanupPrWorktrees = async (repoRoot, runId, tasks) =>
 /**
  * Merges each target repo's pull request on GitHub (or records one already merged there),
  * fetches the result, cleans up the run's worktrees, and records the merge in `statePath`
- * the way `pato merge` does. Every PR is located and checked before any is merged; a rerun
- * after a partial failure reconciles the PRs that already landed.
+ * the way `pato merge` does. Every PR is located and checked before any is merged, and each
+ * open one must have all of its required checks passed; a rerun after a partial failure
+ * reconciles the PRs that already landed.
  */
 export async function executePrMerge(
   options: ExecutePrMergeOptions,
@@ -1101,31 +1291,26 @@ export async function executePrMerge(
 
   const isMultiRepo = Object.keys(state.repos ?? {}).length > 1 || targets.length > 1;
   const stored = resolveStoredPrMetadata(state);
-  const authenticatedHosts = new Set<string>();
+  const context = { runner, remote, stored, isMultiRepo, authenticatedHosts: new Set<string>() };
   const plans: Array<PrTarget & { slug: string; view: PrView }> = [];
 
   for (const { alias, repo } of targets) {
-    const pushUrl = await resolvePushUrl(runner, remote, repo.path);
-    const slug = pushUrl === null ? null : parseGitHubRepoSlug(pushUrl);
-    if (slug === null) {
-      throw reject(`repository "${alias}": git remote "${remote}" is not a GitHub remote`);
+    const located = await locatePr({ alias, repo }, context);
+    if (typeof located === "string") {
+      throw reject(located);
     }
-    const host = ghHostOfSlug(slug);
-    if (!authenticatedHosts.has(host)) {
-      await assertGhAuthenticated(runner, host, repo.path);
-      authenticatedHosts.add(host);
-    }
-    // The run-wide `pr` cannot be attributed to a repo in a multi-repo run.
-    const recorded = stored.prs[alias] ?? (isMultiRepo ? null : stored.pr);
-    const selector = recorded ? String(recorded.number) : repo.feature_branch;
-    const view = await viewPr(runner, selector, slug, repo.path);
-    if (typeof view === "string") {
-      throw reject(
-        `no pull request found for repository "${alias}" (gh pr view ${selector}: ${view}). Open one with "pato pr" first.`,
-      );
-    }
+    const { slug, view } = located;
     if (view.state === "CLOSED") {
       throw reject(`pull request ${view.url} is closed without being merged`);
+    }
+    if (view.state !== "MERGED") {
+      const checks = await fetchRequiredPrChecks(runner, String(view.number), slug, repo.path);
+      if (typeof checks === "string") {
+        throw reject(`could not verify required checks of ${view.url} (gh pr checks: ${checks})`);
+      }
+      if (!checks.mergeable) {
+        throw reject(formatRequiredChecksReason(view.url, checks)!);
+      }
     }
     plans.push({ alias, repo, slug, view });
   }
@@ -1270,5 +1455,97 @@ export async function executePrMerge(
     outcomes,
     reconciled: outcomes.every((outcome) => outcome.reconciled),
     warnings,
+  };
+}
+
+// ============================================================================
+// Mergeability
+// ============================================================================
+
+/** The run reports the first of these that any of its repos has. */
+const CHECKS_STATUS_PRECEDENCE: readonly PrChecksStatus[] = [
+  "pending",
+  "failing",
+  "closed",
+  "unavailable",
+  "merged",
+  "passed",
+];
+
+async function checkRepoPr(
+  target: PrTarget,
+  context: Parameters<typeof locatePr>[1],
+): Promise<RepoPrChecksOutcome> {
+  const outcome: RepoPrChecksOutcome = {
+    alias: target.alias,
+    mergeable: false,
+    status: "unavailable",
+    url: null,
+    number: null,
+    checks: [],
+    pendingChecks: [],
+    failingChecks: [],
+    reason: null,
+  };
+  let located: Awaited<ReturnType<typeof locatePr>>;
+  try {
+    located = await locatePr(target, context);
+  } catch (error) {
+    located = errorMessage(error);
+  }
+  if (typeof located === "string") {
+    return { ...outcome, reason: located };
+  }
+
+  const { slug, view } = located;
+  const found = { ...outcome, url: view.url, number: view.number };
+  if (view.state === "MERGED") {
+    return { ...found, mergeable: true, status: "merged" };
+  }
+  if (view.state === "CLOSED") {
+    const reason = `pull request ${view.url} is closed without being merged`;
+    return { ...found, status: "closed", reason };
+  }
+  const { runner } = context;
+  const checks = await fetchRequiredPrChecks(runner, String(view.number), slug, target.repo.path);
+  if (typeof checks === "string") {
+    const reason = `could not verify required checks of ${view.url} (gh pr checks: ${checks})`;
+    return { ...found, reason };
+  }
+  return { ...found, ...checks, reason: formatRequiredChecksReason(view.url, checks) };
+}
+
+/**
+ * Reports whether each target's pull request can be merged, without merging anything or
+ * writing state. PR and GitHub problems are reported in the result rather than thrown.
+ */
+export async function checkRunPrs(options: CheckRunPrsOptions): Promise<CheckRunPrsResult> {
+  const { runId, state, targets, remote = "origin", runner = defaultPrCommandRunner } = options;
+  const context = {
+    runner,
+    remote,
+    stored: resolveStoredPrMetadata(state),
+    isMultiRepo: Object.keys(state.repos ?? {}).length > 1 || targets.length > 1,
+    authenticatedHosts: new Set<string>(),
+  };
+  const repos: RepoPrChecksOutcome[] = [];
+  for (const target of targets) {
+    repos.push(await checkRepoPr(target, context));
+  }
+  const reasons = repos.flatMap((repo) => (repo.reason === null ? [] : [repo.reason]));
+  if (repos.length === 0) {
+    reasons.push("no target repositories were found");
+  }
+  return {
+    runId,
+    mergeable: repos.length > 0 && repos.every((repo) => repo.mergeable),
+    status:
+      CHECKS_STATUS_PRECEDENCE.find((status) => repos.some((repo) => repo.status === status)) ??
+      "unavailable",
+    repos,
+    checks: repos.flatMap((repo) => repo.checks),
+    pendingChecks: repos.flatMap((repo) => repo.pendingChecks),
+    failingChecks: repos.flatMap((repo) => repo.failingChecks),
+    reason: reasons.length > 0 ? reasons.join("\n") : null,
   };
 }

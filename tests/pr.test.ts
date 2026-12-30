@@ -31,6 +31,7 @@ import type { RunStatus, StateFileInput } from "../src/schemas.ts";
  *   PATO_GH_FAIL_CREATE_HEAD=<branch>         `gh pr create --head <branch>` exits 1
  *   PATO_GH_CREATE_EXISTS=<branch>            `gh pr create --head <branch>` reports "already exists"
  *   PATO_GH_FAIL_EDIT=<url>                   `gh pr edit <url>` exits 1 (the body is left unchanged)
+ *   PATO_GH_CHECKS=pending|fail|error|none    `gh pr checks` reports that outcome (default: passing)
  *
  * Created PRs are recorded under PATO_GH_STUB_DIR/prs.json for `gh pr view ... --json
  * number,url,state,mergeCommit`. `gh pr merge` really moves `main` in the bare `origin` remote
@@ -128,6 +129,21 @@ function handle() {
     return 0;
   }
 
+  if (group === "pr" && sub === "checks") {
+    const mode = env.PATO_GH_CHECKS || "pass";
+    if (mode === "error") {
+      console.error("HTTP 502: stubbed failure reading checks");
+      return 1;
+    }
+    if (mode === "none") {
+      console.error("no required checks reported on the branch");
+      return 1;
+    }
+    const state = { pass: "SUCCESS", pending: "IN_PROGRESS", fail: "FAILURE" }[mode];
+    console.log(JSON.stringify([{ name: "build", state: state, bucket: mode }]));
+    return { pass: 0, pending: 8, fail: 1 }[mode];
+  }
+
   if (group === "pr" && sub === "merge") {
     const prs = loadPrs();
     const pr = findPr(prs, rest[0], valueAfter("--repo"));
@@ -204,6 +220,7 @@ const GH_ENV_KEYS = [
   "PATO_GH_FAIL_CREATE_HEAD",
   "PATO_GH_CREATE_EXISTS",
   "PATO_GH_FAIL_EDIT",
+  "PATO_GH_CHECKS",
 ] as const;
 
 interface GhCall {
@@ -1257,6 +1274,44 @@ describe("pato pr merge", () => {
       TEST_TIMEOUT_MS,
     );
   }
+
+  for (const [mode, message] of [
+    ["pending", "required checks have not completed: build"],
+    ["fail", "required checks failed or were cancelled: build"],
+    ["error", "could not verify required checks"],
+  ] as const) {
+    test(
+      `refuses to merge when required checks report "${mode}"`,
+      async () => {
+        const { run } = await createMergeRun(`run-merge-checks-${mode}`);
+        expect((await runPato(["pr", run.runId])).code).toBe(0);
+        const before = readFileSync(run.statePath, "utf-8");
+        setGhEnv({ PATO_GH_CHECKS: mode });
+
+        const result = await runPato(["pr", "merge", run.runId]);
+        expect(result.code).toBe(1);
+        expect(result.err).toContain(message);
+        expect(ghSubcommand("checks")).toHaveLength(1);
+        expect(ghSubcommand("merge")).toHaveLength(0);
+        expect(readFileSync(run.statePath, "utf-8")).toBe(before);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  }
+
+  test(
+    "merges when the PR has no required checks",
+    async () => {
+      const fixture = await createMergeRun("run-merge-no-checks");
+      expect((await runPato(["pr", fixture.run.runId])).code).toBe(0);
+      setGhEnv({ PATO_GH_CHECKS: "none" });
+
+      expect((await runPato(["pr", "merge", fixture.run.runId])).code).toBe(0);
+      expect(ghSubcommand("merge")).toHaveLength(1);
+      await expectMergedState(fixture);
+    },
+    TEST_TIMEOUT_MS,
+  );
 
   test(
     "removes the run's real task worktrees and runner refs",
