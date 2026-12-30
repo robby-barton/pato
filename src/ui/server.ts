@@ -117,6 +117,7 @@ function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
   if (sub === undefined) return Object.hasOwn(COLLECTION_ACTIONS, id ?? "") ? "POST" : "GET";
   if (sub === "logs") return "GET";
   if (sub === "diff") return task === undefined ? "GET" : undefined;
+  if (sub === "pr" && task === "checks") return "GET";
   return Object.hasOwn(RUN_ACTIONS, segments.slice(3).join("/")) ? "POST" : undefined;
 }
 
@@ -162,6 +163,7 @@ async function handleApiPost(
 async function handleApiGet(
   { globalConfigPath, cwd = process.cwd() }: StartUiServerOptions,
   runsRoot: string,
+  dispatcher: UiActionDispatcher,
   segments: string[],
   url: URL,
   openEvents: (runId: string | undefined) => Response,
@@ -185,6 +187,10 @@ async function handleApiGet(
     }
     if (sub === "diff" && task === undefined) {
       return Response.json(await getUiRunDiff(runsRoot, id, query("repo")));
+    }
+    if (sub === "pr" && task === "checks") {
+      const result = await dispatcher.prChecks(id, query("remote"));
+      return Response.json(result.body, { status: result.status });
     }
   }
   return jsonError(404, "Not found");
@@ -256,7 +262,9 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     try {
       if (!isApi) return serveStatic(staticDir, segments.join("/"));
       if (req.method === "GET") {
-        return await handleApiGet(options, runsRoot, segments, url, openEvents);
+        // PR checks call GitHub, which can outlast Bun's 10s idle timeout.
+        if (segments[3] === "pr") server.timeout(req, 0);
+        return await handleApiGet(options, runsRoot, dispatcher, segments, url, openEvents);
       }
       // Merge and sync can outlast Bun's 10s idle timeout.
       server.timeout(req, 0);

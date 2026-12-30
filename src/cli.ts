@@ -70,6 +70,8 @@ import {
 } from "./engine/logs-format.ts";
 import { createInitialPlanningState, getPlanLogPath, runPlanner } from "./engine/planner.ts";
 import {
+  type CheckRunPrsResult,
+  checkRunPrs,
   type ExecutePrMergeResult,
   type ExecutePrResult,
   executePr,
@@ -3615,6 +3617,14 @@ export async function executePrRun(
     titleOverride: options.title,
     runner: options.runner,
   });
+}
+
+/** Reports whether a run's pull requests can be merged, without merging or writing state. */
+export async function executePrChecksRun(
+  options: EngineRunActionOptions & { remote?: string; runner?: PrCommandRunner },
+): Promise<CheckRunPrsResult> {
+  const { runId, state, targets } = await loadPrRun(options);
+  return checkRunPrs({ runId, state, targets, remote: options.remote, runner: options.runner });
 }
 
 /** Merges a completed run's pull requests, cleans up its worktrees, and records the merge. */
