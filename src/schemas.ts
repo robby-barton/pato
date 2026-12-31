@@ -112,6 +112,7 @@ export const GlobalConfigInputSchema = z.object({
   defaults: PartialDefaultsConfigSchema.optional(),
   roles: PartialRolesConfigSchema.optional(),
   workspaces: WorkspacesConfigSchema.optional(),
+  repo_roots: z.array(z.string().trim().min(1)).optional(),
 });
 
 // ============================================================================
