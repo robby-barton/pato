@@ -135,6 +135,18 @@ describe("actions-utils", () => {
     });
   });
 
+  test("buildMergePrRequest includes admin only when it is true", () => {
+    expect(buildMergePrRequest("squash", true, false)).toStrictEqual({
+      method: "squash",
+      deleteBranch: true,
+    });
+    expect(buildMergePrRequest("rebase", false, true)).toStrictEqual({
+      method: "rebase",
+      deleteBranch: false,
+      admin: true,
+    });
+  });
+
   test("hasAvailableRunActions is true when any single action is enabled", () => {
     expect(hasAvailableRunActions(flags(false, false, false, false))).toBe(false);
     for (const actions of [
