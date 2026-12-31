@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import { GitMerge } from "lucide-react";
 import {
   type ComponentProps,
@@ -9,7 +9,7 @@ import {
 } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PR_MERGE_METHODS } from "../lib/actions-utils.ts";
-import { ConfirmDialog, MergePrDialog } from "./RunActionBar.tsx";
+import { ConfirmDialog, loadPrCapabilities, MergePrDialog } from "./RunActionBar.tsx";
 import { DialogContent } from "./ui/dialog.tsx";
 
 type AnyProps = Record<string, unknown> & { children?: ReactNode };
@@ -42,6 +42,10 @@ function mergePrDialog(overrides: Partial<ComponentProps<typeof MergePrDialog>> 
     onDeleteBranchChange: () => {},
     ...overrides,
   });
+}
+
+function fields(overrides?: Parameters<typeof mergePrDialog>[0]) {
+  return createElement(Fragment, null, mergePrDialog(overrides).props.children);
 }
 
 function contentProps(props: ComponentProps<typeof ConfirmDialog>) {
@@ -77,10 +81,6 @@ describe("MergePrDialog auto focus", () => {
 });
 
 describe("MergePrDialog fields", () => {
-  function fields(overrides?: Parameters<typeof mergePrDialog>[0]) {
-    return createElement(Fragment, null, mergePrDialog(overrides).props.children);
-  }
-
   test("renders every merge strategy without auto focus", () => {
     const html = renderToStaticMarkup(fields());
     expect(html).toContain("Merge strategy");
@@ -109,6 +109,105 @@ describe("MergePrDialog fields", () => {
       onChange: onDeleteBranchChange,
     });
     expect(props.onConfirm).toBe(onConfirm);
+  });
+});
+
+describe("MergePrDialog admin bypass", () => {
+  const LABEL = "Admin bypass (--admin)";
+  const HELP = "Bypass review rulesets once required CI checks pass.";
+
+  /** The admin checkbox is the only one that can be checked while delete-branch is off. */
+  function checkedBoxes(overrides: Parameters<typeof mergePrDialog>[0]) {
+    return renderToStaticMarkup(fields(overrides)).match(/<input[^>]*checked=""/g) ?? [];
+  }
+
+  test("offers an unchecked checkbox with helper text to admins", () => {
+    const html = renderToStaticMarkup(fields({ canAdmin: true }));
+    expect(html).toContain(LABEL);
+    expect(html).toContain(HELP);
+    expect(checkedBoxes({ canAdmin: true })).toHaveLength(0);
+    expect(checkedBoxes({ canAdmin: true, admin: true })).toHaveLength(1);
+  });
+
+  test.each([
+    ["false", { canAdmin: false, admin: true }],
+    ["omitted", {}],
+  ])("is hidden when canAdmin is %s", (_name, overrides) => {
+    const html = renderToStaticMarkup(fields(overrides));
+    expect(html).not.toContain(LABEL);
+    expect(html).not.toContain(HELP);
+    expect(mergePrDialog(overrides).props.confirmDisabled).toBeUndefined();
+  });
+
+  test("reports changes and follows the disabled state", () => {
+    const onAdminChange = mock();
+    const { props } = mergePrDialog({ canAdmin: true, disabled: true, onAdminChange });
+    const wrapper = findElement(props.children, "div");
+    const [checkbox] = (wrapper?.children ?? []) as [{ props: AnyProps }];
+    expect(checkbox.props).toMatchObject({ label: LABEL, checked: false, disabled: true });
+    (checkbox.props.onChange as (checked: boolean) => void)(true);
+    expect(onAdminChange.mock.calls).toEqual([[true]]);
+  });
+
+  test("shows a preflight error in the dialog alert", () => {
+    const error = "Required checks are not green: build (pending), lint (failing)";
+    const element = mergePrDialog({ canAdmin: true, admin: true, error });
+    // A direct child of the content, unlike the helper text nested among the fields.
+    const content = contentProps(element.props)?.children as ReactNode[];
+    const alert = content.find((child) => isValidElement(child) && child.type === "p");
+    expect(alert).toMatchObject({ props: { role: "alert", children: error } });
+  });
+});
+
+describe("loadPrCapabilities", () => {
+  const realFetch = globalThis.fetch;
+  let requests: Array<{ url: string; signal: AbortSignal }> = [];
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  function stubFetch(respond: () => Response) {
+    requests = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push({ url: String(input), signal: init!.signal! });
+      return respond();
+    }) as typeof fetch;
+  }
+
+  /** Lets the stubbed request and its body settle. */
+  const settle = () => new Promise<void>((done) => setImmediate(done));
+
+  test.each([
+    ["an admin", () => Response.json({ canAdmin: true }), true],
+    ["a non-admin", () => Response.json({ canAdmin: false }), false],
+    ["an HTTP error", () => Response.json({ error: "Run not found" }, { status: 404 }), false],
+    [
+      "a network failure",
+      (): Response => {
+        throw new TypeError("fetch failed");
+      },
+      false,
+    ],
+  ])("reports %s", async (_name, respond, expected) => {
+    stubFetch(respond);
+    const onResult = mock();
+    const stop = loadPrCapabilities("run-7", onResult);
+    await settle();
+
+    expect(requests.map(({ url }) => url)).toEqual(["/api/runs/run-7/pr/capabilities"]);
+    expect(onResult.mock.calls).toEqual([[expected]]);
+    stop();
+  });
+
+  test("cleanup aborts the request and drops its stale result", async () => {
+    stubFetch(() => Response.json({ canAdmin: true }));
+    const onResult = mock();
+    loadPrCapabilities("run-7", onResult)();
+    await settle();
+
+    expect(requests.map(({ signal }) => signal.aborted)).toEqual([true]);
+    expect(onResult).not.toHaveBeenCalled();
   });
 });
 

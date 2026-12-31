@@ -148,8 +148,9 @@ export function buildCreatePrRequest(draft: boolean, title: string): CreateRunPr
 export function buildMergePrRequest(
   method: PrMergeMethod,
   deleteBranch: boolean,
+  admin = false,
 ): MergeRunPrRequest {
-  return { method, deleteBranch };
+  return { method, deleteBranch, ...(admin ? { admin: true } : {}) };
 }
 
 export function getErrorMessage(err: unknown): string {

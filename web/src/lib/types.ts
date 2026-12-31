@@ -348,6 +348,7 @@ export interface MergeRunPrRequest {
   method?: PrMergeMethod;
   deleteBranch?: boolean;
   remote?: string;
+  admin?: boolean;
 }
 
 export interface MergeRunPrResponse {
@@ -398,6 +399,10 @@ export interface RunPrChecksResponse {
   status: PrChecksStatus;
   reason: string | null;
   repos: RepoPrChecksResult[];
+}
+
+export interface RunPrCapabilitiesResponse {
+  canAdmin: boolean;
 }
 
 export interface AbortRunResponse {

@@ -9,6 +9,7 @@ import {
   fetchRunDetail,
   fetchRunDiff,
   fetchRunLogs,
+  fetchRunPrCapabilities,
   fetchRunPrChecks,
   fetchRuns,
   fetchTaskLogs,
@@ -97,6 +98,29 @@ describe("api", () => {
 
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ status: 409, message: "Run has no pull request" });
+  });
+
+  test("fetchRunPrCapabilities GETs the encoded capabilities endpoint with the signal", async () => {
+    const { signal } = new AbortController();
+
+    for (const canAdmin of [true, false]) {
+      stubFetch(() => Response.json({ canAdmin }));
+
+      expect(await fetchRunPrCapabilities("a/1 b?c", signal)).toEqual({ canAdmin });
+
+      expect(calls.map((call) => call.url)).toEqual(["/api/runs/a%2F1%20b%3Fc/pr/capabilities"]);
+      expect(calls[0]?.init?.method).toBeUndefined();
+      expect(calls[0]?.init?.signal).toBe(signal);
+    }
+  });
+
+  test("fetchRunPrCapabilities throws ApiError on a non-2xx response", async () => {
+    stubFetch(() => Response.json({ error: 'Run "nope" not found' }, { status: 404 }));
+
+    const error = await fetchRunPrCapabilities("nope").catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 404, message: 'Run "nope" not found' });
   });
 
   test("encodes run and task IDs and appends only the given filters", async () => {
@@ -267,6 +291,15 @@ describe("api mutations", () => {
       post("/api/runs/m%233/pr/merge", merge),
     ]);
     for (const { init } of calls) expect(init?.signal).toBe(signal);
+  });
+
+  test("mergeRunPr forwards admin: true in the POST body", async () => {
+    stubFetch(() => Response.json({ ok: true }));
+    const merge = { method: "merge", deleteBranch: true, admin: true } as const;
+
+    await mergeRunPr("m/4 x", merge);
+
+    expect(sent()).toEqual([post("/api/runs/m%2F4%20x/pr/merge", merge)]);
   });
 
   test("sends an empty JSON object when options are omitted", async () => {

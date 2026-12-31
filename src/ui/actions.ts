@@ -10,6 +10,7 @@ import {
   executeAbortRun,
   executeApproveRun,
   executeMergeRun,
+  executePrCapabilitiesRun,
   executePrChecksRun,
   executePrMergeRun,
   executePrRun,
@@ -95,6 +96,7 @@ export const PrMergeBodySchema = z
   .object({
     method: z.enum(["squash", "merge", "rebase"]),
     deleteBranch: z.boolean(),
+    admin: z.boolean(),
     remote: z.string().trim().min(1),
   })
   .partial()
@@ -158,6 +160,7 @@ export interface UiActionHandlers {
   createPr: typeof executePrRun;
   mergePr: typeof executePrMergeRun;
   prChecks: typeof executePrChecksRun;
+  prCapabilities: typeof executePrCapabilitiesRun;
 }
 
 export interface UiActionDispatcherOptions {
@@ -273,6 +276,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     createPr: executePrRun,
     mergePr: executePrMergeRun,
     prChecks: executePrChecksRun,
+    prCapabilities: executePrCapabilitiesRun,
     ...options.actions,
   };
   const locks = new ActionLockManager();
@@ -509,6 +513,18 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
           })),
         },
       };
+    },
+
+    /** Read-only, so it takes no run lock. Any failure means no admin rights. */
+    async prCapabilities(rawRunId: string): Promise<UiActionResponse> {
+      const run = resolveUiRun(runsRoot, rawRunId);
+      let canAdmin = false;
+      try {
+        canAdmin = Boolean((await handlers.prCapabilities(engineOptions(run))).canAdmin);
+      } catch {
+        // The UI only hides the admin option, so a failed lookup is not an error.
+      }
+      return { status: 200, body: { canAdmin } };
     },
 
     async abort(rawRunId: string): Promise<UiActionResponse> {

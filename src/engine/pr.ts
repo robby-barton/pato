@@ -1138,6 +1138,8 @@ export interface ExecutePrMergeOptions {
   method?: PrMergeMethod;
   /** Delete the remote and local feature branches (default true). */
   deleteBranch?: boolean;
+  /** Pass `--admin` to `gh pr merge`; required checks must still pass (default false). */
+  admin?: boolean;
   remote?: string;
   runner?: PrCommandRunner;
   cleanupWorktrees?: CleanupPrWorktrees;
@@ -1270,6 +1272,7 @@ export async function executePrMerge(
     targets,
     method = "squash",
     deleteBranch = true,
+    admin = false,
     remote = "origin",
     runner = defaultPrCommandRunner,
     cleanupWorktrees = removeRunWorktrees,
@@ -1333,6 +1336,9 @@ export async function executePrMerge(
       const args = ["pr", "merge", String(view.number), "--repo", slug, `--${method}`];
       if (deleteBranch) {
         args.push("--delete-branch");
+      }
+      if (admin) {
+        args.push("--admin");
       }
       const res = await runner.runGh(args, path);
       const after = await viewPr(runner, String(view.number), slug, path);
@@ -1548,4 +1554,59 @@ export async function checkRunPrs(options: CheckRunPrsOptions): Promise<CheckRun
     failingChecks: repos.flatMap((repo) => repo.failingChecks),
     reason: reasons.length > 0 ? reasons.join("\n") : null,
   };
+}
+
+// ============================================================================
+// Capabilities
+// ============================================================================
+
+export interface PrCapabilities {
+  canAdmin: boolean;
+}
+
+export interface CheckRepoAdminOptions {
+  runner?: PrCommandRunner;
+  timeoutMs?: number;
+}
+
+export interface CheckRunPrCapabilitiesOptions extends CheckRepoAdminOptions {
+  targets: PrTarget[];
+}
+
+/**
+ * Reports whether the authenticated GitHub user is an admin of the repository at `cwd`.
+ * Never throws: any `gh` failure, timeout, or unexpected output means `canAdmin: false`.
+ */
+export async function checkRepoAdminCapability(
+  cwd: string,
+  options: CheckRepoAdminOptions = {},
+): Promise<PrCapabilities> {
+  const { runner = defaultPrCommandRunner, timeoutMs = 10_000 } = options;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("gh repo view timed out")), timeoutMs);
+    });
+    const args = ["repo", "view", "--json", "viewerPermission"];
+    const res = await Promise.race([runner.runGh(args, cwd), timeout]);
+    return {
+      canAdmin: res.exitCode === 0 && JSON.parse(res.stdout).viewerPermission === "ADMIN",
+    };
+  } catch {
+    return { canAdmin: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** True only when there is at least one target and the user is an admin of every target repo. */
+export async function checkRunPrCapabilities(
+  options: CheckRunPrCapabilitiesOptions,
+): Promise<PrCapabilities> {
+  const { targets, ...checkOptions } = options;
+  const paths = [...new Set(targets.map((target) => target.repo.path))];
+  const results = await Promise.all(
+    paths.map((path) => checkRepoAdminCapability(path, checkOptions)),
+  );
+  return { canAdmin: results.length > 0 && results.every((result) => result.canAdmin) };
 }

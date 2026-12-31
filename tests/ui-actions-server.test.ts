@@ -12,7 +12,7 @@ import {
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { MergeRunResult } from "../src/cli.ts";
+import { executePrMergeRun, type MergeRunResult } from "../src/cli.ts";
 import { runGit } from "../src/engine/git.ts";
 import type { ExecutePrResult } from "../src/engine/pr.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
@@ -132,6 +132,7 @@ function recordingHandlers(calls: Array<[string, unknown]>): UiActionHandlers {
     createPr: record("createPr", prResult()),
     mergePr: record("mergePr", prMergeResult()),
     prChecks: record("prChecks", prChecksResult()),
+    prCapabilities: record("prCapabilities", { canAdmin: true }),
   };
 }
 
@@ -303,6 +304,7 @@ describe("request validation", () => {
       `/api/runs/${RUN_ID}/logs/t1`,
       `/api/runs/${RUN_ID}/diff`,
       `/api/runs/${RUN_ID}/pr/checks`,
+      `/api/runs/${RUN_ID}/pr/capabilities`,
     ]) {
       const res = await fetch(`${handle.url}${path}`, { method: "POST" });
       expect({ path, status: res.status, allow: res.headers.get("allow") }).toEqual({
@@ -318,6 +320,7 @@ describe("request validation", () => {
       `/api/runs/${RUN_ID}/merge/extra`,
       `/api/runs/${RUN_ID}/pr/other`,
       `/api/runs/${RUN_ID}/pr/checks/extra`,
+      `/api/runs/${RUN_ID}/pr/capabilities/extra`,
       `/api/runs/${RUN_ID}/pr/merge/extra`,
       "/api/health/extra",
     ]) {
@@ -600,6 +603,111 @@ describe("pull requests", () => {
     });
   });
 
+  async function getCapabilities(handle: UiServerHandle, id = RUN_ID) {
+    const res = await fetch(`${handle.url}/api/runs/${id}/pr/capabilities`);
+    return { status: res.status, body: await res.json() };
+  }
+
+  test.each([true, false])("GET pr/capabilities returns canAdmin: %p", async (canAdmin) => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: unknown[] = [];
+    const handle = start(runsDir, {
+      actions: {
+        prCapabilities: async (options) => {
+          calls.push(options);
+          return { canAdmin };
+        },
+      },
+    });
+
+    expect(await getCapabilities(handle)).toEqual({ status: 200, body: { canAdmin } });
+    expect(calls).toEqual([expect.objectContaining({ runId: RUN_ID, runsDir })]);
+  });
+
+  test("GET pr/capabilities answers 404 and 400 without calling the handler", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    expect((await getCapabilities(handle, "20990101-000000-nope")).status).toBe(404);
+    expect((await getCapabilities(handle, "-flag")).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  test("GET pr/capabilities fails safely when the handler throws", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const prCapabilities = async () => {
+      throw new Error("gh exploded");
+    };
+    const handle = start(runsDir, { actions: { prCapabilities } });
+
+    expect(await getCapabilities(handle)).toEqual({ status: 200, body: { canAdmin: false } });
+  });
+
+  test("the run list and detail routes never query capabilities", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const path of ["/api/runs", `/api/runs/${RUN_ID}`]) {
+      expect((await fetch(`${handle.url}${path}`)).status).toBe(200);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("POST pr/merge forwards a boolean admin and omits it by default", async () => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const calls: Array<[string, unknown]> = [];
+    const handle = start(runsDir, { actions: recordingHandlers(calls) });
+
+    for (const body of ['{"admin":true}', '{"admin":false}', "{}"]) {
+      expect((await post(handle, MERGE, body)).status).toBe(200);
+    }
+    expect(calls.map(([name]) => name)).toEqual(["mergePr", "mergePr", "mergePr"]);
+    expect(calls[0]![1]).toMatchObject({ runId: RUN_ID, admin: true });
+    expect(calls[1]![1]).toMatchObject({ runId: RUN_ID, admin: false });
+    expect(calls[2]![1]).not.toHaveProperty("admin");
+  });
+
+  test("POST pr/merge with admin answers 409 while a required check is pending", async () => {
+    const { runsDir } = await initMergeableRun();
+    const ghCalls: string[] = [];
+    const ok = (stdout: string) => ({ exitCode: 0, stdout, stderr: "" });
+    const handle = start(runsDir, {
+      actions: {
+        mergePr: (options) =>
+          executePrMergeRun({
+            ...options,
+            runner: {
+              runGit: async () => ok("git@github.com:acme/app.git\n"),
+              runGh: async (args) => {
+                ghCalls.push(args.slice(0, 2).join(" "));
+                if (args[1] === "view") {
+                  const view = { number: 12, url: PR_URL, state: "OPEN", mergeCommit: null };
+                  return ok(JSON.stringify(view));
+                }
+                return ok('[{"name":"lint","state":"QUEUED","bucket":"pending"}]');
+              },
+            },
+          }),
+      },
+    });
+
+    const res = await post(handle, MERGE, '{"admin":true}');
+
+    expect(res.status).toBe(409);
+    expect(Object.keys(res.body)).toEqual(["error"]);
+    expect(res.body.error).toContain("required checks have not completed");
+    expect(res.body.error).toContain("lint");
+    expect(ghCalls).toContain("pr checks");
+    expect(ghCalls).not.toContain("pr merge");
+  });
+
   test("rejects unsupported or invalid fields with 400", async () => {
     const runsDir = tempDir();
     writeRun(runsDir);
@@ -611,6 +719,9 @@ describe("pull requests", () => {
       [CREATE, '{"body":"text"}'],
       [CREATE, '{"base":"main"}'],
       [MERGE, '{"method":"fast-forward"}'],
+      [MERGE, '{"admin":"true"}'],
+      [MERGE, '{"admin":1}'],
+      [MERGE, '{"admin":null}'],
     ] as const) {
       const res = await post(handle, path, body);
       expect({ body, status: res.status }).toEqual({ body, status: 400 });

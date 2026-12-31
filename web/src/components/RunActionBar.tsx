@@ -8,7 +8,7 @@ import {
   RefreshCw,
   XIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { FIELD_CLASSES } from "@/components/NewPlanDialog";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,7 +29,15 @@ import {
   PR_MERGE_METHODS,
   resolveRunPr,
 } from "@/lib/actions-utils";
-import { abortRun, approveRun, createRunPr, mergeRun, mergeRunPr, syncRunAction } from "@/lib/api";
+import {
+  abortRun,
+  approveRun,
+  createRunPr,
+  fetchRunPrCapabilities,
+  mergeRun,
+  mergeRunPr,
+  syncRunAction,
+} from "@/lib/api";
 import type {
   CreateRunPrResponse,
   MergeRunPrResponse,
@@ -170,6 +178,21 @@ function focusDialogContent(event: Event) {
   if (typeof content?.focus === "function") content.focus({ preventScroll: true });
 }
 
+/** Asks whether the Admin bypass may be offered; any failure means no. Returns the cleanup. */
+export function loadPrCapabilities(
+  runId: string,
+  onResult: (canAdmin: boolean) => void,
+): () => void {
+  const controller = new AbortController();
+  fetchRunPrCapabilities(runId, controller.signal)
+    .then((res) => Boolean(res.canAdmin))
+    .catch(() => false)
+    .then((canAdmin) => {
+      if (!controller.signal.aborted) onResult(canAdmin);
+    });
+  return () => controller.abort();
+}
+
 interface MergePrDialogProps
   extends Pick<
     ConfirmDialogProps,
@@ -181,6 +204,9 @@ interface MergePrDialogProps
   onMethodChange: (method: PrMergeMethod) => void;
   deleteBranch: boolean;
   onDeleteBranchChange: (deleteBranch: boolean) => void;
+  canAdmin?: boolean;
+  admin?: boolean;
+  onAdminChange?: (admin: boolean) => void;
 }
 
 export function MergePrDialog(props: MergePrDialogProps) {
@@ -219,6 +245,19 @@ export function MergePrDialog(props: MergePrDialogProps) {
         disabled={props.disabled}
         onChange={props.onDeleteBranchChange}
       />
+      {props.canAdmin === true && (
+        <div className="space-y-1">
+          <CheckboxField
+            label="Admin bypass (--admin)"
+            checked={props.admin ?? false}
+            disabled={props.disabled}
+            onChange={(admin) => props.onAdminChange?.(admin)}
+          />
+          <p className="text-xs text-muted-foreground">
+            Bypass review rulesets once required CI checks pass.
+          </p>
+        </div>
+      )}
     </ConfirmDialog>
   );
 }
@@ -248,11 +287,19 @@ export function RunActionBar({
   const [mergePrOpen, setMergePrOpen] = useState(false);
   const [method, setMethod] = useState<PrMergeMethod>("squash");
   const [deleteBranch, setDeleteBranch] = useState(true);
+  const [admin, setAdmin] = useState(false);
+  const [canAdmin, setCanAdmin] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const actions = getAvailableRunActions(detail.display_status, resolveRunPr(detail));
   const busy = inFlightAction !== null;
   const mergeAvailability = getPrMergeAvailability(prChecks, prChecksLoading);
   const dialogError = feedback?.variant === "error" ? feedback.message : null;
+
+  useEffect(() => {
+    setAdmin(false);
+    setCanAdmin(false);
+    if (mergePrOpen) return loadPrCapabilities(detail.id, setCanAdmin);
+  }, [mergePrOpen, detail.id]);
 
   async function runAction(action: RunAction, submit: () => Promise<Feedback>) {
     setInFlightAction(action);
@@ -298,7 +345,7 @@ export function RunActionBar({
 
   const mergePr = () =>
     runAction("mergePr", async () => {
-      const res = await mergeRunPr(detail.id, buildMergePrRequest(method, deleteBranch));
+      const res = await mergeRunPr(detail.id, buildMergePrRequest(method, deleteBranch, admin));
       setMergePrOpen(false);
       return mergePrFeedback(res);
     });
@@ -445,6 +492,9 @@ export function RunActionBar({
         onMethodChange={setMethod}
         deleteBranch={deleteBranch}
         onDeleteBranchChange={setDeleteBranch}
+        canAdmin={canAdmin}
+        admin={admin}
+        onAdminChange={setAdmin}
       />
       <ConfirmDialog
         open={abortOpen}
