@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -320,6 +320,56 @@ describe("GET /api/config", () => {
     });
     expect([post.status, post.headers.get("allow")]).toEqual([405, "GET"]);
     expect((await get(handle, "/api/config/extra")).status).toBe(404);
+  });
+});
+
+describe("GET /api/repos", () => {
+  test("lists recent repos first, then repo_roots repos alphabetically", async () => {
+    const root = realpathSync(tempDir());
+    const runsDir = tempDir();
+    const repo = (name: string) => {
+      mkdirSync(join(root, name, ".git"), { recursive: true });
+      return join(root, name);
+    };
+    const [alpha, middle, zulu] = [repo("alpha"), repo("middle"), repo("zulu")];
+    writeRun(
+      runsDir,
+      RUN_ID,
+      {
+        started_at: "2026-03-01T00:00:00.000Z",
+        updated_at: "2026-03-02T00:00:00.000Z",
+        repo_root: zulu,
+      },
+      { tasks: [] },
+    );
+    const globalConfigPath = join(runsDir, "config.yaml");
+    writeFileSync(globalConfigPath, `repo_roots:\n  - ${root}\n`);
+
+    const { status, body } = await getJson(start({ runsDir, globalConfigPath }), "/api/repos");
+
+    expect(status).toBe(200);
+    expect(body.repos).toMatchObject([
+      { name: "zulu", path: zulu, isRecent: true, lastUsedAt: "2026-03-02T00:00:00.000Z" },
+      { name: "alpha", path: alpha, isRecent: false },
+      { name: "middle", path: middle, isRecent: false },
+    ]);
+  });
+
+  test("returns the injected discoverRepos result", async () => {
+    const repos = [{ name: "app", path: "/work/app", displayPath: "~/app", isRecent: false }];
+    const handle = start({ runsDir: tempDir(), discoverRepos: () => repos });
+
+    expect(await getJson(handle, "/api/repos")).toEqual({ status: 200, body: { repos } });
+  });
+
+  test("is read-only and has no sub-routes", async () => {
+    const handle = start({ runsDir: tempDir(), discoverRepos: () => [] });
+    const post = await get(handle, "/api/repos", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    expect([post.status, post.headers.get("allow")]).toEqual([405, "GET"]);
+    expect((await get(handle, "/api/repos/extra")).status).toBe(404);
   });
 });
 

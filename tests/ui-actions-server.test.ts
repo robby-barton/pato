@@ -745,27 +745,22 @@ describe("plan", () => {
   test("rejects a non-JSON Content-Type and invalid requests without creating a run", async () => {
     const calls: Array<[string, unknown]> = [];
     const { repo, runsDir, handle } = await startPlanServer(recordingHandlers(calls));
-    const plain = tempDir();
     const prompt = "Add dark mode";
 
-    const valid = JSON.stringify({ prompt });
+    const valid = JSON.stringify({ prompt, repo });
     expect((await post(handle, "/api/runs/plan", valid, "text/plain")).status).toBe(415);
     expect((await post(handle, "/api/runs/plan", valid, null)).status).toBe(415);
 
     for (const body of [
       "{nope",
       "",
-      JSON.stringify({ prompt: "  \n " }),
-      JSON.stringify({ prompt: 7 }),
-      JSON.stringify({ prompt, workspace: "all" }),
-      JSON.stringify({ prompt, repo: "  " }),
-      JSON.stringify({ prompt, repo: join(repo, "missing") }),
-      JSON.stringify({ prompt, repo: join(repo, "README.md") }),
-      JSON.stringify({ prompt, repo: plain }),
-      JSON.stringify({ prompt, thinking: "extreme" }),
-      JSON.stringify({ prompt, autoApprove: "true" }),
-      JSON.stringify({ prompt, autoApprove: null }),
-      JSON.stringify({ prompt, base: "no-such-branch" }),
+      JSON.stringify({ prompt: "  \n ", repo }),
+      JSON.stringify({ prompt: 7, repo }),
+      JSON.stringify({ prompt, repo, workspace: "all" }),
+      JSON.stringify({ prompt, repo, thinking: "extreme" }),
+      JSON.stringify({ prompt, repo, autoApprove: "true" }),
+      JSON.stringify({ prompt, repo, autoApprove: null }),
+      JSON.stringify({ prompt, repo, base: "no-such-branch" }),
     ]) {
       const res = await post(handle, "/api/runs/plan", body);
       expect({ body, status: res.status }).toEqual({ body, status: 400 });
@@ -775,11 +770,36 @@ describe("plan", () => {
     expect(readdirSync(runsDir)).toEqual([]);
   });
 
-  test("answers 202 for the server cwd while planning is pending, then records failure", async () => {
+  test("requires an explicit repository instead of falling back to the server cwd", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const { repo, runsDir, handle } = await startPlanServer(recordingHandlers(calls));
+    const plain = tempDir();
+    const missing = join(plain, "missing");
+    const file = join(repo, "README.md");
+
+    for (const [path, error] of [
+      [undefined, "repo: Repository path is required"],
+      ["", "repo: Repository path is required"],
+      [" \t ", "repo: Repository path is required"],
+      [missing, `Cannot read repository at ${missing}`],
+      [file, `Repository path is not a directory: ${file}`],
+      [plain, `Repository at ${plain} is not inside a git repository`],
+    ] as const) {
+      const body = JSON.stringify({ prompt: "Add dark mode", repo: path });
+      const res = await post(handle, "/api/runs/plan", body);
+      expect({ path, status: res.status }).toEqual({ path, status: 400 });
+      expect(res.body.error).toContain(error);
+    }
+    expect(calls).toEqual([]);
+    expect(readdirSync(runsDir)).toEqual([]);
+  });
+
+  test("answers 202 while planning is pending, then records failure", async () => {
     const engine = Promise.withResolvers<TasksFile>();
     const { repo, runsDir, handle } = await startPlanServer({ plan: () => engine.promise });
 
-    const res = await post(handle, "/api/runs/plan", '{"prompt":"Add dark mode"}');
+    const request = JSON.stringify({ prompt: "Add dark mode", repo });
+    const res = await post(handle, "/api/runs/plan", request);
     const runId: string = res.body.run_id;
     expect(res).toEqual({
       status: 202,
@@ -813,7 +833,7 @@ describe("plan", () => {
   test("approves the planned run when autoApprove is requested", async () => {
     const calls: Array<[string, unknown]> = [];
     const handlers = recordingHandlers(calls);
-    const { runsDir, handle } = await startPlanServer({
+    const { repo, runsDir, handle } = await startPlanServer({
       ...handlers,
       plan: async (options) => {
         const statePath = join(options.runDir, "state.json");
@@ -826,7 +846,8 @@ describe("plan", () => {
       },
     });
 
-    const res = await post(handle, "/api/runs/plan", '{"prompt":"Ship it","autoApprove":true}');
+    const request = JSON.stringify({ prompt: "Ship it", repo, autoApprove: true });
+    const res = await post(handle, "/api/runs/plan", request);
     expect(res).toMatchObject({ status: 202, body: { status: "planning" } });
     await Bun.sleep(0);
     expect(calls.map(([name]) => name)).toEqual(["approve"]);

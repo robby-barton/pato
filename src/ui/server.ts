@@ -16,6 +16,7 @@ import {
 import { createUiEventsResponse } from "./events.ts";
 import { formatUiUrl } from "./lifecycle.ts";
 import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
+import { type DiscoveredRepo, discoverUiRepos } from "./repos.ts";
 import { getUiRunDetail, getUiRunDiff, listUiRuns, resolveUiRunsRoot, UiApiError } from "./runs.ts";
 
 export interface StartUiServerOptions {
@@ -28,6 +29,8 @@ export interface StartUiServerOptions {
   cwd?: string;
   /** Replaces engine action handlers, for tests. */
   actions?: Partial<UiActionHandlers>;
+  /** Replaces local repository discovery, for tests. */
+  discoverRepos?: () => DiscoveredRepo[];
   signal?: AbortSignal;
 }
 
@@ -110,7 +113,7 @@ function isTraversalSegment(segment: string): boolean {
 /** The one method an API route answers to; `undefined` for unknown routes. */
 function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
   const [, resource, id, sub, task, ...rest] = segments;
-  if (resource === "health" || resource === "events" || resource === "config") {
+  if (["health", "events", "config", "repos"].includes(resource ?? "")) {
     return id === undefined ? "GET" : undefined;
   }
   if (resource !== "runs" || rest.length > 0) return undefined;
@@ -161,7 +164,7 @@ async function handleApiPost(
 }
 
 async function handleApiGet(
-  { globalConfigPath, cwd = process.cwd() }: StartUiServerOptions,
+  { globalConfigPath, cwd = process.cwd(), discoverRepos }: StartUiServerOptions,
   runsRoot: string,
   dispatcher: UiActionDispatcher,
   segments: string[],
@@ -170,12 +173,20 @@ async function handleApiGet(
 ): Promise<Response> {
   const [, resource, id, sub, task, ...rest] = segments;
   const query = (name: string) => url.searchParams.get(name) ?? undefined;
+  const configPath = () =>
+    resolveConfigPath(globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG, cwd);
 
   if (resource === "health" && id === undefined) return Response.json({ ok: true });
   if (resource === "events" && id === undefined) return openEvents(query("runId"));
   if (resource === "config" && id === undefined) {
-    const path = resolveConfigPath(globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG, cwd);
-    return Response.json({ auto_approve: resolveGlobalAutoApprove({ globalConfigPath: path }) });
+    const autoApprove = resolveGlobalAutoApprove({ globalConfigPath: configPath() });
+    return Response.json({ auto_approve: autoApprove });
+  }
+  if (resource === "repos" && id === undefined) {
+    const repos = discoverRepos
+      ? discoverRepos()
+      : discoverUiRepos({ runsRoot, globalConfigPath: configPath() });
+    return Response.json({ repos });
   }
   if (resource === "runs" && rest.length === 0) {
     if (id === undefined) return Response.json({ runs: listUiRuns(runsRoot) });
