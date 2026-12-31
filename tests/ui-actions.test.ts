@@ -82,6 +82,7 @@ function forbiddenHandlers(calls: string[]): UiActionHandlers {
     createPr: forbid("createPr"),
     mergePr: forbid("mergePr"),
     prChecks: forbid("prChecks"),
+    prCapabilities: forbid("prCapabilities"),
   };
 }
 
@@ -102,6 +103,7 @@ const RUN_ACTIONS = {
   createPr: (d: UiActionDispatcher, id: string) => d.createPr(id, "{}"),
   mergePr: (d: UiActionDispatcher, id: string) => d.mergePr(id, "{}"),
   prChecks: (d: UiActionDispatcher, id: string) => d.prChecks(id),
+  prCapabilities: (d: UiActionDispatcher, id: string) => d.prCapabilities(id),
 };
 
 const EMPTY_MERGE: MergeRunResult = {
