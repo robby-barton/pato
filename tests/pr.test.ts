@@ -11,7 +11,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { runCli } from "../src/cli.ts";
+import { executePrCapabilitiesRun, runCli } from "../src/cli.ts";
+import { createDefaultAdapterRegistry } from "../src/engine/adapters/index.ts";
 import { runGit } from "../src/engine/git.ts";
 import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
@@ -32,6 +33,7 @@ import type { RunStatus, StateFileInput } from "../src/schemas.ts";
  *   PATO_GH_CREATE_EXISTS=<branch>            `gh pr create --head <branch>` reports "already exists"
  *   PATO_GH_FAIL_EDIT=<url>                   `gh pr edit <url>` exits 1 (the body is left unchanged)
  *   PATO_GH_CHECKS=pending|fail|error|none    `gh pr checks` reports that outcome (default: passing)
+ *   PATO_GH_PERMISSION=<permission>|error     `gh repo view` viewerPermission (default: WRITE)
  *
  * Created PRs are recorded under PATO_GH_STUB_DIR/prs.json for `gh pr view ... --json
  * number,url,state,mergeCommit`. `gh pr merge` really moves `main` in the bare `origin` remote
@@ -129,6 +131,16 @@ function handle() {
     return 0;
   }
 
+  if (group === "repo" && sub === "view") {
+    const permission = env.PATO_GH_PERMISSION || "WRITE";
+    if (permission === "error") {
+      console.error("HTTP 502: stubbed failure reading the repository");
+      return 1;
+    }
+    console.log(JSON.stringify({ viewerPermission: permission }));
+    return 0;
+  }
+
   if (group === "pr" && sub === "checks") {
     const mode = env.PATO_GH_CHECKS || "pass";
     if (mode === "error") {
@@ -221,6 +233,7 @@ const GH_ENV_KEYS = [
   "PATO_GH_CREATE_EXISTS",
   "PATO_GH_FAIL_EDIT",
   "PATO_GH_CHECKS",
+  "PATO_GH_PERMISSION",
 ] as const;
 
 interface GhCall {
@@ -1262,6 +1275,7 @@ describe("pato pr merge", () => {
 
         const [merge] = ghSubcommand("merge");
         expect(merge!.argv).toContain(`--${method}`);
+        expect(merge!.argv).not.toContain("--admin");
         expect(merge!.argv.includes("--delete-branch")).toBe(deletes);
         expect(await remoteHasBranch(repo.path, repo.branch)).toBe(!deletes);
         expect(await remoteHasBranch(repo.remotes.origin!, repo.branch)).toBe(!deletes);
@@ -1313,6 +1327,48 @@ describe("pato pr merge", () => {
     TEST_TIMEOUT_MS,
   );
 
+  for (const mode of ["pass", "none"] as const) {
+    test(
+      `passes --admin to gh pr merge when required checks report "${mode}"`,
+      async () => {
+        const fixture = await createMergeRun(`run-merge-admin-${mode}`);
+        expect((await runPato(["pr", fixture.run.runId])).code).toBe(0);
+        setGhEnv({ PATO_GH_CHECKS: mode });
+
+        const result = await runPato(["pr", "merge", fixture.run.runId, "--admin"]);
+        expect(result.err).toBe("");
+        expect(result.code).toBe(0);
+        const [merge] = ghSubcommand("merge");
+        expect(merge!.argv).toContain("--admin");
+        expect(merge!.argv).toContain("--squash");
+        await expectMergedState(fixture);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  }
+
+  for (const [mode, message] of [
+    ["pending", "required checks have not completed: build (IN_PROGRESS)"],
+    ["fail", "required checks failed or were cancelled: build (FAILURE)"],
+  ] as const) {
+    test(
+      `refuses an --admin merge when required checks report "${mode}"`,
+      async () => {
+        const { run } = await createMergeRun(`run-merge-admin-${mode}`);
+        expect((await runPato(["pr", run.runId])).code).toBe(0);
+        const before = readFileSync(run.statePath, "utf-8");
+        setGhEnv({ PATO_GH_CHECKS: mode });
+
+        const result = await runPato(["pr", "merge", run.runId, "--admin"]);
+        expect(result.code).toBe(1);
+        expect(result.err).toContain(message);
+        expect(ghSubcommand("merge")).toHaveLength(0);
+        expect(readFileSync(run.statePath, "utf-8")).toBe(before);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  }
+
   test(
     "removes the run's real task worktrees and runner refs",
     async () => {
@@ -1352,7 +1408,7 @@ describe("pato pr merge", () => {
       );
       expect(external.exitCode).toBe(0);
 
-      const result = await runPato(["pr", "merge", run.runId, "--rebase"]);
+      const result = await runPato(["pr", "merge", run.runId, "--rebase", "--admin"]);
       expect(result.code).toBe(0);
       expect(result.out).toContain("reconciled: already merged on GitHub");
       // Only the external merge ran.
@@ -1420,12 +1476,17 @@ describe("pato pr merge", () => {
         [["merge", run.runId, "--remote="], "--remote must be a non-empty string"],
         [["merge", run.runId, "--fast"], "Unknown flag: --fast"],
         [["merge"], "Usage: pato pr merge <run-id>"],
-        ...["--squash", "--merge", "--rebase", "--delete-branch", "--no-delete-branch"].map(
-          (flag): [string[], string] => [
-            [run.runId, flag],
-            `${flag} is only supported by "pato pr merge"`,
-          ],
-        ),
+        ...[
+          "--squash",
+          "--merge",
+          "--rebase",
+          "--delete-branch",
+          "--no-delete-branch",
+          "--admin",
+        ].map((flag): [string[], string] => [
+          [run.runId, flag],
+          `${flag} is only supported by "pato pr merge"`,
+        ]),
       ];
 
       for (const [argv, message] of rejected) {
@@ -1438,4 +1499,61 @@ describe("pato pr merge", () => {
     },
     TEST_TIMEOUT_MS,
   );
+});
+
+// ============================================================================
+// Admin capability
+// ============================================================================
+
+describe("executePrCapabilitiesRun", () => {
+  const probe = (runId: string) =>
+    executePrCapabilitiesRun({
+      runId,
+      cwd: runsDir,
+      runsDir,
+      adapters: createDefaultAdapterRegistry(),
+      runner: createOfflineRunner(),
+    });
+  const probedPaths = () =>
+    ghCalls()
+      .filter((call) => call.argv[0] === "repo" && call.argv[1] === "view")
+      .map((call) => call.cwd);
+
+  for (const [permission, canAdmin] of [
+    ["ADMIN", true],
+    ["MAINTAIN", false],
+    ["error", false],
+  ] as const) {
+    test(
+      `reports canAdmin ${canAdmin} in the run's repository when gh answers ${permission}`,
+      async () => {
+        const { repo, run } = await createMergeRun(`run-capability-${permission.toLowerCase()}`);
+        setGhEnv({ PATO_GH_PERMISSION: permission });
+
+        expect(await probe(run.runId)).toEqual({ canAdmin });
+        expect(probedPaths()).toEqual([repo.path]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  }
+
+  test(
+    "falls back to the repository in state.json when tasks.json is absent",
+    async () => {
+      const { repo, run } = await createMergeRun("run-capability-no-tasks");
+      rmSync(join(run.runDir, "tasks.json"));
+      setGhEnv({ PATO_GH_PERMISSION: "ADMIN" });
+
+      expect(await probe(run.runId)).toEqual({ canAdmin: true });
+      expect(probedPaths()).toEqual([repo.path]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test("reports canAdmin false without calling gh when the run cannot be resolved", async () => {
+    setGhEnv({ PATO_GH_PERMISSION: "ADMIN" });
+
+    expect(await probe("run-capability-missing")).toEqual({ canAdmin: false });
+    expect(ghCalls()).toEqual([]);
+  });
 });

@@ -279,6 +279,10 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
       { flag: "--rebase", description: "pr merge: rebase and merge" },
       { flag: "--delete-branch", description: "pr merge: delete the feature branch (default)" },
       { flag: "--no-delete-branch", description: "pr merge: keep the feature branch" },
+      {
+        flag: "--admin",
+        description: "pr merge: bypass review rulesets once required checks pass",
+      },
     ],
     examples: [
       "pato pr 7ee25a7 --dry-run",

@@ -61,6 +61,7 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
     "--rebase",
     "--delete-branch",
     "--no-delete-branch",
+    "--admin",
   ],
   abort: [],
   prune: [

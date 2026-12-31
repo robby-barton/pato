@@ -71,11 +71,13 @@ import {
 import { createInitialPlanningState, getPlanLogPath, runPlanner } from "./engine/planner.ts";
 import {
   type CheckRunPrsResult,
+  checkRunPrCapabilities,
   checkRunPrs,
   type ExecutePrMergeResult,
   type ExecutePrResult,
   executePr,
   executePrMerge,
+  type PrCapabilities,
   type PrCommandRunner,
   type PrMergeMethod,
   type PrTarget,
@@ -238,6 +240,7 @@ const BOOLEAN_FLAGS = new Set([
   "--delete-branch",
   "--no-delete-branch",
   "--keep-branch",
+  "--admin",
   "--draft",
   "--dry-run",
   "--help",
@@ -3627,11 +3630,37 @@ export async function executePrChecksRun(
   return checkRunPrs({ runId, state, targets, remote: options.remote, runner: options.runner });
 }
 
+/**
+ * Reports whether the GitHub user is an admin of the run's target repositories.
+ * Never throws: an unresolvable run or repository means `canAdmin: false`.
+ */
+export async function executePrCapabilitiesRun(
+  options: EngineRunActionOptions & { runner?: PrCommandRunner },
+): Promise<PrCapabilities> {
+  try {
+    const { paths, state } = loadRunByInput(options.runId, options);
+    let targets: PrTarget[];
+    if (existsSync(paths.tasksPath)) {
+      ({ targets } = await loadPrRun(options));
+    } else {
+      // Only the repo paths matter here; `repo_root` alone records no branches.
+      const root = state.repo_root;
+      const fallback: ReposMap =
+        root === undefined ? {} : { default: { path: root, base_branch: "", feature_branch: "" } };
+      targets = Object.entries(state.repos ?? fallback).map(([alias, repo]) => ({ alias, repo }));
+    }
+    return await checkRunPrCapabilities({ targets, runner: options.runner });
+  } catch {
+    return { canAdmin: false };
+  }
+}
+
 /** Merges a completed run's pull requests, cleans up its worktrees, and records the merge. */
 export async function executePrMergeRun(
   options: EngineRunActionOptions & {
     method?: PrMergeMethod;
     deleteBranch?: boolean;
+    admin?: boolean;
     remote?: string;
     runner?: PrCommandRunner;
   },
@@ -3645,6 +3674,7 @@ export async function executePrMergeRun(
     targets,
     method: options.method,
     deleteBranch: options.deleteBranch,
+    admin: options.admin,
     remote: options.remote,
     runner: options.runner,
     cleanupWorktrees: async (repoRoot, id, tasks) => {
@@ -3678,6 +3708,7 @@ const PR_MERGE_ONLY_FLAGS = [
   ...PR_MERGE_METHODS.map((method) => `--${method}`),
   "--delete-branch",
   "--no-delete-branch",
+  "--admin",
 ];
 const PR_CREATE_ONLY_FLAGS = ["--draft", "--title", "--dry-run"];
 
@@ -3703,7 +3734,7 @@ async function handlePrMerge(
   const rawRunId = args[0];
   if (!rawRunId) {
     throw new Error(
-      "Usage: pato pr merge <run-id> [--squash|--merge|--rebase] [--delete-branch|--no-delete-branch] [--remote <name>]",
+      "Usage: pato pr merge <run-id> [--squash|--merge|--rebase] [--delete-branch|--no-delete-branch] [--admin] [--remote <name>]",
     );
   }
   const createOnly = PR_CREATE_ONLY_FLAGS.find((flag) => flags.has(flag));
@@ -3727,6 +3758,7 @@ async function handlePrMerge(
     runId: rawRunId,
     method: methods[0] ?? "squash",
     deleteBranch: !flags.has("--no-delete-branch"),
+    admin: flags.has("--admin"),
     remote: parsePrRemote(flags),
     runner: deps.prCommandRunner,
     warn: (message) => deps.stderr(`[warn] ${message}\n`),
