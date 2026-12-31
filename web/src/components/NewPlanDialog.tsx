@@ -1,5 +1,6 @@
 import { Loader2, Plus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { RepoPicker } from "@/components/RepoPicker";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -16,14 +17,14 @@ import {
   getErrorMessage,
   THINKING_LEVELS,
   validatePlanPrompt,
+  validatePlanRepo,
 } from "@/lib/actions-utils";
-import { fetchUiConfig, planRun } from "@/lib/api";
+import { type DiscoveredRepo, fetchRepos, fetchUiConfig, planRun } from "@/lib/api";
+import { fallbackRecentRepos, getDefaultSelectedRepo } from "@/lib/repo-picker-utils";
 import type { PlanRunResponse, ThinkingLevel } from "@/lib/types";
 
 export const FIELD_CLASSES =
   "w-full rounded-lg border border-input bg-transparent px-2.5 text-base sm:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
-
-const MAX_REPO_SUGGESTIONS = 5;
 
 export function planDescription(autoApprove: boolean): string {
   return autoApprove
@@ -54,6 +55,54 @@ export function AutoApproveField({
   );
 }
 
+/** The dialog's form; `children` are the fields between the repository picker and the footer. */
+export function NewPlanForm({
+  repos,
+  reposLoading,
+  repo,
+  submitting,
+  onRepoChange,
+  onSubmit,
+  children,
+}: {
+  repos: readonly DiscoveredRepo[];
+  reposLoading: boolean;
+  repo: string;
+  submitting: boolean;
+  onRepoChange: (repo: string) => void;
+  onSubmit: (event: React.FormEvent) => void;
+  children?: React.ReactNode;
+}) {
+  const repoError = validatePlanRepo(repo);
+  return (
+    <form onSubmit={onSubmit}>
+      <fieldset disabled={submitting} className="flex min-w-0 flex-col gap-4">
+        <div className="space-y-1">
+          <RepoPicker
+            repos={repos}
+            value={repo}
+            loading={reposLoading}
+            disabled={submitting}
+            invalid={repoError !== null}
+            onChange={onRepoChange}
+          />
+          {repoError !== null && <p className="text-xs text-destructive">{repoError}</p>}
+        </div>
+        {children}
+        <DialogFooter>
+          <DialogClose asChild>
+            <Button variant="outline">Cancel</Button>
+          </DialogClose>
+          <Button type="submit" disabled={submitting || repoError !== null}>
+            {submitting ? <Loader2 className="animate-spin" /> : <Plus />}
+            Create plan
+          </Button>
+        </DialogFooter>
+      </fieldset>
+    </form>
+  );
+}
+
 interface NewPlanDialogProps {
   recentRepos: string[];
   onCreated: (result: PlanRunResponse) => void;
@@ -62,6 +111,9 @@ interface NewPlanDialogProps {
 export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
   const [open, setOpen] = useState(false);
   const [repo, setRepo] = useState("");
+  const [fetchedRepos, setFetchedRepos] = useState<DiscoveredRepo[] | null>(null);
+  const [reposLoading, setReposLoading] = useState(false);
+  const repoTouched = useRef(false);
   const [prompt, setPrompt] = useState("");
   const [base, setBase] = useState("");
   const [thinking, setThinking] = useState<ThinkingLevel | "">("");
@@ -81,13 +133,30 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
       (config) => setGlobalAutoApprove(config.auto_approve),
       () => {}, // The default only pre-fills the checkbox, so a failure never blocks planning.
     );
+    setFetchedRepos(null);
+    setReposLoading(true);
+    fetchRepos(controller.signal)
+      .then(
+        ({ repos }) => {
+          if (controller.signal.aborted) return;
+          setFetchedRepos(repos);
+          if (!repoTouched.current) {
+            setRepo((current) => current || getDefaultSelectedRepo(repos));
+          }
+        },
+        () => {}, // The picker falls back to the recent repos.
+      )
+      .finally(() => {
+        if (!controller.signal.aborted) setReposLoading(false);
+      });
     return () => controller.abort();
   }, [open]);
 
   const changeOpen = (next: boolean) => {
     if (submitting) return;
     if (next) {
-      setRepo(recentRepos[0] ?? "");
+      setRepo(getDefaultSelectedRepo(fallbackRecentRepos(recentRepos)));
+      repoTouched.current = false;
       setAutoApproveOverride(undefined);
     }
     setPromptTouched(false);
@@ -126,105 +195,85 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
           New Plan
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-lg" showCloseButton={!submitting}>
+      <DialogContent
+        className="sm:max-w-lg"
+        showCloseButton={!submitting}
+        onEscapeKeyDown={(event) => {
+          // An open repository list takes Escape first, leaving the dialog open.
+          const target = event.target as Element;
+          if (target.matches('[role="combobox"][aria-expanded="true"]')) event.preventDefault();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>New plan</DialogTitle>
           <DialogDescription>{planDescription(autoApprove)}</DialogDescription>
         </DialogHeader>
-        <form onSubmit={submit}>
-          <fieldset disabled={submitting} className="flex min-w-0 flex-col gap-4">
-            <div className="space-y-1">
-              <label className="block space-y-1">
-                <span>Repository path</span>
-                <input
-                  type="text"
-                  className={`${FIELD_CLASSES} h-8 font-mono`}
-                  placeholder="Leave blank to use the server's directory"
-                  value={repo}
-                  onChange={(event) => setRepo(event.target.value)}
-                />
-              </label>
-              <div className="flex flex-wrap gap-1 empty:hidden">
-                {recentRepos.slice(0, MAX_REPO_SUGGESTIONS).map((path) => (
-                  <Button
-                    key={path}
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="max-w-full font-mono"
-                    title={path}
-                    onClick={() => setRepo(path)}
-                  >
-                    <span className="truncate">{path}</span>
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <div className="space-y-1">
-              <label className="block space-y-1">
-                <span>Prompt</span>
-                <textarea
-                  className={`${FIELD_CLASSES} min-h-24 py-1.5 sm:min-h-28`}
-                  placeholder="What should be built or changed?"
-                  value={prompt}
-                  aria-invalid={promptError !== null}
-                  onChange={(event) => setPrompt(event.target.value)}
-                  onBlur={() => setPromptTouched(true)}
-                />
-              </label>
-              {promptError !== null && <p className="text-xs text-destructive">{promptError}</p>}
-            </div>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="min-w-0 space-y-1">
-                <span>Base branch (optional)</span>
-                <input
-                  type="text"
-                  className={`${FIELD_CLASSES} h-8 font-mono`}
-                  placeholder="Current branch"
-                  value={base}
-                  onChange={(event) => setBase(event.target.value)}
-                />
-              </label>
-              <label className="min-w-0 space-y-1">
-                <span>Thinking level</span>
-                <select
-                  className={`${FIELD_CLASSES} h-8`}
-                  value={thinking}
-                  onChange={(event) => setThinking(event.target.value as ThinkingLevel | "")}
-                >
-                  <option value="">Default</option>
-                  {THINKING_LEVELS.map((level) => (
-                    <option key={level} value={level}>
-                      {level}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <AutoApproveField
-              checked={autoApprove}
-              enabledGlobally={globalAutoApprove}
-              onChange={setAutoApproveOverride}
-            />
-            {submitError !== null && (
-              <p
-                role="alert"
-                className="rounded-md bg-destructive/10 p-2 text-xs wrap-anywhere whitespace-pre-wrap text-destructive"
+        <NewPlanForm
+          repos={fetchedRepos ?? fallbackRecentRepos(recentRepos)}
+          reposLoading={reposLoading}
+          repo={repo}
+          submitting={submitting}
+          onRepoChange={(path) => {
+            repoTouched.current = true;
+            setRepo(path);
+          }}
+          onSubmit={submit}
+        >
+          <div className="space-y-1">
+            <label className="block space-y-1">
+              <span>Prompt</span>
+              <textarea
+                className={`${FIELD_CLASSES} min-h-24 py-1.5 sm:min-h-28`}
+                placeholder="What should be built or changed?"
+                value={prompt}
+                aria-invalid={promptError !== null}
+                onChange={(event) => setPrompt(event.target.value)}
+                onBlur={() => setPromptTouched(true)}
+              />
+            </label>
+            {promptError !== null && <p className="text-xs text-destructive">{promptError}</p>}
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="min-w-0 space-y-1">
+              <span>Base branch (optional)</span>
+              <input
+                type="text"
+                className={`${FIELD_CLASSES} h-8 font-mono`}
+                placeholder="Current branch"
+                value={base}
+                onChange={(event) => setBase(event.target.value)}
+              />
+            </label>
+            <label className="min-w-0 space-y-1">
+              <span>Thinking level</span>
+              <select
+                className={`${FIELD_CLASSES} h-8`}
+                value={thinking}
+                onChange={(event) => setThinking(event.target.value as ThinkingLevel | "")}
               >
-                {submitError}
-              </p>
-            )}
-            <DialogFooter>
-              <DialogClose asChild>
-                <Button variant="outline">Cancel</Button>
-              </DialogClose>
-              <Button type="submit">
-                {submitting ? <Loader2 className="animate-spin" /> : <Plus />}
-                Create plan
-              </Button>
-            </DialogFooter>
-          </fieldset>
-        </form>
+                <option value="">Default</option>
+                {THINKING_LEVELS.map((level) => (
+                  <option key={level} value={level}>
+                    {level}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <AutoApproveField
+            checked={autoApprove}
+            enabledGlobally={globalAutoApprove}
+            onChange={setAutoApproveOverride}
+          />
+          {submitError !== null && (
+            <p
+              role="alert"
+              className="rounded-md bg-destructive/10 p-2 text-xs wrap-anywhere whitespace-pre-wrap text-destructive"
+            >
+              {submitError}
+            </p>
+          )}
+        </NewPlanForm>
       </DialogContent>
     </Dialog>
   );
