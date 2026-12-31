@@ -180,6 +180,10 @@ export function validatePlanPrompt(prompt: string): string | null {
   return prompt.trim() ? null : "Enter a prompt describing what to plan.";
 }
 
+export function validatePlanRepo(repo: string): string | null {
+  return repo.trim() ? null : "Select or enter a repository path.";
+}
+
 /** Blank optional fields are left out, so that the server applies its defaults. */
 export function buildPlanRequest(input: {
   prompt: string;
@@ -188,11 +192,10 @@ export function buildPlanRequest(input: {
   thinking: ThinkingLevel | "";
   autoApprove?: boolean;
 }): PlanRunRequest {
-  const repo = input.repo.trim();
   const base = input.base.trim();
   return {
     prompt: input.prompt.trim(),
-    ...(repo ? { repo } : {}),
+    repo: input.repo.trim(),
     ...(base ? { base } : {}),
     ...(input.thinking ? { thinking: input.thinking } : {}),
     ...(input.autoApprove !== undefined ? { autoApprove: input.autoApprove } : {}),

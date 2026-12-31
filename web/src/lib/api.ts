@@ -14,6 +14,7 @@ import type {
   PlanRunResponse,
   PruneRunsRequest,
   PruneRunsResponse,
+  ReposResponse,
   RunDiffResponse,
   RunLogsResponse,
   RunPrChecksResponse,
@@ -24,6 +25,8 @@ import type {
   UiConfigResponse,
   UiRunDetail,
 } from "./types.ts";
+
+export type { DiscoveredRepo, ReposResponse } from "./types.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -80,6 +83,10 @@ export function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
 
 export function fetchUiConfig(signal?: AbortSignal): Promise<UiConfigResponse> {
   return requestJson("/api/config", signal);
+}
+
+export function fetchRepos(signal?: AbortSignal): Promise<ReposResponse> {
+  return requestJson("/api/repos", signal);
 }
 
 export function fetchRuns(signal?: AbortSignal): Promise<RunsListResponse> {
