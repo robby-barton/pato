@@ -16,6 +16,8 @@ import {
   appendRelatedPrsSection,
   buildPrBody,
   buildPrTitle,
+  checkRepoAdminCapability,
+  checkRunPrCapabilities,
   checkRunPrs,
   defaultPrCommandRunner,
   evaluateRequiredPrChecks,
@@ -2574,7 +2576,7 @@ function createMergeRunner(
 async function mergeWithMock(
   mock: ReturnType<typeof createMockRunner>,
   stateOverrides: Partial<StateFileInput> = {},
-  options: { method?: "squash" | "merge" | "rebase"; deleteBranch?: boolean } = {},
+  options: { method?: "squash" | "merge" | "rebase"; deleteBranch?: boolean; admin?: boolean } = {},
 ) {
   const root = createTempDir("pato-pr-merge-");
   const state = makeState(stateOverrides);
@@ -3076,5 +3078,131 @@ describe("checkRunPrs", () => {
     const result = await checkRepos([], {});
     expect(result).toMatchObject({ status: "unavailable", mergeable: false });
     expect(result.reason).toContain("no target repositories");
+  });
+});
+
+// ============================================================================
+// Admin bypass and capabilities
+// ============================================================================
+
+describe("executePrMerge with admin: true", () => {
+  test.each([
+    ["required checks are green", ok(checksJson(BUILD_PASS, DOCS_SKIP)), "squash", true],
+    ["no required checks exist", fail("no required checks reported"), "rebase", false],
+  ] as const)("passes --admin when %s", async (_label, checks, method, deleteBranch) => {
+    const mock = createMergeRunner("OPEN", checks);
+    const run = await mergeWithMock(mock, {}, { admin: true, method, deleteBranch });
+    await run.promise;
+
+    expect(mock.ghCalls("checks")).toHaveLength(1);
+    expect(mock.ghCalls("merge").map((c) => c.args)).toEqual([
+      [
+        "pr",
+        "merge",
+        "31",
+        "--repo",
+        "github.com/acme/default",
+        `--${method}`,
+        ...(deleteBranch ? ["--delete-branch"] : []),
+        "--admin",
+      ],
+    ]);
+  });
+
+  test.each([
+    check("lint", "PENDING", "pending"),
+    check("deploy", "QUEUED", "pending"),
+    LINT_PENDING,
+    UNIT_FAIL,
+    E2E_CANCEL,
+  ])("blocks before gh pr merge on $name ($state)", async (blocking) => {
+    const mock = createMergeRunner("OPEN", ok(checksJson(BUILD_PASS, blocking)));
+    const run = await mergeWithMock(mock, {}, { admin: true });
+    const error = await captureRejection(run.promise);
+
+    expect(error).toBeInstanceOf(PrPreflightError);
+    expect(error.message).toContain(`${blocking.name} (${blocking.state})`);
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+    expect(readStateFile(run.statePath).merged_at).toBeNull();
+  });
+
+  test("reconciles a merged PR without reading checks or merging", async () => {
+    const mock = createMergeRunner("MERGED", ok(checksJson(UNIT_FAIL)));
+    const run = await mergeWithMock(mock, {}, { admin: true });
+
+    expect((await run.promise).reconciled).toBe(true);
+    expect(mock.ghCalls("checks")).toHaveLength(0);
+    expect(mock.ghCalls("merge")).toHaveLength(0);
+  });
+});
+
+const permission = (viewerPermission: string) => ok(JSON.stringify({ viewerPermission }));
+
+describe("checkRepoAdminCapability", () => {
+  test("is true for ADMIN and queries the repo at cwd", async () => {
+    const mock = createMockRunner({ gh: () => permission("ADMIN") });
+
+    expect(await checkRepoAdminCapability("/repos/api", { runner: mock.runner })).toEqual({
+      canAdmin: true,
+    });
+    expect(mock.calls).toEqual([
+      { tool: "gh", args: ["repo", "view", "--json", "viewerPermission"], cwd: "/repos/api" },
+    ]);
+  });
+
+  test.each([
+    ["WRITE", permission("WRITE")],
+    ["MAINTAIN", permission("MAINTAIN")],
+    ["READ", permission("READ")],
+    ["a missing field", ok("{}")],
+    ["null JSON", ok("null")],
+    ["malformed JSON", ok("not json")],
+    ["a non-zero exit", fail("HTTP 502", 1, permission("ADMIN").stdout)],
+  ])("is false for %s", async (_label, response) => {
+    const mock = createMockRunner({ gh: () => response });
+    expect(await checkRepoAdminCapability("/repos/api", { runner: mock.runner })).toEqual({
+      canAdmin: false,
+    });
+  });
+
+  test.each([
+    ["rejects", () => Promise.reject(new Error("spawn failed"))],
+    ["times out", () => new Promise<CommandResult>(() => {})],
+  ])("is false when the runner %s", async (_label, runGh) => {
+    const runner: PrCommandRunner = { runGit: async () => ok(), runGh };
+    expect(await checkRepoAdminCapability("/repos/api", { runner, timeoutMs: 5 })).toEqual({
+      canAdmin: false,
+    });
+  });
+});
+
+describe("checkRunPrCapabilities", () => {
+  async function capabilities(aliases: string[], permissions: Record<string, string>) {
+    const mock = createMockRunner({
+      gh: (_args, cwd) => permission(permissions[basename(cwd)]!),
+    });
+    const targets = makeTargets("/repos", aliases);
+    const result = await checkRunPrCapabilities({ targets, runner: mock.runner });
+    return { result, cwds: mock.calls.map((c) => c.cwd) };
+  }
+
+  test("is false without targets", async () => {
+    const { result, cwds } = await capabilities([], {});
+    expect(result).toEqual({ canAdmin: false });
+    expect(cwds).toEqual([]);
+  });
+
+  test("is true when every target repo is ADMIN, checking each path once", async () => {
+    const { result, cwds } = await capabilities(["api", "web", "api"], {
+      api: "ADMIN",
+      web: "ADMIN",
+    });
+    expect(result).toEqual({ canAdmin: true });
+    expect(cwds).toEqual(["/repos/api", "/repos/web"]);
+  });
+
+  test("is false when any target repo lacks ADMIN", async () => {
+    const { result } = await capabilities(["api", "web"], { api: "ADMIN", web: "MAINTAIN" });
+    expect(result).toEqual({ canAdmin: false });
   });
 });
