@@ -57,6 +57,17 @@ const JSON_OPTION: CommandOptionHelp = {
   description: "Print machine-readable JSON",
 };
 
+const E2E_AUTO_HEAL_OPTIONS: readonly CommandOptionHelp[] = [
+  {
+    flag: "--e2e-auto-heal",
+    description: "Let agents fix failing final E2E gates (overrides engine.e2e_auto_heal)",
+  },
+  {
+    flag: "--no-e2e-auto-heal",
+    description: "Only report failing final E2E gates, even if engine.e2e_auto_heal is true",
+  },
+];
+
 export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
   {
     name: "plan",
@@ -89,6 +100,7 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
         flag: "--no-auto-approve",
         description: "Wait for approval even if engine.auto_approve is true",
       },
+      ...E2E_AUTO_HEAL_OPTIONS,
     ],
     examples: [
       'pato plan "Add OAuth login with GitHub"',
@@ -111,7 +123,7 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     summary: "Approve a plan and start execution",
     usage: "pato approve <run-id> [options]",
     description: "Validate tasks.json of an awaiting_approval run and start executing its tasks.",
-    options: [FOREGROUND_OPTION],
+    options: [FOREGROUND_OPTION, ...E2E_AUTO_HEAL_OPTIONS],
     examples: ["pato approve 7ee25a7", "pato approve 7ee25a7 --foreground"],
   },
   {
@@ -120,20 +132,31 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     summary: "Reset stale tasks and restart execution",
     usage: "pato resume <run-id> [options]",
     description: "Continue an interrupted run: reset its stale tasks and restart the daemon.",
-    options: [FOREGROUND_OPTION],
+    options: [FOREGROUND_OPTION, ...E2E_AUTO_HEAL_OPTIONS],
     examples: ["pato resume 7ee25a7", "pato resume 7ee25a7 --foreground"],
   },
   {
     name: "retry",
     group: "Planning & Execution",
-    summary: "Retry a blocked task",
-    usage: "pato retry <run-id> <task-id> [options]",
-    description: "Reset a blocked task, unblock its dependents, and restart execution.",
+    summary: "Retry a blocked task or failed E2E gates",
+    usage: "pato retry <run-id> [<task-id>] [options]",
+    description:
+      "With <task-id>, reset that blocked task, unblock its dependents, and restart execution.\n" +
+      "Without it, re-run only the failed final E2E gates of a partial_failure run whose tasks\n" +
+      "are all merged; no task is reset.",
     options: [
-      { flag: "--skip-review", description: "Skip the reviewer for the retried task" },
+      {
+        flag: "--skip-review",
+        description: "Skip the reviewer for the retried task, or for E2E fixes without <task-id>",
+      },
       FOREGROUND_OPTION,
+      ...E2E_AUTO_HEAL_OPTIONS,
     ],
-    examples: ["pato retry 7ee25a7 t2", "pato retry 7ee25a7 t2 --skip-review --foreground"],
+    examples: [
+      "pato retry 7ee25a7 t2",
+      "pato retry 7ee25a7 t2 --skip-review --foreground",
+      "pato retry 7ee25a7 --foreground",
+    ],
   },
   {
     name: "status",

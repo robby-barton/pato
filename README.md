@@ -73,6 +73,7 @@ engine:
   max_concurrent_agents: 10
   max_concurrent_gates: 4
   auto_approve: false   # true: execute plans without waiting for `pato approve`
+  e2e_auto_heal: true   # false: report failing final E2E gates without agent healing
   worktree_root: "/tmp/pato-worktrees"
   # runs_dir: "~/.local/state/pato/runs"
 
@@ -93,7 +94,8 @@ roles:
 ```
 
 Repo-local gates (`<repo>/.pato/gates.yaml`) define the setup and path-scoped verification
-commands that run against each builder's changes.
+commands that run against each builder's changes, plus the final `e2e_gates`
+(see [Final E2E gates and auto-heal](#final-e2e-gates-and-auto-heal)).
 
 ## Quick start
 
@@ -138,15 +140,16 @@ clear error listing candidate runs.
 
 | Command | Purpose |
 | --- | --- |
-| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground] [--auto-approve \| --no-auto-approve]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
+| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground] [--auto-approve \| --no-auto-approve] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
 | `pato replan <run-id> "<feedback>"` | Revise an `awaiting_approval` plan with feedback |
-| `pato approve <run-id> [--foreground]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
+| `pato approve <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
 | `pato list [--here] [--json]` | List runs, newest first |
 | `pato status [<run-id>] [--all] [--json]` | Show run and task statuses (bare form: the active run in this repo) |
 | `pato show <run-id>` | Print the generated `plan.md` |
 | `pato logs [<run-id>] [options]` | Inspect agent and daemon logs (see below) |
-| `pato resume <run-id> [--foreground]` | Reset stale tasks and restart the daemon |
-| `pato retry <run-id> <task-id> [--skip-review] [--foreground]` | Retry a blocked task |
+| `pato resume <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Reset stale tasks and restart the daemon |
+| `pato retry <run-id> <task-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Retry a blocked task |
+| `pato retry <run-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Re-run only the failed final E2E gates |
 | `pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up (`--resolve` handles conflicts) |
 | `pato sync <run-id> [options]` | Update feature branches with their base branches (see below) |
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
@@ -177,6 +180,43 @@ As with `git`, help comes in two levels, and it is the authoritative, up-to-date
 pato help                 # overview of all commands
 pato help sync            # options and examples for `pato sync`
 pato prune --help         # same kind of page for `pato prune`; nothing is removed
+```
+
+### Final E2E gates and auto-heal
+
+Once every task has merged, pato runs each repository's `e2e_gates` (after `worktree_setup`) in an
+isolated worktree of its feature branch. If a gate fails, auto-heal (on by default) repairs it:
+
+1. A builder, given the whole plan, fixes the failure in a separate worktree. The matching
+   path-scoped `gates`, all `e2e_gates`, and the reviewer must pass.
+2. Failures are fed back for up to `builder.max_retries` retries, then an investigator either steers
+   up to `investigator.max_steered_attempts` more attempts or blocks.
+3. A passing fix is published to the feature branch by fast-forward only. Publication fails if the
+   branch moved, or if your checkout is on it with uncommitted changes.
+
+Each repository of a multi-repo run heals separately. Setup and Git errors fail without calling an
+agent. `pato status` shows healing progress, and `pato logs` shows the E2E logs.
+
+`engine.e2e_auto_heal` is resolved per repository: global config, then `.pato/gates.yaml`, then the
+`--e2e-auto-heal` / `--no-e2e-auto-heal` flag, which applies to that invocation only. When disabled,
+the gates still run and failures are reported.
+
+```yaml
+# <repo>/.pato/gates.yaml
+engine:
+  e2e_auto_heal: false
+e2e_gates:
+  - "bun run test:e2e"
+```
+
+`pato retry <run-id>` (no task ID) re-runs the gates, with a fresh healing budget, for a
+`partial_failure` run whose E2E gates failed and whose tasks are all merged. No task is reset.
+Multi-repo runs skip repositories whose earlier pass is still current. `--skip-review` skips the
+reviewer for fixes made during that retry.
+
+```bash
+pato retry <run-id>                                    # re-run and auto-heal in the background
+pato retry <run-id> --foreground --no-e2e-auto-heal    # only re-check the gates
 ```
 
 ### Merge conflicts (`pato merge --resolve`)
@@ -310,6 +350,8 @@ the log files under `<runs-dir>/<run-id>/logs/`:
 | `<task-id>.reviewer.<attempt>.jsonl` | Reviewer agent events for a task attempt |
 | `<task-id>.investigator.<attempt>.jsonl` | Investigator agent events for a task attempt |
 | `gate.<attempt>.jsonl` / `<task-id>.gate.<attempt>.jsonl` | Verification gate output, recognized by name **when present**. The current runner does not write standalone gate JSONL files, so these are usually absent. |
+| `e2e.<repoKey>.<role>.a<N>.jsonl` | E2E auto-heal builder, reviewer, or investigator events (`.repair.jsonl`: output repair) |
+| `e2e.<repoKey>.gate.a<N>.log` | Final E2E gate and healing verification output |
 
 Each file is classified by its name, and its format is chosen by its extension: `.jsonl` is an
 agent event stream, and `.log` is plain text.

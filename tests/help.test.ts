@@ -19,6 +19,8 @@ const COMMANDS_BY_GROUP = {
   Maintenance: ["abort", "prune", "version"],
 };
 
+const E2E_AUTO_HEAL_FLAGS = ["--e2e-auto-heal", "--no-e2e-auto-heal"];
+
 /** The command-specific flags each handler in `src/cli.ts` reads. */
 const EXPECTED_FLAGS: Record<string, string[]> = {
   plan: [
@@ -29,11 +31,12 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
     "--foreground",
     "--auto-approve",
     "--no-auto-approve",
+    ...E2E_AUTO_HEAL_FLAGS,
   ],
   replan: [],
-  approve: ["--foreground"],
-  resume: ["--foreground"],
-  retry: ["--skip-review", "--foreground"],
+  approve: ["--foreground", ...E2E_AUTO_HEAL_FLAGS],
+  resume: ["--foreground", ...E2E_AUTO_HEAL_FLAGS],
+  retry: ["--skip-review", "--foreground", ...E2E_AUTO_HEAL_FLAGS],
   status: ["--all", "--json"],
   list: ["--here", "--json"],
   show: [],
@@ -148,6 +151,14 @@ describe("help registry", () => {
         expect(parseCliArgs(exampleArgv(example)).positionals[0]).toBe(entry.name);
       }
     }
+  });
+
+  test("documents retry with an optional task id for E2E-only retry", () => {
+    const retry = entryFor("retry");
+    expect(retry.usage).toBe("pato retry <run-id> [<task-id>] [options]");
+    const positionals = retry.examples.map((example) => parseCliArgs(exampleArgv(example)));
+    expect(positionals.map((parsed) => parsed.positionals.length)).toEqual([3, 3, 2]);
+    expect(formatCommandHelp(retry)).toContain("re-run only the failed final E2E gates");
   });
 
   test("records defaults", () => {
