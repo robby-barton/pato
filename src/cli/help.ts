@@ -352,6 +352,28 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     examples: ["pato prune --dry-run", "pato prune --older-than 7d --keep 5"],
   },
   {
+    name: "upgrade",
+    group: "Maintenance",
+    summary: "Update the pato binary from GitHub Releases",
+    usage: "pato upgrade [options]",
+    description:
+      "Download a release binary, verify its SHA-256 checksum, replace this one, and restart\n" +
+      "a running pato ui. Stays on the unstable channel if installed from it, else uses stable.\n" +
+      "Homebrew installs are updated with brew; source checkouts only support --check.",
+    options: [
+      { flag: "--stable", description: "Target the latest stable release" },
+      { flag: "--unstable", description: "Target the rolling unstable prerelease" },
+      { flag: "--version", args: "<tag>", description: "Target a release tag, e.g. v0.1.0" },
+      { flag: "--check", description: "Report whether an update is available without installing" },
+      { flag: "--force", description: "Reinstall even if already up to date" },
+    ],
+    examples: [
+      "pato upgrade",
+      "pato upgrade --unstable --check",
+      "pato upgrade --version v0.1.0 --force",
+    ],
+  },
+  {
     name: "version",
     group: "Maintenance",
     summary: "Show version information",

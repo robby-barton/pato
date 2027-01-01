@@ -21,6 +21,7 @@ import {
   formatUnknownHelpCommandError,
   getCommandHelp,
 } from "./cli/help.ts";
+import { handleUpgradeCommand, type UpgradeDependencies } from "./commands/upgrade.ts";
 import {
   type CliConfigOverrides,
   expandTilde,
@@ -199,6 +200,8 @@ export interface CliDependencies {
   now?: () => Date;
   /** Replaces the directory `pato ui` serves the web UI from, for tests. */
   uiStaticDir?: string;
+  /** Replaces what `pato upgrade` reads from the running process, for tests. */
+  upgradeDeps?: Partial<UpgradeDependencies>;
 }
 
 export interface ParsedGlobalArgs {
@@ -272,6 +275,9 @@ const BOOLEAN_FLAGS = new Set([
   "--no-resolve",
   "--no-gates",
   "--resolve",
+  "--stable",
+  "--unstable",
+  "--check",
 ]);
 
 function isRecognizedOptionToken(token: string): boolean {
@@ -310,6 +316,17 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
     // `-n` is `--dry-run` for `prune` and `sync`, but takes a value (`--tail`) everywhere else.
     if (token === "-n" && (positionals[0] === "prune" || positionals[0] === "sync")) {
       flags.set(token, true);
+      continue;
+    }
+
+    // `--version` takes a release tag for `upgrade`, but prints the pato version everywhere else.
+    if (positionals[0] === "upgrade" && (token === "--version" || token.startsWith("--version="))) {
+      const inline = token !== "--version";
+      const value = inline ? token.slice("--version=".length) : argv[++i];
+      if (!value || (!inline && (value === "--" || isRecognizedOptionToken(value)))) {
+        throw new Error("Missing value for flag --version");
+      }
+      flags.set("--version", value);
       continue;
     }
 
@@ -5420,6 +5437,11 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
           stdinIsTTY: overrides.stdinIsTTY ?? (!captured && Boolean(process.stdin.isTTY)),
         });
       }
+      case "upgrade":
+        return await handleUpgradeCommand(restArgs, parsed.flags, {
+          ...deps,
+          ...overrides.upgradeDeps,
+        });
       case "version":
         if (restArgs.length > 0) {
           throw new Error(`Unexpected argument "${restArgs[0]}". Usage: pato version [--json]`);
