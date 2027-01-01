@@ -24,6 +24,8 @@ export interface CliConfigOverrides {
   thinking?: ThinkingLevel;
   /** Approve the plan without waiting for manual approval */
   autoApprove?: boolean;
+  /** Attempt to heal failing E2E gates with agents */
+  e2eAutoHeal?: boolean;
 }
 
 export interface LoadConfigOptions {
@@ -44,6 +46,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   max_concurrent_gates: 4,
   worktree_root: "/tmp/pato-worktrees",
   auto_approve: false,
+  e2e_auto_heal: true,
 };
 
 export const DEFAULT_DEFAULTS_CONFIG: DefaultsConfig = {
@@ -487,16 +490,7 @@ export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
     globalInput.engine as Record<string, unknown> | undefined,
   );
   engine = deepMerge(engine, repoInput.engine as Record<string, unknown> | undefined);
-
-  if (options.cliOverrides?.maxAgents !== undefined) {
-    engine.max_concurrent_agents = options.cliOverrides.maxAgents;
-  }
-  if (options.cliOverrides?.maxGates !== undefined) {
-    engine.max_concurrent_gates = options.cliOverrides.maxGates;
-  }
-  if (options.cliOverrides?.autoApprove !== undefined) {
-    engine.auto_approve = options.cliOverrides.autoApprove;
-  }
+  engine = applyCliEngineOverrides(engine, options.cliOverrides);
 
   // Merge defaults: built-in -> global -> repo-local
   let defaults = deepMerge(
@@ -647,6 +641,9 @@ function applyCliEngineOverrides(
   if (cliOverrides.autoApprove !== undefined) {
     next.auto_approve = cliOverrides.autoApprove;
   }
+  if (cliOverrides.e2eAutoHeal !== undefined) {
+    next.e2e_auto_heal = cliOverrides.e2eAutoHeal;
+  }
   return next;
 }
 
@@ -695,9 +692,9 @@ function applyThinkingOverrideToConfig(config: PatoConfig, thinking: ThinkingLev
  *
  * - Preserves baseConfig settings (e.g. engine.worktree_root, workspaces) unless
  *   overridden by the repo's gates file or CLI overrides.
- * - When the repo's gates file is missing, warns and either returns baseConfig
- *   as-is (`inheritBaseGatesIfMissing: true`) or clears gates/worktree_setup so
- *   gates do not leak across repos in multi-repo runs.
+ * - When the repo's gates file is missing, warns and either keeps baseConfig's
+ *   gates (`inheritBaseGatesIfMissing: true`) or clears gates/worktree_setup so
+ *   gates do not leak across repos in multi-repo runs. CLI overrides still apply.
  */
 export function resolveRepoConfig(
   baseConfig: PatoConfig,
@@ -708,23 +705,19 @@ export function resolveRepoConfig(
 
   if (!existsSync(gatesPath)) {
     options.warn?.(`Repo gates config not found at ${gatesPath}; defaulting to empty gates.`);
-    const cliThinking = options.cliOverrides?.thinking;
-    if (options.inheritBaseGatesIfMissing) {
-      return cliThinking !== undefined
-        ? applyThinkingOverrideToConfig(baseConfig, cliThinking)
-        : baseConfig;
-    }
-    // Shallow copy keeps the original role object references, so per-role
+    // Shallow copies keep the original role object references, so per-role
     // inheritance metadata remains available for subsequent resolutions.
-    const cleared = {
+    const overridden = {
       ...baseConfig,
-      worktree_setup: [],
-      gates: {},
-      e2e_gates: [],
+      engine: applyCliEngineOverrides(baseConfig.engine, options.cliOverrides),
     };
+    const fallback = options.inheritBaseGatesIfMissing
+      ? overridden
+      : { ...overridden, worktree_setup: [], gates: {}, e2e_gates: [] };
+    const cliThinking = options.cliOverrides?.thinking;
     return cliThinking !== undefined
-      ? applyThinkingOverrideToConfig(cleared, cliThinking)
-      : cleared;
+      ? applyThinkingOverrideToConfig(fallback, cliThinking)
+      : fallback;
   }
 
   const repoInput = loadRepoGatesFile(gatesPath, () => {});

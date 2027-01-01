@@ -102,6 +102,7 @@ function makeTestConfig(
       max_concurrent_gates: overrides?.maxGates ?? 2,
       worktree_root: worktreeRoot,
       auto_approve: false,
+      e2e_auto_heal: true,
     },
     defaults: {
       harness: "mock",

@@ -4,6 +4,7 @@ import {
   BaseRoleConfigSchema,
   E2eGateResultSchema,
   E2eGatesStateSchema,
+  E2eHealingStateSchema,
   GlobalConfigInputSchema,
   PartialBaseRoleConfigSchema,
   type RepoE2eGatesState,
@@ -611,5 +612,106 @@ describe("engine.auto_approve schemas", () => {
       worktree_root: "/tmp/worktrees",
     });
     expect(engine.auto_approve).toBe(false);
+  });
+});
+
+describe("engine.e2e_auto_heal schemas", () => {
+  test.each([
+    ["GlobalConfigInputSchema", GlobalConfigInputSchema],
+    ["RepoGatesConfigSchema", RepoGatesConfigSchema],
+  ])("%s accepts booleans, leaves omission undefined, and rejects non-booleans", (_, schema) => {
+    expect(schema.parse({ engine: { e2e_auto_heal: true } }).engine?.e2e_auto_heal).toBe(true);
+    expect(schema.parse({ engine: { e2e_auto_heal: false } }).engine?.e2e_auto_heal).toBe(false);
+    expect(schema.parse({ engine: {} }).engine?.e2e_auto_heal).toBeUndefined();
+    expect(schema.safeParse({ engine: { e2e_auto_heal: "false" } }).success).toBe(false);
+  });
+
+  test("ResolvedConfigSchema defaults an omitted e2e_auto_heal to true", () => {
+    const engine = ResolvedConfigSchema.shape.engine.parse({
+      max_concurrent_agents: 2,
+      max_concurrent_gates: 1,
+      worktree_root: "/tmp/worktrees",
+    });
+    expect(engine.e2e_auto_heal).toBe(true);
+  });
+});
+
+describe("E2E healing and verification state", () => {
+  const healing = {
+    phase: "reviewing",
+    attempts: 3,
+    investigated: true,
+    skip_review: false,
+    last_error: "reviewer rejected",
+    fix_commit: "fix-sha",
+    review_history: [{ attempt: 2, ref: "review-ref", approved: false, issues: ["missing test"] }],
+    worktree: { path: "/tmp/heal", branch: "pato/run-1/e2e-heal-abc" },
+  };
+  const metadata = {
+    verified_head: "head-sha",
+    gate_fingerprint: "fingerprint",
+    last_log: "e2e.abc.gate.a1.log",
+    healing,
+  };
+
+  test("parses legacy state without verification or healing metadata", () => {
+    const parsed = StateFileSchema.parse({
+      ...baseState,
+      e2e_gates: {
+        status: "failed",
+        results: [],
+        repos: { api: { status: "failed", results: [] } },
+      },
+    });
+    expect(parsed.e2e_gates).toEqual({
+      status: "failed",
+      results: [],
+      repos: { api: { status: "failed", results: [] } },
+    });
+    expect(StateFileSchema.parse(baseState).e2e_gates).toEqual({ status: "pending", results: [] });
+  });
+
+  test("preserves single-repo healing metadata", () => {
+    const e2eGates = { status: "failed", results: [], ...metadata };
+    const parsed = StateFileSchema.parse({ ...baseState, e2e_gates: e2eGates });
+    expect(parsed.e2e_gates).toEqual(e2eGates as typeof parsed.e2e_gates);
+  });
+
+  test("preserves per-repo healing metadata in multi-repo state", () => {
+    const e2eGates = {
+      status: "failed",
+      results: [],
+      repos: {
+        api: { status: "failed", results: [], ...metadata },
+        web: {
+          status: "passed",
+          results: [],
+          verified_head: "web-sha",
+          gate_fingerprint: "web-fingerprint",
+          healing: { phase: "healed", attempts: 1, investigated: false },
+        },
+      },
+    };
+    const parsed = StateFileSchema.parse({ ...baseState, e2e_gates: e2eGates });
+    expect(parsed.e2e_gates).toEqual(e2eGates as typeof parsed.e2e_gates);
+  });
+
+  test("rejects invalid healing values and empty metadata", () => {
+    const valid = { phase: "building", attempts: 0, investigated: false };
+    expect(E2eHealingStateSchema.safeParse(valid).success).toBe(true);
+    for (const invalid of [
+      { phase: "done" },
+      { attempts: -1 },
+      { attempts: 1.5 },
+      { worktree: { path: "", branch: "b" } },
+      { worktree: { path: "/tmp/heal", branch: "" } },
+    ]) {
+      expect(E2eHealingStateSchema.safeParse({ ...valid, ...invalid }).success).toBe(false);
+    }
+    for (const field of ["verified_head", "gate_fingerprint", "last_log"]) {
+      expect(
+        RepoE2eGatesStateSchema.safeParse({ status: "passed", results: [], [field]: "" }).success,
+      ).toBe(false);
+    }
   });
 });
