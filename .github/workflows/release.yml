@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        options: [unstable, stable]
+        default: unstable
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  # Stable runs are grouped per ref and never cancelled; newer unstable runs replace older ones.
+  group: release-${{ ((github.event_name == 'push' && github.ref_type == 'tag') || inputs.channel == 'stable') && github.ref || 'unstable' }}
+  cancel-in-progress: ${{ !((github.event_name == 'push' && github.ref_type == 'tag') || inputs.channel == 'stable') }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run ui:typecheck
+      - run: bun test
+
+      - name: Resolve release metadata
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          package_version=$(bun -e 'console.log((await Bun.file("package.json").json()).version)')
+          channel=unstable
+          prerelease=true
+          tag=unstable
+          version=$package_version
+          if [[ ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ) || "$INPUT_CHANNEL" == stable ]]; then
+            channel=stable
+            prerelease=false
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              tag=$GITHUB_REF_NAME
+            else
+              tag=v$package_version
+            fi
+            version=${tag#v}
+          fi
+          short_commit=$(git rev-parse --short "$GITHUB_SHA")
+          {
+            echo "CHANNEL=$channel"
+            echo "PRERELEASE=$prerelease"
+            echo "TAG=$tag"
+            echo "VERSION=$version"
+            echo "FULL_COMMIT=$GITHUB_SHA"
+            echo "SHORT_COMMIT=$short_commit"
+            echo "PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_ENV"
+
+      - run: bun run ui:build
+
+      - name: Cross-compile binaries
+        run: |
+          for target in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
+            bun run scripts/build-binary.ts --skip-ui-build \
+              --target "bun-$target" --outfile "dist/release/pato-$target" \
+              --version "$VERSION" --channel "$CHANNEL" --commit "$SHORT_COMMIT"
+          done
+
+      - name: Generate checksums
+        working-directory: dist/release
+        run: sha256sum pato-linux-x64 pato-linux-arm64 pato-darwin-arm64 pato-darwin-x64 > checksums.txt
+
+      - name: Generate release metadata
+        run: |
+          bun -e '
+            const { env } = process;
+            const metadata = {
+              version: env.VERSION,
+              channel: env.CHANNEL,
+              tag: env.TAG,
+              commit: env.FULL_COMMIT,
+              shortCommit: env.SHORT_COMMIT,
+              publishedAt: env.PUBLISHED_AT,
+              assets: [
+                "pato-linux-x64",
+                "pato-linux-arm64",
+                "pato-darwin-arm64",
+                "pato-darwin-x64",
+                "checksums.txt",
+              ],
+            };
+            await Bun.write("dist/release/release-metadata.json", JSON.stringify(metadata, null, 2));
+          '
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "$CHANNEL" == stable ]]; then
+            if gh release view "$TAG" > /dev/null 2>&1; then
+              gh release edit "$TAG" --prerelease=false
+              gh release upload "$TAG" dist/release/* --clobber
+            else
+              gh release create "$TAG" dist/release/* --prerelease=false --generate-notes \
+                --title "$TAG" --target "$GITHUB_SHA"
+            fi
+          else
+            title="unstable ($SHORT_COMMIT, $PUBLISHED_AT)"
+            notes="Rolling prerelease of pato $VERSION, built from commit $FULL_COMMIT at $PUBLISHED_AT."
+            git tag -f unstable "$GITHUB_SHA"
+            git push -f origin refs/tags/unstable
+            if gh release view unstable > /dev/null 2>&1; then
+              gh release edit unstable --prerelease --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+              gh release upload unstable dist/release/* --clobber
+            else
+              gh release create unstable dist/release/* --prerelease --target "$GITHUB_SHA" \
+                --title "$title" --notes "$notes"
+            fi
+          fi
