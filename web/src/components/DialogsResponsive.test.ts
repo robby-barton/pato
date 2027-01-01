@@ -22,6 +22,12 @@ describe("Dialog responsive classes", () => {
     ]);
   });
 
+  test("does not scale-animate on open so 16px inputs stay >= 16px on iOS", () => {
+    const names = DIALOG_CONTENT_CLASSES.split(" ");
+    expect(names).not.toContain("data-open:zoom-in-95");
+    expect(names).not.toContain("data-closed:zoom-out-95");
+  });
+
   test("reserves room for the close button in the header", () => {
     const html = renderToStaticMarkup(createElement(DialogHeader, { className: "text-left" }));
     expectClasses(/class="([^"]*)"/.exec(html)?.[1], ["pr-8", "text-left"]);
@@ -53,8 +59,8 @@ describe("modal form fields", () => {
   test.each([
     ["New Plan fields", FIELD_CLASSES],
     ["Prune age input", AGE_INPUT_CLASSES],
-  ])("%s use 16px text on phones so iOS does not zoom", (_name, classes) => {
-    expectClasses(classes, ["text-base", "sm:text-sm"]);
+  ])("%s use 16px text on touch devices so iOS does not zoom", (_name, classes) => {
+    expectClasses(classes, ["text-base", "pointer-fine:text-sm"]);
   });
 
   test("stacks the age label on phones without flexing the input vertically", () => {
