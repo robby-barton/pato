@@ -23,7 +23,8 @@
     "ui:dev": "bun --cwd web run dev",
     "ui:build": "bun --cwd web run build",
     "ui:typecheck": "bun --cwd web run typecheck",
-    "build:binary": "bun run scripts/build-binary.ts"
+    "build:binary": "bun run scripts/build-binary.ts",
+    "install:local": "bun run scripts/install-local.ts"
   },
   "dependencies": {
     "picomatch": "^4.0.2",
