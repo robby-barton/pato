@@ -23,6 +23,12 @@ import {
   toSyncJson,
 } from "../cli.ts";
 import { type CliConfigOverrides, expandTilde, resolveAutoApprove } from "../config.ts";
+import {
+  type Discussion,
+  getDiscussion,
+  recordSpawnedRun,
+  resolveDiscussionsDir,
+} from "../discussions/store.ts";
 import { createDefaultAdapterRegistry } from "../engine/adapters/index.ts";
 import { branchExists, getCurrentBranch, getRepoRoot } from "../engine/git.ts";
 import { createInitialPlanningState, getPlanLogPath, runPlanner } from "../engine/planner.ts";
@@ -83,6 +89,7 @@ export const PlanBodySchema = z
     base: z.string().trim().min(1).optional(),
     thinking: ThinkingLevelSchema.optional(),
     autoApprove: z.boolean().optional(),
+    discussionId: z.string().trim().min(1).optional(),
   })
   .strict();
 
@@ -171,6 +178,9 @@ export interface UiActionDispatcherOptions {
   globalConfigPath?: string;
   cwd?: string;
   actions?: Partial<UiActionHandlers>;
+  discussionsDir?: string;
+  /** Called when planning from a discussion records the new run on it. */
+  onDiscussionUpdated?: (discussion: Discussion) => void;
 }
 
 export interface UiActionResponse {
@@ -557,6 +567,11 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
         resolve(cwd, expandTilde(body.repo)),
         body.base,
       );
+      const { discussionId } = body;
+      const discussionsDir = resolveDiscussionsDir(options);
+      if (discussionId !== undefined && !getDiscussion(discussionsDir, discussionId)) {
+        throw new UiApiError(404, "NOT_FOUND", `Discussion not found: ${discussionId}`);
+      }
 
       const { runId, runDir } = reserveRunDir(runsRoot, generateRunId(body.prompt));
       const featureBranch = `feat/${runId}`;
@@ -574,8 +589,13 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
           isSingleRepo: true,
           planLogPath,
           pid: process.pid,
+          discussionId,
         }),
       );
+      if (discussionId !== undefined) {
+        const discussion = recordSpawnedRun(discussionsDir, discussionId, runId);
+        options.onDiscussionUpdated?.(discussion);
+      }
 
       const cliOverrides: CliConfigOverrides = { thinking: body.thinking };
       if (body.autoApprove !== undefined) cliOverrides.autoApprove = body.autoApprove;
@@ -636,6 +656,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
           repo: gitRoot,
           base_branch: baseBranch,
           feature_branch: featureBranch,
+          ...(discussionId !== undefined ? { discussion_id: discussionId } : {}),
         },
       };
     },

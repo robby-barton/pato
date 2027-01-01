@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createInitialState } from "../src/engine/runner.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AdapterRegistry } from "../src/engine/adapters/index.ts";
+import { createInitialPlanningState, runPlanner } from "../src/engine/planner.ts";
+import { createInitialState, readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import {
   BaseRoleConfigSchema,
   E2eGateResultSchema,
@@ -712,6 +717,73 @@ describe("E2E healing and verification state", () => {
       expect(
         RepoE2eGatesStateSchema.safeParse({ status: "passed", results: [], [field]: "" }).success,
       ).toBe(false);
+    }
+  });
+});
+
+describe("discussion_id on run state", () => {
+  const repos = {
+    default: { path: "/tmp/repo", base_branch: "main", feature_branch: "feat/run-1" },
+  };
+
+  test("StateFileSchema accepts an optional non-empty discussion_id", () => {
+    expect(StateFileSchema.parse({ ...baseState, discussion_id: "disc-1" }).discussion_id).toBe(
+      "disc-1",
+    );
+    expect("discussion_id" in StateFileSchema.parse(baseState)).toBe(false);
+    expect(StateFileSchema.safeParse({ ...baseState, discussion_id: "" }).success).toBe(false);
+  });
+
+  test("createInitialPlanningState sets discussion_id only when provided", () => {
+    const options = { runId: "run-1", repos };
+    expect(createInitialPlanningState({ ...options, discussionId: "disc-1" }).discussion_id).toBe(
+      "disc-1",
+    );
+    expect(createInitialPlanningState({ ...options, discussion_id: "disc-2" }).discussion_id).toBe(
+      "disc-2",
+    );
+    expect("discussion_id" in createInitialPlanningState(options)).toBe(false);
+  });
+
+  test.each([
+    ["awaiting_approval", 0],
+    ["planning_failed", 1],
+  ] as const)("runPlanner preserves discussion_id on %s", async (status, exitCode) => {
+    const dir = mkdtempSync(join(tmpdir(), "pato-discussion-id-"));
+    try {
+      const statePath = join(dir, "state.json");
+      const runRepos = { default: { ...repos.default, path: dir } };
+      writeStateAtomic(
+        statePath,
+        createInitialPlanningState({ runId: "run-1", repos: runRepos, discussionId: "disc-1" }),
+      );
+      const rawOutput = JSON.stringify({
+        run_id: "run-1",
+        base_branch: "main",
+        feature_branch: "feat/run-1",
+        tasks: [{ id: "t1", title: "Task 1", instructions: "Do the thing" }],
+      });
+      const planning = runPlanner({
+        runDir: dir,
+        runId: "run-1",
+        spec: "Do the thing",
+        repos: runRepos,
+        isSingleRepo: true,
+        globalConfigPath: join(dir, "config.yaml"),
+        gatesConfigPath: join(dir, "gates.yaml"),
+        adapters: new AdapterRegistry([
+          { name: "pi", run: async () => ({ exitCode, rawOutput, timedOut: false }) },
+        ]),
+      });
+
+      if (exitCode === 0) await planning;
+      else await expect(planning).rejects.toThrow("Planner failed");
+
+      const state = readStateFile(statePath);
+      expect(state.status).toBe(status);
+      expect(state.discussion_id).toBe("disc-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
