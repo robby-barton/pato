@@ -17,6 +17,7 @@ import {
   type AgentRunOptions,
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
+import { computeE2eGateFingerprint } from "../src/engine/e2e-baseline.ts";
 import { runGit } from "../src/engine/git.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
 import {
@@ -371,7 +372,7 @@ describe("retry schema backwards compatibility", () => {
 });
 
 describe("pato retry validation and rejection", () => {
-  test("rejects missing run-id or task-id with usage error", async () => {
+  test("rejects a missing run-id or extra arguments with a usage error", async () => {
     const spawnCalls: SpawnDaemonOptions[] = [];
     const spawnDaemon = (opts: SpawnDaemonOptions) => {
       spawnCalls.push(opts);
@@ -387,14 +388,14 @@ describe("pato retry validation and rejection", () => {
     expect(missingRunCode).toBe(1);
     expect(missingRunIo.getErr()).toContain("Usage: pato retry");
 
-    const missingTaskIo = createIoCapture();
-    const missingTaskCode = await runCli(["retry", "some-run"], {
+    const extraIo = createIoCapture();
+    const extraCode = await runCli(["retry", "some-run", "t1", "t2"], {
       spawnDaemon,
-      stdout: missingTaskIo.stdout,
-      stderr: missingTaskIo.stderr,
+      stdout: extraIo.stdout,
+      stderr: extraIo.stderr,
     });
-    expect(missingTaskCode).toBe(1);
-    expect(missingTaskIo.getErr()).toContain("Usage: pato retry");
+    expect(extraCode).toBe(1);
+    expect(extraIo.getErr()).toContain("Usage: pato retry <run-id> [<task-id>]");
     expect(spawnCalls).toHaveLength(0);
   });
 
@@ -1022,5 +1023,376 @@ describe("pato retry --skip-review behavior", () => {
       fixture.repoRoot,
     );
     expect(outputOnFeature.exitCode).not.toBe(0);
+  });
+});
+
+const FAILED_E2E: StateFile["e2e_gates"] = {
+  status: "failed",
+  results: [{ command: "test -f fixed.txt", exit_code: 1, output: "fixed.txt is missing" }],
+};
+
+const MERGED_TASKS: Record<string, Partial<TaskState>> = {
+  t1: { status: "merged", attempts: 2, commit_sha: "abc1111" },
+  t2: { status: "merged", attempts: 3, commit_sha: "def2222" },
+};
+
+/** A run whose tasks all merged but whose final `test -f fixed.txt` gate failed. */
+async function createE2eFixture(
+  runId: string,
+  options: Partial<RetryFixtureOptions> = {},
+): Promise<RetryFixture> {
+  const fixture = await createRetryFixture({
+    runId,
+    tasks: [makeTask("t1"), makeTask("t2", { depends_on: ["t1"] })],
+    taskStates: MERGED_TASKS,
+    e2eGates: ["test -f fixed.txt"],
+    stateOverrides: { status: "partial_failure", stage: "done", e2e_gates: FAILED_E2E },
+    ...options,
+  });
+  await runGit(["branch", fixture.featureBranch, "main"], fixture.repoRoot);
+  return fixture;
+}
+
+/** E2E builders write `fixed.txt`; reviewers approve. Records which roles ran. */
+function createE2eHealAdapters(roles: string[]): AdapterRegistry {
+  return createMockAdapters((opts) => {
+    const role = /\.(builder|reviewer|investigator)\./.exec(opts.logPath)?.[1] ?? "unknown";
+    roles.push(role);
+    if (role === "builder") {
+      writeFileSync(join(opts.cwd, "fixed.txt"), "fixed\n", "utf-8");
+      return { rawOutput: "fixed", exitCode: 0, timedOut: false };
+    }
+    return {
+      rawOutput: JSON.stringify({ approved: true, issues: [] }),
+      exitCode: 0,
+      timedOut: false,
+    };
+  });
+}
+
+async function runRetry(
+  fixture: RetryFixture,
+  args: string[],
+  overrides: Parameters<typeof runCli>[1] = {},
+) {
+  const io = createIoCapture();
+  const code = await runCli(args, {
+    cwd: fixture.outsideCwd,
+    globalConfigPath: fixture.globalConfigPath,
+    gatesConfigPath: fixture.gatesConfigPath,
+    stdout: io.stdout,
+    stderr: io.stderr,
+    ...overrides,
+  });
+  return { code, out: io.getOut(), err: io.getErr() };
+}
+
+function readRunState(fixture: RetryFixture): StateFile {
+  return readStateFile(join(fixture.runDir, "state.json"));
+}
+
+describe("pato retry <run-id> (E2E only)", () => {
+  const healScenarios: Array<{ name: string; args: string[]; roles: string[] }> = [
+    { name: "with review", args: [], roles: ["builder", "reviewer"] },
+    { name: "--skip-review", args: ["--skip-review"], roles: ["builder"] },
+  ];
+
+  test.each(healScenarios)(
+    "foreground heals the failed gates $name without touching tasks",
+    async ({ args, roles }) => {
+      const fixture = await createE2eFixture("20261229-100000-e2e-foreground");
+      const tasksBefore = readRunState(fixture).tasks;
+      const calls: string[] = [];
+
+      const result = await runRetry(fixture, ["retry", fixture.runId, "--foreground", ...args], {
+        adapters: createE2eHealAdapters(calls),
+      });
+
+      expect(result.err).toBe("");
+      expect(result.code).toBe(0);
+      expect(result.out).toContain(
+        `Retried E2E gates in run "${fixture.runId}" finished with status: completed`,
+      );
+      expect(calls).toEqual(roles);
+      const state = readRunState(fixture);
+      expect(state.status).toBe("completed");
+      expect(state.e2e_gates.status).toBe("passed");
+      expect(state.tasks).toEqual(tasksBefore);
+      const published = await runGit(
+        ["show", `${fixture.featureBranch}:fixed.txt`],
+        fixture.repoRoot,
+      );
+      expect(published.stdout).toBe("fixed\n");
+    },
+  );
+
+  test("foreground --no-e2e-auto-heal re-runs the gates without calling agents", async () => {
+    const fixture = await createE2eFixture("20261229-101000-e2e-no-heal");
+    const calls: string[] = [];
+
+    const result = await runRetry(
+      fixture,
+      ["retry", fixture.runId, "--foreground", "--no-e2e-auto-heal"],
+      { adapters: createE2eHealAdapters(calls) },
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("finished with status: partial_failure");
+    expect(calls).toEqual([]);
+    expect(readRunState(fixture).e2e_gates.status).toBe("failed");
+  });
+
+  test("_daemon --retry-e2e --skip-review heals without a reviewer", async () => {
+    const fixture = await createE2eFixture("20261229-102000-e2e-daemon");
+    const calls: string[] = [];
+
+    const result = await runRetry(
+      fixture,
+      ["_daemon", fixture.runId, "--retry-e2e", "--skip-review"],
+      { adapters: createE2eHealAdapters(calls) },
+    );
+
+    expect(result.code).toBe(0);
+    expect(calls).toEqual(["builder"]);
+    expect(readRunState(fixture).status).toBe("completed");
+  });
+
+  test("detached retry claims the run while keeping the failed E2E evidence", async () => {
+    const fixture = await createE2eFixture("20261229-103000-e2e-detached");
+    const tasksBefore = readRunState(fixture).tasks;
+    let claimed: StateFile | undefined;
+    let spawned: SpawnDaemonOptions | undefined;
+
+    const result = await runRetry(
+      fixture,
+      ["retry", fixture.runId, "--skip-review", "--e2e-auto-heal"],
+      {
+        spawnDaemon: (opts) => {
+          spawned = opts;
+          claimed = readRunState(fixture);
+          return 5151;
+        },
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("Daemon started (pid 5151)");
+    expect(spawned).toMatchObject({
+      repoRoot: fixture.repoRoot,
+      runId: fixture.runId,
+      retryE2e: true,
+      skipReview: true,
+      cliOverrides: { e2eAutoHeal: true },
+    });
+    expect(claimed).toMatchObject({
+      status: "running",
+      stage: "e2e_gates",
+      error: null,
+      pid: null,
+      e2e_gates: FAILED_E2E,
+    });
+    const state = readRunState(fixture);
+    expect(state.pid).toBe(5151);
+    expect(state.e2e_gates).toEqual(FAILED_E2E);
+    expect(state.tasks).toEqual(tasksBefore);
+  });
+
+  test("detached retry runs a real daemon to completion", async () => {
+    const fixture = await createE2eFixture("20261229-104000-e2e-real-daemon", {
+      e2eGates: ["true"],
+    });
+
+    const result = await runRetry(fixture, ["retry", fixture.runId]);
+
+    expect(result.code).toBe(0);
+    const deadline = Date.now() + 5_000;
+    while (readRunState(fixture).status === "running" && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    const state = readRunState(fixture);
+    expect(state.status).toBe("completed");
+    expect(state.e2e_gates.status).toBe("passed");
+    expect(state.tasks.t1?.commit_sha).toBe("abc1111");
+  });
+
+  test("rolls back the claim when the daemon cannot be spawned", async () => {
+    const fixture = await createE2eFixture("20261229-105000-e2e-rollback");
+    const before = readRunState(fixture);
+
+    const result = await runRetry(fixture, ["retry", fixture.runId], {
+      spawnDaemon: () => {
+        throw new Error("spawn exploded");
+      },
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("spawn exploded");
+    const { updated_at: _before, ...expected } = before;
+    const { updated_at: _after, ...actual } = readRunState(fixture);
+    expect(actual).toEqual(expected);
+  });
+
+  const rejections: Array<{
+    name: string;
+    message: string;
+    stateOverrides?: RetryFixtureOptions["stateOverrides"];
+    taskStates?: RetryFixtureOptions["taskStates"];
+    extraArgs?: string[];
+  }> = [
+    {
+      name: "an active run",
+      message: "already running",
+      stateOverrides: { status: "running", pid: process.pid, e2e_gates: FAILED_E2E },
+    },
+    {
+      name: "a completed run",
+      message: 'status is "completed" (must be "partial_failure")',
+      stateOverrides: { status: "completed", e2e_gates: FAILED_E2E },
+    },
+    {
+      name: "E2E gates that did not fail",
+      message: 'E2E gates status is "passed" (must be "failed")',
+      stateOverrides: { status: "partial_failure", e2e_gates: { status: "passed", results: [] } },
+    },
+    {
+      name: "blocked tasks",
+      message: `blocked task(s): t2. Use \`pato retry 20261229-110000-e2e-reject <task-id>\``,
+      // A run with blocked tasks records skipped E2E gates.
+      stateOverrides: { status: "partial_failure", e2e_gates: { status: "skipped", results: [] } },
+      taskStates: { t1: { status: "merged" }, t2: { status: "blocked" } },
+    },
+    {
+      name: "unmerged tasks",
+      message: 'task "t2" is not merged (status is "pending")',
+      taskStates: { t1: { status: "merged" }, t2: { status: "pending" } },
+    },
+    {
+      name: "extra positional arguments",
+      message: "Usage: pato retry",
+      extraArgs: ["t1", "t2"],
+    },
+  ];
+
+  test.each(rejections)("rejects $name without modifying state", async (rejection) => {
+    const fixture = await createE2eFixture("20261229-110000-e2e-reject", {
+      ...(rejection.stateOverrides ? { stateOverrides: rejection.stateOverrides } : {}),
+      ...(rejection.taskStates ? { taskStates: rejection.taskStates } : {}),
+    });
+    const statePath = join(fixture.runDir, "state.json");
+    const stateBefore = readFileSync(statePath, "utf-8");
+    let spawns = 0;
+
+    const result = await runRetry(
+      fixture,
+      ["retry", fixture.runId, ...(rejection.extraArgs ?? [])],
+      { spawnDaemon: () => ++spawns },
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.err).toContain(rejection.message);
+    expect(readFileSync(statePath, "utf-8")).toBe(stateBefore);
+    expect(spawns).toBe(0);
+  });
+
+  test("an explicit e2e argument still retries the task named e2e", async () => {
+    const fixture = await createE2eFixture("20261229-111000-e2e-task-id", {
+      tasks: [makeTask("e2e")],
+      taskStates: { e2e: { status: "blocked", attempts: 4 } },
+    });
+    let spawned: SpawnDaemonOptions | undefined;
+
+    const result = await runRetry(fixture, ["retry", fixture.runId, "e2e"], {
+      spawnDaemon: (opts) => {
+        spawned = opts;
+        return 6161;
+      },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('Retried task "e2e"');
+    expect(spawned?.retryE2e).toBeUndefined();
+    expect(readRunState(fixture).tasks.e2e).toMatchObject({ status: "pending", attempts: 0 });
+  });
+
+  test("multi-repo retry keeps a verified pass and re-runs only the failed repo", async () => {
+    const fixture = await createE2eFixture("20261229-112000-e2e-multi");
+    const webRoot = await createTempGitRepo();
+    await runGit(["branch", fixture.featureBranch, "main"], webRoot);
+    const apiMarker = join(fixture.outsideCwd, "api-gate-ran");
+    const apiGate = `touch ${apiMarker}`;
+    for (const [root, gate] of [
+      [fixture.repoRoot, apiGate],
+      [webRoot, "test -f fixed.txt"],
+    ] as const) {
+      mkdirSync(join(root, ".pato"), { recursive: true });
+      writeFileSync(
+        join(root, ".pato", "gates.yaml"),
+        JSON.stringify({ e2e_gates: [gate] }),
+        "utf-8",
+      );
+    }
+
+    const branches = { base_branch: "main", feature_branch: fixture.featureBranch };
+    const repos = {
+      api: { path: fixture.repoRoot, ...branches },
+      web: { path: webRoot, ...branches },
+    };
+    const tasksFile: TasksFile = {
+      run_id: fixture.runId,
+      ...branches,
+      repos,
+      tasks: [makeTask("t1", { repo: "api" }), makeTask("t2", { repo: "web" })],
+    };
+    writeFileSync(join(fixture.runDir, "tasks.json"), JSON.stringify(tasksFile), "utf-8");
+    const apiHead = (await runGit(["rev-parse", fixture.featureBranch], fixture.repoRoot)).stdout;
+    const apiPass = {
+      status: "passed" as const,
+      results: [{ command: apiGate, exit_code: 0, output: "" }],
+      verified_head: apiHead.trim(),
+      gate_fingerprint: computeE2eGateFingerprint([apiGate], []),
+    };
+    const { repo_root: _repoRoot, ...state } = readRunState(fixture);
+    writeStateAtomic(join(fixture.runDir, "state.json"), {
+      ...state,
+      repos,
+      e2e_gates: {
+        status: "failed",
+        results: [],
+        repos: { api: apiPass, web: { status: "failed", results: [] } },
+      },
+    });
+
+    const result = await runRetry(fixture, ["retry", fixture.runId, "--foreground"], {
+      gatesConfigPath: undefined,
+      adapters: createE2eHealAdapters([]),
+    });
+
+    expect(result.err).toBe("");
+    expect(result.out).toContain("finished with status: completed");
+    expect(existsSync(apiMarker)).toBe(false);
+    const finalState = readRunState(fixture);
+    expect(finalState.e2e_gates.repos?.api).toEqual(apiPass);
+    expect(finalState.e2e_gates.repos?.web?.status).toBe("passed");
+    expect(finalState.tasks).toEqual(state.tasks);
+
+    // The detached form of the same run must not pin a single repo's gates file.
+    writeStateAtomic(join(fixture.runDir, "state.json"), {
+      ...finalState,
+      status: "partial_failure",
+      e2e_gates: { ...finalState.e2e_gates, status: "failed" },
+    });
+    let spawned: SpawnDaemonOptions | undefined;
+    const detached = await runRetry(fixture, ["retry", fixture.runId], {
+      spawnDaemon: (opts) => {
+        spawned = opts;
+        return 7171;
+      },
+    });
+
+    expect(detached.code).toBe(0);
+    expect(spawned).toMatchObject({ retryE2e: true, skipReview: false });
+    expect(spawned?.gatesConfigPath).toBeUndefined();
+    expect(readRunState(fixture).e2e_gates.repos).toEqual(finalState.e2e_gates.repos);
+    expect(readRunState(fixture).repo_root).toBeUndefined();
   });
 });

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateFileSchema } from "../src/schemas.ts";
-import { getUiTaskLogs, listUiRunLogs } from "../src/ui/logs.ts";
+import { getUiE2eLog, getUiTaskLogs, listUiRunLogs } from "../src/ui/logs.ts";
 import { UiApiError } from "../src/ui/runs.ts";
 
 const RUN_ID = "20260101-000000-logs-fixture";
@@ -101,6 +101,39 @@ describe("listUiRunLogs", () => {
     expect(result.logs[1]).toMatchObject({ actual_model: null, model_status: "not_applicable" });
     expect(result.logs[2]).toMatchObject({ actual_model: null, model_status: "no_model_response" });
     expect(JSON.stringify(result)).not.toContain(runsRoot);
+  });
+
+  test("adds scope and repo_key to E2E logs only", () => {
+    const runsRoot = writeRun({
+      "e2e.aaa111.builder.a2.jsonl": "",
+      "e2e.bbb222.gate.a3.log": "",
+      "e2e.builder.1.jsonl": "",
+      "gate.1.log": "",
+    });
+
+    const { logs } = listUiRunLogs(runsRoot, RUN_ID);
+    const byName = Object.fromEntries(logs.map((log) => [log.filename, log]));
+
+    expect(byName["e2e.aaa111.builder.a2.jsonl"]).toMatchObject({
+      task: null,
+      role: "builder",
+      attempt: 2,
+      scope: "e2e",
+      repo_key: "aaa111",
+    });
+    expect(byName["e2e.bbb222.gate.a3.log"]).toMatchObject({
+      task: null,
+      role: "gate",
+      attempt: 3,
+      scope: "e2e",
+      repo_key: "bbb222",
+    });
+    // The first belongs to a user task named `e2e`.
+    for (const filename of ["e2e.builder.1.jsonl", "gate.1.log"]) {
+      expect(byName[filename]).toBeDefined();
+      expect(byName[filename]).not.toHaveProperty("scope");
+      expect(byName[filename]).not.toHaveProperty("repo_key");
+    }
   });
 
   test("returns 404 for an unknown run", () => {
@@ -208,5 +241,59 @@ describe("getUiTaskLogs", () => {
       status: 404,
       code: "TASK_NOT_FOUND",
     });
+  });
+});
+
+describe("getUiE2eLog", () => {
+  test("returns one discovered E2E log with parsed entries", () => {
+    const runsRoot = writeRun({
+      "e2e.aaa111.reviewer.a4.repair.jsonl": jsonl(assistantEnd("repaired", { model: "fixer" })),
+      "e2e.aaa111.gate.a1.log": "other log\n",
+    });
+
+    const result = getUiE2eLog(runsRoot, RUN_ID, "e2e.aaa111.reviewer.a4.repair.jsonl");
+
+    expect(result.run_id).toBe(RUN_ID);
+    expect(result.log).toMatchObject({
+      filename: "e2e.aaa111.reviewer.a4.repair.jsonl",
+      task: null,
+      role: "reviewer",
+      attempt: 4,
+      scope: "e2e",
+      repo_key: "aaa111",
+      actual_model: "fixer",
+    });
+    expect(result.log.entries).toHaveLength(1);
+    expect(result.log.entries[0]?.text).toContain("assistant: repaired");
+    expect(JSON.stringify(result)).not.toContain(runsRoot);
+  });
+
+  test("rejects unsafe filenames with 400 and non-E2E or missing files with 404", () => {
+    const runsRoot = writeRun({
+      "daemon.log": "daemon up\n",
+      "planner.jsonl": "",
+      "t1.builder.1.jsonl": "",
+      "e2e.gate.jsonl": "",
+    });
+
+    for (const filename of ["", "..", "../state.json", "a/b", "a\\b", "-x", "a\0"]) {
+      expect(apiError(() => getUiE2eLog(runsRoot, RUN_ID, filename))).toEqual({
+        status: 400,
+        code: "INVALID_ID",
+      });
+    }
+    for (const filename of [
+      "daemon.log",
+      "planner.jsonl",
+      "t1.builder.1.jsonl",
+      "e2e.gate.jsonl",
+      "e2e.aaa111.gate.a9.log",
+      "state.json",
+    ]) {
+      expect(apiError(() => getUiE2eLog(runsRoot, RUN_ID, filename))).toEqual({
+        status: 404,
+        code: "LOG_NOT_FOUND",
+      });
+    }
   });
 });

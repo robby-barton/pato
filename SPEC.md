@@ -70,7 +70,9 @@ pato/
         └── logs/
             ├── daemon.log
             ├── planner.jsonl
-            └── <task-id>.<role>.<attempt>.jsonl
+            ├── <task-id>.<role>.<attempt>.jsonl
+            ├── e2e.<repoKey>.<role>.a<N>[.repair].jsonl  # E2E healing agents
+            └── e2e.<repoKey>.gate.a<N>.log               # E2E gate output
 ```
 
 ### Global Config (`~/.config/pato/config.yaml`)
@@ -78,6 +80,7 @@ pato/
 engine:
   max_concurrent_agents: 10
   max_concurrent_gates: 4
+  e2e_auto_heal: true             # Heal failing final e2e_gates with agents
   worktree_root: "/tmp/pato-worktrees"
 
 defaults:
@@ -125,11 +128,15 @@ gates:
     - "npm run typecheck"
     - "npm test -- --run"
 
-# Optional full-repo checks run once after all waves merge into feat/<run-id>
+# Optional per-repo override of the global engine.e2e_auto_heal
+engine:
+  e2e_auto_heal: true
+
+# Optional full-repo checks run after all waves merge into feat/<run-id> (see 5.D)
 e2e_gates:
   - "npm run test:e2e"
 ```
-*Precedence:* Global (`~/.config/pato/config.yaml`) -> Repo-local (`.pato/gates.yaml`) -> CLI flags (`--max-agents`, `--max-gates`). If `.pato/gates.yaml` is missing, default to empty gates and log a warning.
+*Precedence:* Global (`~/.config/pato/config.yaml`) -> Repo-local (`.pato/gates.yaml`) -> CLI flags (`--max-agents`, `--max-gates`, `--e2e-auto-heal`/`--no-e2e-auto-heal`). `engine.e2e_auto_heal` defaults to `true` and resolves independently per repository. If `.pato/gates.yaml` is missing, default to empty gates and log a warning.
 
 ### `tasks.json` Schema
 ```json
@@ -182,7 +189,7 @@ e2e_gates:
 ## 4. CLI Commands (`src/cli.ts`)
 Installable as `pato` via `package.json` `bin`.
 
-1. `pato plan "<prompt>" [--spec <file>] [--base <branch>]`
+1. `pato plan "<prompt>" [--spec <file>] [--base <branch>] [--e2e-auto-heal | --no-e2e-auto-heal]` (the E2E flags apply when the plan is auto-approved)
    - Creates `.pato/runs/<run-id>/`, freezes `spec.md`, invokes `planner` role via its configured adapter.
    - Runs DAG validation (cycle check + auto-serialization of overlapping `files`).
    - Writes `tasks.json`, renders `plan.md`, initializes `state.json` with `status: "awaiting_approval"`.
@@ -190,18 +197,21 @@ Installable as `pato` via `package.json` `bin`.
 2. `pato replan <run-id> "<feedback>"`
    - Requires `status === "awaiting_approval"`.
    - Feeds existing `tasks.json` + user feedback back to `planner`, overwrites `tasks.json` and `plan.md`, prints updated plan, exits `0`.
-3. `pato approve <run-id> [--foreground]`
+3. `pato approve <run-id> [--foreground] [--e2e-auto-heal | --no-e2e-auto-heal]`
    - Re-validates `tasks.json` from disk (in case user edited it manually).
    - Creates `feat/<run-id>` branch from `base_branch` if not present.
    - Unless `--foreground` is passed, spawns `pato _daemon <run-id>` with `detached: true`, `stdio` redirected to `logs/daemon.log`, calls `child.unref()`, records `pid` in `state.json`, sets `status: "running"`, and exits `0`.
 4. `pato status [<run-id>] [--json]`
    - Defaults to the most recent run if `<run-id>` is omitted.
    - Checks if `pid` is alive (`process.kill(pid, 0)`) and prints a clean table of task statuses, attempts, and errors.
-5. `pato resume <run-id>`
+5. `pato resume <run-id> [--foreground] [--e2e-auto-heal | --no-e2e-auto-heal]`
    - Resets any stale `running`/`verifying`/`investigating`/`reviewing` tasks (e.g., after a crash) back to `pending` while keeping `merged` tasks intact, then spawns `_daemon`.
-6. `pato abort <run-id>`
+6. `pato retry <run-id> <task-id> [--skip-review] [--foreground] [--e2e-auto-heal | --no-e2e-auto-heal]`
+   - Resets a `blocked` task, unblocks its dependents, and restarts execution.
+   - **E2E-only form:** `pato retry <run-id> [--skip-review] [--foreground] [--e2e-auto-heal | --no-e2e-auto-heal]` requires `status === "partial_failure"`, failed E2E gates, and every task `merged`. It resets no task and re-runs only the E2E stage (5.D) with a fresh healing budget. Multi-repo runs keep passes whose verified feature-branch SHA, `e2e_gates`, and `worktree_setup` are unchanged. `--skip-review` applies to this activation's E2E fixes.
+7. `pato abort <run-id>`
    - Kills active daemon PID if alive, marks `state.json` as `aborted`, and cleans up active worktrees.
-7. `pato logs [<run-id>] [options]`
+8. `pato logs [<run-id>] [options]`
    - Inspects the agent JSONL logs (`planner`, `builder`, `investigator`, `reviewer`) and the plain-text `daemon.log` under `<run-id>/logs/`. Gate logs (`gate.<attempt>.jsonl` or `<task-id>.gate.<attempt>.jsonl`) are recognized by filename when present; the current runner does not write standalone gate JSONL files, so they are normally absent.
    - **Target resolution:** `<run-id>` accepts a full run ID or a short hash prefix (4+ hex characters), resolved through the same `loadRunByInput` path as `pato status` and `pato show` (unknown, too-short, and ambiguous prefixes produce the same clear errors). When omitted, the most recent *active* run (`planning`, `awaiting_approval`, `running`, `partial_failure`) is used, falling back to the most recent run overall.
    - **Filtering:** `--role/-r <planner|builder|investigator|reviewer|gate|daemon>` selects one stage; `--daemon` is shorthand for `--role daemon` (combining it with a different `--role` is an error); `--task/-t <task-id>` selects one task. Without either filter, all logs print in chronological stage order (planner → task logs in `tasks.json` order by attempt and stage → run-level gate → daemon), each preceded by a header such as `=== planner ===`, `=== builder: <task> ===`, or `=== daemon ===`.
@@ -212,7 +222,7 @@ Installable as `pato` via `package.json` `bin`.
    - `--tail/-n <lines>` keeps only the last N rendered entries (pretty JSONL) or lines (raw/plain text) per log; `0` shows none, and negative or non-integer values are rejected.
    - ANSI colors are used only when stdout is a TTY and `NO_COLOR` is unset.
    - **No-match behavior (per mode):** with no log files at all and no filter, the default and `--list` modes print `No log files found for run "<run-id>".` and exit `0`. With a filter that matches nothing, the default and `--list` modes exit `1` with an error naming the filter. `--path` always exits `1` when nothing matches. `--follow` prints whatever exists and then keeps waiting for matching files until the target finishes (it exits `0` without output if the target is already finished).
-8. `pato _daemon <run-id>` (Internal)
+9. `pato _daemon <run-id>` (Internal)
    - Executes `runOrchestrator()` in the foreground until all tasks are `merged` or `blocked`, runs `e2e_gates` if all tasks merged, updates final `state.json`, clears `pid`, and exits.
 
 ---
@@ -273,6 +283,15 @@ Bounded by `agentSem` (10) and `gateSem` (4):
    - Stage and commit changes in the worktree (`feat(<task-id>): <title>`).
    - Acquire `mergeLock` (1 permit).
    - Rebase worktree branch onto latest `feat/<run-id>`, fast-forward/merge `feat/<run-id>`, record `commit_sha`, remove worktree, and release `mergeLock`.
+
+### D. Final E2E Gates & Auto-Heal (`src/engine/runner.ts`, `src/engine/e2e-heal.ts`)
+Runs once all tasks are `merged`, serially per repository:
+1. **Baseline:** Run `worktree_setup` and `e2e_gates` in a detached linked worktree of the pinned `feature_branch` SHA. A pass calls no agent, and neither do infrastructure/setup errors or a failure with `e2e_auto_heal: false`.
+2. **Heal:** In an owned `pato/<run-id>/e2e-heal-*` worktree, `builder` fixes the failure with full-plan context. Matching path-scoped `gates`, then all `e2e_gates`, then `reviewer` must pass.
+3. **Escalation:** After `1 + builder.max_retries` attempts, `investigator` runs once and may `steer` up to `investigator.max_steered_attempts` more attempts; otherwise healing is `exhausted`. Task state is never modified.
+4. **Publish:** Fast-forward `feature_branch` to the verified commit under the repo's merge lock. Publication fails on branch drift or a dirty checkout of that branch. Heal worktrees and branches are then removed; logs are kept.
+
+The run is `completed` only if no repository's E2E gates failed; otherwise it is `partial_failure`.
 
 ---
 

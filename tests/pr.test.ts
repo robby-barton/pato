@@ -800,6 +800,41 @@ describe("pato pr: single repo", () => {
     },
     TEST_TIMEOUT_MS,
   );
+  test(
+    "puts the E2E heal summary and fix commit in the PR body without diagnostics",
+    async () => {
+      const repo = await createRepo({ dirName: "api", branch: "feat/healed" });
+      const run = writeRun({
+        runId: "run-healed",
+        repos: [{ alias: "default", fixture: repo }],
+        tasks: [{ id: "t1", title: "Healed change", repo: "default" }],
+        stateOverrides: {
+          e2e_gates: {
+            status: "passed",
+            results: [{ command: "bun run e2e", exit_code: 0, output: "secret-output" }],
+            last_log: "secret-gate.log",
+            healing: {
+              phase: "healed",
+              attempts: 2,
+              investigated: false,
+              last_error: "secret-error",
+              fix_commit: repo.featureSha,
+              worktree: { path: "/home/dev/secret-worktree", branch: "secret-branch" },
+            },
+          },
+        },
+      });
+
+      expect((await runPato(["pr", run.runId])).code).toBe(0);
+
+      const [create] = ghSubcommand("create");
+      const body = argValue(create!.argv, "--body") ?? "";
+      expect(body).toContain("**Auto-Heal:** healed (2 attempt(s))");
+      expect(body).toContain(`**Fix Commit:** \`${repo.featureSha}\``);
+      expect(body).not.toContain("secret-");
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
 describe("pato pr: multi repo", () => {
@@ -896,6 +931,55 @@ describe("pato pr: multi repo", () => {
         api: apiUrl,
         web: webUrl,
       });
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "each PR body carries only its own repo's E2E heal summary",
+    async () => {
+      const api = await createRepo({ dirName: "api", branch: "feat/heal-api" });
+      const web = await createRepo({ dirName: "web", branch: "feat/heal-web" });
+      const results = [{ command: "secret-aggregate", exit_code: 0, output: "" }];
+      const run = writeRun({
+        runId: "run-multi-healed",
+        repos: [
+          { alias: "api", fixture: api },
+          { alias: "web", fixture: web },
+        ],
+        tasks: [
+          { id: "t1", title: "API part", repo: "api" },
+          { id: "t2", title: "Web part", repo: "web" },
+        ],
+        stateOverrides: {
+          e2e_gates: {
+            status: "passed",
+            results,
+            repos: {
+              api: {
+                status: "passed",
+                results: [],
+                healing: {
+                  phase: "healed",
+                  attempts: 3,
+                  investigated: true,
+                  fix_commit: api.featureSha,
+                },
+              },
+            },
+          },
+        },
+      });
+
+      expect((await runPato(["pr", run.runId])).code).toBe(0);
+
+      const bodyFor = (cwd: string) =>
+        argValue(ghSubcommand("create").find((call) => call.cwd === cwd)!.argv, "--body") ?? "";
+      expect(bodyFor(api.path)).toContain("**Auto-Heal:** healed (3 attempt(s))");
+      expect(bodyFor(api.path)).toContain(`**Fix Commit:** \`${api.featureSha}\``);
+      expect(bodyFor(web.path)).toContain("No E2E gate status recorded.");
+      expect(bodyFor(web.path)).not.toMatch(/Auto-Heal|Fix Commit/);
+      expect(bodyFor(api.path) + bodyFor(web.path)).not.toContain("secret-aggregate");
     },
     TEST_TIMEOUT_MS,
   );

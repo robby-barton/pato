@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import type { StateFile, TaskState } from "../schemas.ts";
@@ -20,6 +21,7 @@ export const FILTERABLE_LOG_ROLES = [
 export type FilterableLogRole = (typeof FILTERABLE_LOG_ROLES)[number];
 export type LogRole = FilterableLogRole | "other";
 export type LogFormat = "jsonl" | "text";
+export type E2eLogRole = "builder" | "reviewer" | "investigator" | "gate";
 
 export interface LogFileEntry {
   /** Absolute path to the log file. */
@@ -28,6 +30,9 @@ export interface LogFileEntry {
   role: LogRole;
   taskId?: string;
   attempt?: number;
+  /** Set (with `repoKey`) only on final E2E gate and healing logs. */
+  scope?: "e2e";
+  repoKey?: string;
   format: LogFormat;
   size: number;
   mtime: Date;
@@ -48,6 +53,8 @@ export interface ParsedLogFilename {
   role: LogRole;
   taskId?: string;
   attempt?: number;
+  scope?: "e2e";
+  repoKey?: string;
   format: LogFormat;
 }
 
@@ -65,6 +72,14 @@ const TASK_STAGE_RANK: Partial<Record<LogRole, number>> = {
 function stageRankOf(role: LogRole): number {
   return TASK_STAGE_RANK[role] ?? Number.POSITIVE_INFINITY;
 }
+
+/** Stage order within one E2E attempt number (the baseline gate run precedes healing). */
+const E2E_STAGE_RANK: Partial<Record<LogRole, number>> = {
+  gate: 0,
+  builder: 1,
+  investigator: 2,
+  reviewer: 3,
+};
 
 const ACTIVE_TASK_STATUSES: ReadonlySet<TaskState["status"]> = new Set([
   "running",
@@ -140,6 +155,11 @@ const GATE_NAMES: ReadonlySet<string> = new Set(["gate", "gates"]);
 /** Run-level gate aliases recognized only for plain-text `.log` files. */
 const TEXT_ONLY_GATE_NAMES: ReadonlySet<string> = new Set(["e2e-gates", "e2e_gates", "e2e.gate"]);
 
+/** E2E logs: the `a<N>` segment keeps them distinct from `<taskId>.<role>.<N>` task logs. */
+const E2E_AGENT_LOG_RE =
+  /^e2e\.([a-z0-9_-]+)\.(builder|reviewer|investigator)\.a(\d+)(?:\.repair)?$/;
+const E2E_GATE_LOG_RE = /^e2e\.([a-z0-9_-]+)\.(gate)\.a(\d+)$/;
+
 /** Parses a positive integer attempt; returns undefined for 0 or non-numeric input. */
 function parseAttempt(raw: string): number | undefined {
   const value = Number(raw);
@@ -187,6 +207,17 @@ export function parseLogFilename(filename: string): ParsedLogFilename | null {
     }
   }
 
+  // E2E-scoped logs: e2e.<repoKey>.<role>.a<attempt> (agents write .jsonl, gates write .log).
+  const e2e = (format === "jsonl" ? E2E_AGENT_LOG_RE : E2E_GATE_LOG_RE).exec(base);
+  if (e2e) {
+    const repoKey = e2e[1] ?? "";
+    const role = e2e[2] as E2eLogRole;
+    const attempt = parseAttempt(e2e[3] ?? "");
+    if (attempt !== undefined) {
+      return { role, attempt, format, scope: "e2e", repoKey };
+    }
+  }
+
   // Task-scoped logs: <taskId>.<role>.<attempt>
   const taskAttempt = TASK_ROLE_ATTEMPT_RE.exec(base);
   if (taskAttempt) {
@@ -212,6 +243,51 @@ export function parseLogFilename(filename: string): ParsedLogFilename | null {
 }
 
 // ============================================================================
+// E2E log naming
+// ============================================================================
+
+/** Filename-safe key for a repo alias; hashed so similar aliases cannot collide. */
+export function getE2eRepoKey(alias: string): string {
+  return createHash("sha256").update(alias).digest("hex").slice(0, 12);
+}
+
+/** Basename of an E2E log; `repair` applies to agent roles only. */
+export function formatE2eLogFilename(
+  repoKey: string,
+  role: E2eLogRole,
+  attempt: number,
+  options?: { repair?: boolean },
+): string {
+  const stem = `e2e.${repoKey}.${role}.a${attempt}`;
+  if (role === "gate") {
+    return `${stem}.log`;
+  }
+  return `${stem}${options?.repair ? ".repair" : ""}.jsonl`;
+}
+
+/** Next unused attempt number for `(repoKey, role)`, so retries never overwrite earlier logs. */
+export function allocateE2eLogAttempt(logsDir: string, repoKey: string, role: E2eLogRole): number {
+  let filenames: string[];
+  try {
+    filenames = readdirSync(logsDir);
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return 1;
+    }
+    throw error;
+  }
+
+  let maxAttempt = 0;
+  for (const filename of filenames) {
+    const parsed = parseLogFilename(filename);
+    if (parsed?.scope === "e2e" && parsed.repoKey === repoKey && parsed.role === role) {
+      maxAttempt = Math.max(maxAttempt, parsed.attempt ?? 0);
+    }
+  }
+  return maxAttempt + 1;
+}
+
+// ============================================================================
 // Discovery & ordering
 // ============================================================================
 
@@ -233,7 +309,7 @@ function attemptOf(entry: LogFileEntry): number {
   return entry.attempt ?? 0;
 }
 
-/** Ordering group: run-level planner → task-scoped → run-level gate → daemon → other. */
+/** Ordering group: run-level planner → task-scoped → run-level gate & E2E → daemon → other. */
 function groupRank(entry: LogFileEntry): number {
   if (entry.taskId === undefined && entry.role === "planner") {
     return 0;
@@ -241,7 +317,7 @@ function groupRank(entry: LogFileEntry): number {
   if (entry.taskId !== undefined) {
     return 1;
   }
-  if (entry.role === "gate") {
+  if (entry.scope === "e2e" || entry.role === "gate") {
     return 2;
   }
   if (entry.role === "daemon") {
@@ -257,6 +333,22 @@ function compareAttemptMtimeFilename(a: LogFileEntry, b: LogFileEntry): number {
   );
 }
 
+/** Run-level gate logs first, then E2E logs: repo → attempt → stage → mtime → filename. */
+function compareE2eGroup(a: LogFileEntry, b: LogFileEntry): number {
+  if (a.scope !== "e2e" || b.scope !== "e2e") {
+    return (
+      Number(a.scope === "e2e") - Number(b.scope === "e2e") || compareAttemptMtimeFilename(a, b)
+    );
+  }
+  return (
+    compareStrings(a.repoKey ?? "", b.repoKey ?? "") ||
+    attemptOf(a) - attemptOf(b) ||
+    (E2E_STAGE_RANK[a.role] ?? 0) - (E2E_STAGE_RANK[b.role] ?? 0) ||
+    a.mtimeMs - b.mtimeMs ||
+    compareStrings(a.filename, b.filename)
+  );
+}
+
 function compareLogEntries(
   a: LogFileEntry,
   b: LogFileEntry,
@@ -267,6 +359,9 @@ function compareLogEntries(
     return groupDiff;
   }
 
+  if (groupRank(a) === 2) {
+    return compareE2eGroup(a, b);
+  }
   if (groupRank(a) !== 1) {
     return compareAttemptMtimeFilename(a, b);
   }
@@ -313,7 +408,7 @@ function isMissingPathError(error: unknown): boolean {
 
 /**
  * Lists and classifies the log files in `<runDir>/logs/`, in chronological stage order:
- * planner → task logs (task order, attempt, stage) → run-level gate → daemon → other.
+ * planner → task logs (task order, attempt, stage) → run-level gate & E2E → daemon → other.
  *
  * Returns `[]` when the logs directory is missing or is not a directory. Other filesystem
  * errors (e.g. permission denied) are surfaced to the caller rather than hidden as an empty list.
@@ -383,6 +478,10 @@ export function discoverRunLogs(
     }
     if (parsed.attempt !== undefined) {
       entry.attempt = parsed.attempt;
+    }
+    if (parsed.scope !== undefined) {
+      entry.scope = parsed.scope;
+      entry.repoKey = parsed.repoKey;
     }
     entries.push(entry);
   }
@@ -455,11 +554,39 @@ function findDaemonLog(entries: readonly LogFileEntry[]): LogFileEntry | undefin
 }
 
 /**
+ * Logs of the running (else failed) E2E repos: each repo's `last_log`, or its newest E2E log.
+ * Single-repo runs (no `repos` map) use the top-level `last_log`.
+ */
+function selectE2eRepoLogs(
+  entries: readonly LogFileEntry[],
+  e2eGates: StateFile["e2e_gates"],
+): (LogFileEntry | undefined)[] {
+  const findLog = (filename: string | undefined): LogFileEntry | undefined =>
+    entries.find((entry) => entry.filename === filename);
+  if (e2eGates.repos === undefined) {
+    return [findLog(e2eGates.last_log)];
+  }
+
+  const repos = Object.entries(e2eGates.repos);
+  const running = repos.filter(([, repo]) => repo.status === "running");
+  const selected = running.length > 0 ? running : repos.filter(([, r]) => r.status === "failed");
+  return selected.map(([alias, repo]) => {
+    const repoKey = getE2eRepoKey(alias);
+    return (
+      findLog(repo.last_log) ?? mostRecent(entries.filter((entry) => entry.repoKey === repoKey))
+    );
+  });
+}
+
+/**
  * Picks the log(s) that `--follow` should stream when neither `--role` nor `--task` is given.
  *
  * - planning / planning_failed → latest planner log (planner.jsonl preferred over plan.log)
  * - any active task → each active task's latest log for its current stage (or its latest log, or daemon.log)
- * - any blocked task / partial_failure → each blocked task's latest log (or daemon.log)
+ * - any blocked task → each blocked task's latest log (or daemon.log)
+ * - `e2e_gates` stage or failed E2E gates → running/failed repos' E2E logs, else the latest E2E or
+ *   run-level gate log (or daemon.log)
+ * - partial_failure → daemon.log
  * - otherwise → most recently modified log overall (daemon.log wins ties)
  */
 export function selectFollowLogs(entries: LogFileEntry[], state: StateFile): LogFileEntry[] {
@@ -509,14 +636,29 @@ export function selectFollowLogs(entries: LogFileEntry[], state: StateFile): Log
   }
 
   const blockedTasks = Object.entries(state.tasks).filter(([, task]) => task.status === "blocked");
-  if (blockedTasks.length > 0 || state.status === "partial_failure") {
+  if (blockedTasks.length > 0) {
     for (const [taskId] of blockedTasks) {
       const taskLogs = entries.filter((entry) => entry.taskId === taskId);
       add(mostRecent(taskLogs) ?? findDaemonLog(entries));
     }
-    if (picked.length === 0) {
-      add(findDaemonLog(entries) ?? mostRecent(entries));
+    return finish();
+  }
+
+  if (state.stage === "e2e_gates" || state.e2e_gates.status === "failed") {
+    for (const entry of selectE2eRepoLogs(entries, state.e2e_gates)) {
+      add(entry);
     }
+    if (picked.length === 0) {
+      const e2eLogs = entries.filter(
+        (entry) => entry.scope === "e2e" || (entry.role === "gate" && entry.taskId === undefined),
+      );
+      add(mostRecent(e2eLogs) ?? findDaemonLog(entries) ?? mostRecent(entries));
+    }
+    return finish();
+  }
+
+  if (state.status === "partial_failure") {
+    add(findDaemonLog(entries) ?? mostRecent(entries));
     return finish();
   }
 

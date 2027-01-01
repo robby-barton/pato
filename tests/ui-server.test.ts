@@ -295,6 +295,71 @@ describe("API routes", () => {
   });
 });
 
+describe("GET /api/runs/:id/logs?file=", () => {
+  const AGENT_LOG = "e2e.aaa111.builder.a1.jsonl";
+  const GATE_LOG = "e2e.bbb222.gate.a2.log";
+  let handle: UiServerHandle;
+
+  beforeEach(() => {
+    const runsDir = tempDir();
+    writeRun(
+      runsDir,
+      RUN_ID,
+      { started_at: "2026-03-01T00:00:00.000Z", updated_at: "2026-03-02T00:00:00.000Z" },
+      { base_branch: "main", feature_branch: "feat/api", tasks: [] },
+      {
+        [AGENT_LOG]: `${JSON.stringify({ type: "session" })}\n`,
+        [GATE_LOG]: "$ bun test\nexit 1\n",
+        "daemon.log": "daemon up\n",
+        "t1.builder.1.jsonl": "",
+      },
+    );
+    handle = start({ runsDir });
+  });
+
+  const fileUrl = (file: string) => `/api/runs/${RUN_ID}/logs?file=${file}`;
+
+  test("returns formatted JSONL and text E2E logs", async () => {
+    const agent = await getJson(handle, fileUrl(AGENT_LOG));
+    expect(agent.status).toBe(200);
+    expect(agent.body.run_id).toBe(RUN_ID);
+    expect(agent.body.log).toMatchObject({
+      filename: AGENT_LOG,
+      task: null,
+      format: "jsonl",
+      scope: "e2e",
+      repo_key: "aaa111",
+    });
+    expect(agent.body.log.entries).toHaveLength(1);
+    expect(agent.body.log.entries[0]).toMatchObject({ index: 0, type: "session" });
+    expect(agent.body.log.entries[0].text).toEndWith("session started");
+
+    const gate = await getJson(handle, fileUrl(GATE_LOG));
+    expect(gate.status).toBe(200);
+    expect(gate.body.log).toMatchObject({ format: "text", repo_key: "bbb222" });
+    expect(gate.body.log.entries.map((entry: { text: string }) => entry.text)).toEqual([
+      "$ bun test",
+      "exit 1",
+    ]);
+  });
+
+  test.each(["", "../state.json", "..%2fstate.json", "..%252fstate.json", "a/b", "a%5Cb"])(
+    "rejects unsafe filename %p with 400",
+    async (file) => {
+      expect((await get(handle, fileUrl(file))).status).toBe(400);
+    },
+  );
+
+  test.each(["daemon.log", "t1.builder.1.jsonl", "state.json", "e2e.aaa111.builder.a9.jsonl"])(
+    "returns 404 for non-E2E or missing file %s",
+    async (file) => {
+      const { status, body } = await getJson(handle, fileUrl(file));
+      expect(status).toBe(404);
+      expect(body.error).toBeString();
+    },
+  );
+});
+
 describe("GET /api/config", () => {
   function startWithConfig(yaml?: string): UiServerHandle {
     const runsDir = tempDir();

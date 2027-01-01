@@ -104,6 +104,7 @@ interface RunSpec {
   worktrees?: Record<string, string | null | { path: string; repo: string }>;
   baseBranch?: string;
   featureBranch?: string;
+  e2eGates?: StateFile["e2e_gates"];
 }
 
 function daysAgo(days: number): string {
@@ -139,6 +140,7 @@ function writeRun(dirName: string, spec: RunSpec): string {
     merged_at: spec.mergedAt ?? (spec.merged ? at : null),
     ...(spec.repoRoot !== undefined ? { repo_root: spec.repoRoot } : {}),
     ...(spec.repos !== undefined ? { repos: spec.repos } : {}),
+    ...(spec.e2eGates !== undefined ? { e2e_gates: spec.e2eGates } : {}),
     tasks,
   };
   StateFileSchema.parse(state);
@@ -631,6 +633,45 @@ describe("buildPrunePlan git resources", () => {
     const result = await plan();
     expect(worktreePaths(result)).toEqual([]);
     expect(result.protectedWorktreePaths).toEqual(new Set([inA, inB]));
+  });
+
+  test("reclaims and protects recorded E2E heal worktrees", async () => {
+    const { repo, worktrees } = await initRepo();
+    const add = async (name: string) => {
+      const path = join(worktrees, name);
+      await git(repo, "worktree", "add", "--detach", path);
+      return path;
+    };
+    const healing = (path: string) => ({
+      status: "running" as const,
+      results: [],
+      healing: {
+        phase: "building" as const,
+        attempts: 1,
+        investigated: false,
+        worktree: { path, branch: "pato/x/e2e-heal" },
+      },
+    });
+    const prunedTop = await add("pruned-top");
+    const prunedRepo = await add("pruned-repo");
+    const keptTop = await add("kept-top");
+    const keptRepo = await add("kept-repo");
+    const repos = { api: { path: repo, base_branch: "main", feature_branch: "feat/x" } };
+    writeRun("pruned", {
+      status: "aborted",
+      repos,
+      e2eGates: { ...healing(prunedTop), repos: { api: healing(prunedRepo) } },
+    });
+    writeRun("survivor", {
+      status: "running",
+      repos,
+      e2eGates: { ...healing(keptTop), repos: { api: healing(keptRepo) } },
+    });
+
+    const result = await plan();
+
+    expect(worktreePaths(result)).toEqual([prunedRepo, prunedTop]);
+    expect(result.protectedWorktreePaths).toEqual(new Set([keptTop, keptRepo]));
   });
 
   test("leaves git resources alone when a surviving run shares the run ID", async () => {

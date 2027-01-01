@@ -17,7 +17,7 @@ import {
 import { getEmbeddedUiAssets } from "./embedded-assets.ts";
 import { createUiEventsResponse, startUiRunNotificationWatcher } from "./events.ts";
 import { formatUiUrl } from "./lifecycle.ts";
-import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
+import { getUiE2eLog, getUiTaskLogs, listUiRunLogs } from "./logs.ts";
 import {
   createUiPushService,
   type PushNotificationPayload,
@@ -268,7 +268,12 @@ async function handleApiGet(
     if (id === undefined) return Response.json({ runs: listUiRuns(runsRoot) });
     if (sub === undefined) return Response.json(getUiRunDetail(runsRoot, id));
     if (sub === "logs") {
-      if (task === undefined) return Response.json(listUiRunLogs(runsRoot, id));
+      if (task === undefined) {
+        const file = query("file");
+        return Response.json(
+          file === undefined ? listUiRunLogs(runsRoot, id) : getUiE2eLog(runsRoot, id, file),
+        );
+      }
       const filter = { role: query("role"), attempt: query("attempt") };
       return Response.json(getUiTaskLogs(runsRoot, id, task, filter));
     }

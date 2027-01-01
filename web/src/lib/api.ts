@@ -4,6 +4,7 @@ import type {
   ApproveRunResponse,
   CreateRunPrRequest,
   CreateRunPrResponse,
+  E2eLogResponse,
   FilterableLogRole,
   HealthResponse,
   MergeRunPrRequest,
@@ -115,6 +116,14 @@ export function fetchRunDiff(
 
 export function fetchRunLogs(runId: string, signal?: AbortSignal): Promise<RunLogsResponse> {
   return requestJson(`${runPath(runId)}/logs`, signal);
+}
+
+export function fetchE2eLog(
+  runId: string,
+  filename: string,
+  signal?: AbortSignal,
+): Promise<E2eLogResponse> {
+  return requestJson(`${runPath(runId)}/logs?${new URLSearchParams({ file: filename })}`, signal);
 }
 
 export function fetchRunPrChecks(

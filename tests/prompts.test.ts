@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import type { CrossRepoUpstreamChange } from "../src/prompts.ts";
+import type { CrossRepoUpstreamChange, E2ePlanContext } from "../src/prompts.ts";
 import {
   buildBuilderPrompt,
+  buildE2eBuilderPrompt,
+  buildE2eInvestigatorPrompt,
+  buildE2eReviewerPrompt,
   buildInvestigatorPrompt,
   buildPlannerPrompt,
   buildReviewerPrompt,
+  DEFAULT_MAX_CROSS_REPO_DIFF_CHARS,
   DEFAULT_MAX_DIFF_CHARS,
   DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
   formatApproachAndConstraints,
@@ -698,5 +702,271 @@ describe("approach and constraints", () => {
         ).not.toContain("### Approach & Constraints");
       }
     }
+  });
+});
+
+describe("E2E healing prompts", () => {
+  const plan: E2ePlanContext = {
+    spec: "Ship the checkout flow.",
+    legacyGoal: "Original goal: sell widgets.",
+    targetRepoAlias: "web",
+    repos: {
+      api: { path: "/tmp/repos/api", base_branch: "main", feature_branch: "feat/api-run" },
+      web: { path: "/tmp/repos/web", base_branch: "develop", feature_branch: "feat/web-run" },
+    },
+    tasks: [
+      {
+        task: {
+          id: "t1",
+          title: "Add orders endpoint",
+          repo: "api",
+          depends_on: [],
+          files: ["src/orders.ts"],
+          instructions: "Expose POST /orders.",
+          approach_and_constraints: ["Reuse the router"],
+          acceptance_criteria: ["POST /orders returns 201"],
+        },
+        commitSha: "aaaa1111bbbb2222",
+      },
+      {
+        task: {
+          id: "t2",
+          title: "Add checkout page",
+          repo: "web",
+          depends_on: ["t1"],
+          files: ["src/checkout.tsx"],
+          instructions: "Render the checkout form.",
+          approach_and_constraints: ["Reuse the form kit"],
+          acceptance_criteria: ["Submitting shows a receipt"],
+        },
+        commitSha: "cccc3333dddd4444",
+      },
+    ],
+    targetRepoDiff: { repoAlias: "web", diff: "+web feature line" },
+    otherRepoDiffs: [{ repoAlias: "api", diff: "+api feature line" }],
+  };
+  const reviewerOptions = {
+    plan,
+    fixDiff: "+the e2e fix line",
+    baselineFailure: "baseline: receipt missing",
+    passedGates: ["bun run e2e"],
+  };
+  const investigatorOptions = {
+    plan,
+    fixDiff: "+the e2e fix line",
+    baselineFailure: "baseline: receipt missing",
+    latestFailure: "latest: button not found",
+  };
+  const builderOptions = { plan, attempt: 1, baselineFailure: "baseline: receipt missing" };
+
+  /** Returns the body of a `## heading` section up to the next `## ` heading. */
+  const sectionBody = (prompt: string, heading: string) => {
+    const start = prompt.indexOf(`## ${heading}\n`);
+    expect(start).toBeGreaterThan(-1);
+    const end = prompt.indexOf("\n## ", start + 3);
+    return prompt.slice(start, end === -1 ? undefined : end);
+  };
+  const hasLoneSurrogate = (text: string) => /\p{Surrogate}/u.test(text);
+
+  test("all roles render the spec, goal, repo targets, and every task", () => {
+    const prompts = [
+      buildE2eBuilderPrompt(builderOptions),
+      buildE2eInvestigatorPrompt(investigatorOptions),
+      buildE2eReviewerPrompt(reviewerOptions),
+    ];
+    for (const prompt of prompts) {
+      expect(prompt).toContain("## Original Specification (spec.md)\n\nShip the checkout flow.");
+      expect(prompt).toContain("Original goal: sell widgets.");
+      expect(prompt).toContain("- `api`: base_branch=`main`, feature_branch=`feat/api-run`");
+      expect(prompt).toContain(
+        "- `web` (target): base_branch=`develop`, feature_branch=`feat/web-run`",
+      );
+      expect(prompt).toContain(
+        "## Planned Task: t1 — Add orders endpoint\n\n- repo: `api`\n- depends_on: (none)\n- files: `src/orders.ts`\n- commit_sha: `aaaa1111bbbb2222`\n\n### Instructions\n\nExpose POST /orders.\n\n### Approach & Constraints\n\n- Reuse the router\n\n### Acceptance Criteria\n\n- POST /orders returns 201",
+      );
+      expect(prompt).toContain(
+        "## Planned Task: t2 — Add checkout page\n\n- repo: `web`\n- depends_on: t1\n- files: `src/checkout.tsx`\n- commit_sha: `cccc3333dddd4444`\n\n### Instructions\n\nRender the checkout form.\n\n### Approach & Constraints\n\n- Reuse the form kit\n\n### Acceptance Criteria\n\n- Submitting shows a receipt",
+      );
+      expect(prompt).toContain("## Feature Diff (Context): `web` (`develop..feat/web-run`)");
+      expect(prompt).toContain("+web feature line");
+      expect(prompt).toContain("## Feature Diff (Context): `api` (`main..feat/api-run`)");
+      expect(prompt).toContain("+api feature line");
+    }
+  });
+
+  test("omits the legacy goal and unknown commit SHAs", () => {
+    const prompt = buildE2eBuilderPrompt({
+      ...builderOptions,
+      plan: {
+        ...plan,
+        legacyGoal: undefined,
+        tasks: plan.tasks.map(({ task: planned }) => ({ task: planned, commitSha: null })),
+      },
+    });
+
+    expect(prompt).not.toContain("## Original Goal");
+    expect(prompt).not.toContain("commit_sha:");
+  });
+
+  test("builder separates baseline, latest failure, review issues, and steering", () => {
+    const prompt = buildE2eBuilderPrompt({
+      ...builderOptions,
+      attempt: 3,
+      latestFailure: "latest: button not found",
+      reviewIssues: ["Handle empty cart"],
+      investigatorGuidance: { rootCause: "Wrong route", guidance: "Use /orders" },
+    });
+
+    expect(prompt).toContain("(Attempt 3)");
+    expect(prompt).toContain("strictly in the `web` repository");
+    expect(prompt).toContain("Do not weaken");
+    const baseline = sectionBody(prompt, "Baseline E2E Failure");
+    expect(baseline).toContain("baseline: receipt missing");
+    expect(baseline).not.toContain("latest: button not found");
+    const latest = sectionBody(prompt, "Latest Attempt Failure");
+    expect(latest).toContain("latest: button not found");
+    expect(latest).not.toContain("baseline: receipt missing");
+    expect(sectionBody(prompt, "Code Review Issues to Address")).toContain("- Handle empty cart");
+    expect(sectionBody(prompt, "Investigator Steering Guidance")).toContain("Use /orders");
+
+    const first = buildE2eBuilderPrompt(builderOptions);
+    expect(first).not.toContain("## Latest Attempt Failure");
+    expect(first).not.toContain("## Code Review Issues");
+    expect(first).not.toContain("## Investigator Steering Guidance");
+  });
+
+  test("investigator is read-only over the fix diff and asks for its JSON schema", () => {
+    const prompt = buildE2eInvestigatorPrompt(investigatorOptions);
+
+    expect(prompt).toContain("read-only");
+    expect(sectionBody(prompt, "Current Fix Diff")).toContain("+the e2e fix line");
+    expect(sectionBody(prompt, "Baseline E2E Failure")).toContain("baseline: receipt missing");
+    expect(sectionBody(prompt, "Latest Attempt Failure")).toContain("latest: button not found");
+    expect(prompt).toEndWith(
+      'Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`.',
+    );
+  });
+
+  test("reviewer reviews the full fix diff with passed gates on attempt 1", () => {
+    const prompt = buildE2eReviewerPrompt({
+      ...reviewerOptions,
+      attempt: 1,
+      previousReviewIssues: ["stale issue"],
+      deltaDiff: "+delta line",
+    });
+
+    expect(prompt).toContain("ONLY the fix diff");
+    expect(sectionBody(prompt, "Fix Diff")).toContain("+the e2e fix line");
+    expect(sectionBody(prompt, "Verification Gates Passed")).toContain("- `bun run e2e`");
+    expect(prompt).not.toContain("stale issue");
+    expect(prompt).not.toContain("+delta line");
+    expect(prompt).toEndWith(
+      'Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.',
+    );
+  });
+
+  test("reviewer retry uses the delta diff, or falls back to the fix diff with a notice", () => {
+    const retry = {
+      ...reviewerOptions,
+      attempt: 2,
+      previousReviewIssues: ["Handle empty cart"],
+      fullFixDiffPath: "/tmp/run/prompts/e2e.fix.diff",
+    };
+    const delta = buildE2eReviewerPrompt({ ...retry, deltaDiff: "+delta line" });
+    expect(delta).toContain("- Handle empty cart");
+    expect(sectionBody(delta, "Incremental Delta Diff")).toContain("+delta line");
+    expect(delta).toContain("saved at `/tmp/run/prompts/e2e.fix.diff`");
+    expect(delta).not.toContain("+the e2e fix line");
+
+    const fallback = buildE2eReviewerPrompt({ ...retry, deltaFallbackReason: "snapshot failed" });
+    expect(sectionBody(fallback, "Delta Diff Unavailable")).toContain("snapshot failed");
+    expect(sectionBody(fallback, "Fix Diff")).toContain("+the e2e fix line");
+    expect(fallback).toContain("- Handle empty cart");
+    expect(fallback).not.toContain("## Incremental Delta Diff");
+  });
+
+  test("truncates large Unicode diffs and outputs safely with artifact paths", () => {
+    // Odd and even offsets guarantee that one of the two cuts would land mid-pair.
+    for (const pad of ["", "x"]) {
+      const prompt = buildE2eInvestigatorPrompt({
+        ...investigatorOptions,
+        plan: {
+          ...plan,
+          targetRepoDiff: {
+            repoAlias: "web",
+            diff: `${pad}${"🎯".repeat(20_000)}`,
+            baseRef: "0123456789abcdef",
+            fullDiffPath: "/tmp/run/prompts/web.diff",
+          },
+        },
+        fixDiff: `${pad}${"🔧".repeat(20_000)}`,
+        fullFixDiffPath: "/tmp/run/prompts/fix.diff",
+        baselineFailure: `${pad}${"💥".repeat(8_000)}`,
+        baselineLogPath: "/tmp/run/logs/baseline.log",
+        latestFailure: `${pad}${"🔥".repeat(8_000)}`,
+        latestFailureLogPath: "/tmp/run/logs/latest.log",
+      });
+
+      expect(hasLoneSurrogate(prompt)).toBe(false);
+      expect(prompt).toContain(
+        "lines of web feature diff (ref: `0123456789ab`, full web feature diff: `/tmp/run/prompts/web.diff`)",
+      );
+      expect(prompt).toContain("full fix diff: `/tmp/run/prompts/fix.diff`");
+      expect(prompt).toContain("full baseline e2e failure: `/tmp/run/logs/baseline.log`");
+      expect(prompt).toContain("full latest attempt failure: `/tmp/run/logs/latest.log`");
+      for (const emoji of ["🎯", "🔧"]) {
+        const kept = prompt.split(emoji).length - 1;
+        expect(kept).toBeGreaterThan(15_000);
+        expect(kept * emoji.length).toBeLessThanOrEqual(DEFAULT_MAX_DIFF_CHARS);
+      }
+      for (const emoji of ["💥", "🔥"]) {
+        const kept = prompt.split(emoji).length - 1;
+        expect(kept).toBeGreaterThan(5_000);
+        expect(kept * emoji.length).toBeLessThanOrEqual(DEFAULT_MAX_FAILURE_OUTPUT_CHARS);
+      }
+    }
+  });
+
+  test("keeps surrogate pairs intact when the cap is smaller than the notice", () => {
+    for (const maxChars of [10, 11]) {
+      expect(hasLoneSurrogate(truncatePromptContext("🎯".repeat(100), maxChars).text)).toBe(false);
+      const prompt = buildE2eReviewerPrompt({
+        ...reviewerOptions,
+        fixDiff: "🎯".repeat(100),
+        maxDiffChars: maxChars,
+      });
+      expect(hasLoneSurrogate(prompt)).toBe(false);
+    }
+  });
+
+  test("shares the 24k budget sequentially across other repo diffs", () => {
+    const other = (repoAlias: string, char: string, length: number) => ({
+      repoAlias,
+      diff: char.repeat(length),
+      fullDiffPath: `/tmp/run/prompts/${repoAlias}.diff`,
+    });
+    const prompt = buildE2eBuilderPrompt({
+      ...builderOptions,
+      plan: {
+        ...plan,
+        targetRepoDiff: other("web", "§", 30_000),
+        otherRepoDiffs: [
+          other("api", "¤", 14_000),
+          other("docs", "¶", 20_000),
+          other("ops", "µ", 500),
+        ],
+      },
+    });
+    const count = (char: string) => prompt.split(char).length - 1;
+
+    expect(count("§")).toBe(30_000);
+    expect(count("¤")).toBe(14_000);
+    expect(count("¶")).toBeGreaterThan(9_000);
+    expect(count("¤") + count("¶")).toBeLessThanOrEqual(DEFAULT_MAX_CROSS_REPO_DIFF_CHARS);
+    expect(count("µ")).toBe(0);
+    expect(prompt).toContain("full docs feature diff: `/tmp/run/prompts/docs.diff`");
+    expect(prompt).toContain(
+      "...[truncated: omitted 1000 bytes / 1 lines of ops feature diff (full ops feature diff: `/tmp/run/prompts/ops.diff`)]",
+    );
   });
 });

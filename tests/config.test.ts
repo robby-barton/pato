@@ -1665,3 +1665,100 @@ describe("resolveGlobalRepoRoots", () => {
     expect(() => loadConfig({ globalConfigPath, repoRoot: tempDir, warn: () => {} })).not.toThrow();
   });
 });
+
+describe("engine.e2e_auto_heal", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+  let repoA: string;
+  let repoB: string;
+  let missingRepo: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "pato-e2e-auto-heal-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+    repoA = join(tempDir, "repo-a");
+    repoB = join(tempDir, "repo-b");
+    missingRepo = join(tempDir, "missing");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeGlobal(value: boolean) {
+    writeFileSync(globalConfigPath, `engine:\n  e2e_auto_heal: ${value}\n`, "utf-8");
+  }
+
+  function writeGates(repoRoot: string, contents: string) {
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+    writeFileSync(join(repoRoot, ".pato", "gates.yaml"), contents, "utf-8");
+  }
+
+  function writeRepo(repoRoot: string, value: boolean) {
+    writeGates(repoRoot, `engine:\n  e2e_auto_heal: ${value}\n`);
+  }
+
+  const load = (repoRoot: string, e2eAutoHeal?: boolean) =>
+    loadConfig({ globalConfigPath, repoRoot, cliOverrides: { e2eAutoHeal }, warn: () => {} });
+
+  test("defaults to true when omitted from global and repo-local configs", () => {
+    expect(load(missingRepo).engine.e2e_auto_heal).toBe(true);
+
+    // Legacy files with engine blocks that predate the setting
+    writeFileSync(globalConfigPath, "engine:\n  max_concurrent_agents: 3\n", "utf-8");
+    writeGates(repoA, "engine:\n  max_concurrent_gates: 2\ne2e_gates:\n  - bun test\n");
+    expect(load(repoA).engine.e2e_auto_heal).toBe(true);
+    expect(resolveRepoConfig(load(missingRepo), repoA).engine.e2e_auto_heal).toBe(true);
+  });
+
+  test("applies global, then repo-local, in both directions", () => {
+    writeGlobal(false);
+    writeGates(repoA, "engine:\n  max_concurrent_agents: 3\n");
+    expect(load(missingRepo).engine.e2e_auto_heal).toBe(false);
+    expect(load(repoA).engine.e2e_auto_heal).toBe(false);
+    writeRepo(repoB, true);
+    expect(load(repoB).engine.e2e_auto_heal).toBe(true);
+
+    writeGlobal(true);
+    writeRepo(repoB, false);
+    expect(load(repoB).engine.e2e_auto_heal).toBe(false);
+  });
+
+  test.each([true, false])("resolveRepoConfig isolates repos over global %p", (globalValue) => {
+    writeGlobal(globalValue);
+    writeRepo(repoA, !globalValue);
+    writeGates(repoB, "e2e_gates:\n  - bun test\n");
+    const baseConfig = load(missingRepo);
+
+    const resolveRepo = (repoRoot: string) =>
+      resolveRepoConfig(baseConfig, repoRoot, { warn: () => {} }).engine.e2e_auto_heal;
+
+    expect(resolveRepo(repoA)).toBe(!globalValue);
+    expect(resolveRepo(repoB)).toBe(globalValue);
+    expect(resolveRepo(missingRepo)).toBe(globalValue);
+    expect(baseConfig.engine.e2e_auto_heal).toBe(globalValue);
+  });
+
+  test.each([true, false])("CLI override %p beats global and repo-local values", (cliValue) => {
+    writeGlobal(!cliValue);
+    writeRepo(repoA, !cliValue);
+    const baseConfig = load(missingRepo);
+    expect(load(repoA, cliValue).engine.e2e_auto_heal).toBe(cliValue);
+
+    const cliOverrides = { e2eAutoHeal: cliValue };
+    expect(resolveRepoConfig(baseConfig, repoA, { cliOverrides }).engine.e2e_auto_heal).toBe(
+      cliValue,
+    );
+    for (const inheritBaseGatesIfMissing of [true, false]) {
+      for (const thinking of [undefined, "high" as const]) {
+        const resolved = resolveRepoConfig(baseConfig, missingRepo, {
+          cliOverrides: { ...cliOverrides, thinking },
+          inheritBaseGatesIfMissing,
+        });
+        expect(resolved.engine.e2e_auto_heal).toBe(cliValue);
+        expect(resolved.roles.builder.thinking).toBe(thinking);
+      }
+    }
+    expect(baseConfig.engine.e2e_auto_heal).toBe(!cliValue);
+  });
+});

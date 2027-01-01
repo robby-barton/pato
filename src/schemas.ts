@@ -11,6 +11,7 @@ export const EngineConfigSchema = z.object({
   worktree_root: z.string().min(1),
   runs_dir: z.string().min(1).optional(),
   auto_approve: z.boolean().default(false),
+  e2e_auto_heal: z.boolean().default(true),
 });
 
 const OptionalAbsolutePathSchema = z
@@ -30,10 +31,11 @@ export const WorkspacesConfigSchema = z.record(z.string().min(1), WorkspaceRepos
 export type WorkspaceRepos = z.infer<typeof WorkspaceReposSchema>;
 export type WorkspacesConfig = z.infer<typeof WorkspacesConfigSchema>;
 
-// Re-declare auto_approve without its default so an omitted value stays undefined
-// and does not clobber lower-precedence config layers.
+// Re-declare defaulted booleans without their defaults so omitted values stay undefined
+// and do not clobber lower-precedence config layers.
 export const PartialEngineConfigSchema = EngineConfigSchema.partial().extend({
   auto_approve: z.boolean().optional(),
+  e2e_auto_heal: z.boolean().optional(),
 });
 
 // Repo-local config cannot override global run storage settings.
@@ -250,14 +252,53 @@ export const E2eGateResultSchema = z.object({
   output: z.string(),
 });
 
+export const ReviewAttemptRecordSchema = z.object({
+  attempt: z.number().int().positive(),
+  ref: z.string().min(1),
+  /** Set when `ref` is only the HEAD fallback, which omits uncommitted work the reviewer saw. */
+  snapshot_failed: z.boolean().optional(),
+  base_ref: z.string().min(1).optional(),
+  approved: z.boolean(),
+  issues: z.array(z.string()),
+});
+
+export const E2eHealingPhaseSchema = z.enum([
+  "building",
+  "verifying",
+  "reviewing",
+  "investigating",
+  "merging",
+  "healed",
+  "exhausted",
+]);
+
+export const E2eHealingWorktreeSchema = z.object({
+  path: z.string().min(1),
+  branch: z.string().min(1),
+});
+
+export const E2eHealingStateSchema = z.object({
+  phase: E2eHealingPhaseSchema,
+  attempts: z.number().int().nonnegative(),
+  investigated: z.boolean(),
+  skip_review: z.boolean().optional(),
+  last_error: z.string().optional(),
+  fix_commit: z.string().optional(),
+  review_history: z.array(ReviewAttemptRecordSchema).optional(),
+  worktree: E2eHealingWorktreeSchema.optional(),
+});
+
 export const RepoE2eGatesStateSchema = z.object({
   status: E2eGateStatusSchema,
   results: z.array(E2eGateResultSchema),
+  verified_head: z.string().min(1).optional(),
+  gate_fingerprint: z.string().min(1).optional(),
+  last_log: z.string().min(1).optional(),
+  healing: E2eHealingStateSchema.optional(),
 });
 
-export const E2eGatesStateSchema = z.object({
-  status: E2eGateStatusSchema,
-  results: z.array(E2eGateResultSchema),
+// Top-level fields hold single-repo state; `repos[alias]` holds per-repo state.
+export const E2eGatesStateSchema = RepoE2eGatesStateSchema.extend({
   repos: z.record(z.string().min(1), RepoE2eGatesStateSchema).optional(),
 });
 
@@ -270,16 +311,6 @@ export const TaskStatusSchema = z.enum([
   "merged",
   "blocked",
 ]);
-
-export const ReviewAttemptRecordSchema = z.object({
-  attempt: z.number().int().positive(),
-  ref: z.string().min(1),
-  /** Set when `ref` is only the HEAD fallback, which omits uncommitted work the reviewer saw. */
-  snapshot_failed: z.boolean().optional(),
-  base_ref: z.string().min(1).optional(),
-  approved: z.boolean(),
-  issues: z.array(z.string()),
-});
 
 export const TaskStateSchema = z.object({
   repo: z.string().min(1).optional(),
@@ -336,6 +367,9 @@ export type RunStatus = z.infer<typeof RunStatusSchema>;
 export type RunStage = z.infer<typeof RunStageSchema>;
 export type E2eGateStatus = z.infer<typeof E2eGateStatusSchema>;
 export type E2eGateResult = z.infer<typeof E2eGateResultSchema>;
+export type E2eHealingPhase = z.infer<typeof E2eHealingPhaseSchema>;
+export type E2eHealingWorktree = z.infer<typeof E2eHealingWorktreeSchema>;
+export type E2eHealingState = z.infer<typeof E2eHealingStateSchema>;
 export type RepoE2eGatesState = z.infer<typeof RepoE2eGatesStateSchema>;
 export type E2eGatesState = z.infer<typeof E2eGatesStateSchema>;
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;

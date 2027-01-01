@@ -21,6 +21,7 @@ import {
   commitWorktreeChanges,
   createReviewSnapshot,
   createWorktree,
+  deleteE2eReviewRefs,
   deleteTaskReviewRefs,
   ensureFeatureBranch,
   GitError,
@@ -29,11 +30,14 @@ import {
   getCurrentBranch,
   getDeltaDiff,
   getDiff,
+  getE2eHealBranchName,
+  getE2eReviewRefName,
   getHeadSha,
   getRepoRoot,
   getTaskMergeRefName,
   getTaskReviewRefName,
   isGitRefAvailable,
+  isRegisteredLinkedWorktree,
   isWorkingTreeClean,
   MergeLock,
   mergeFeatureBranch,
@@ -258,6 +262,49 @@ describe("worktree lifecycle & setup", () => {
     expect(existsSync(join(worktreeRoot, `${runId}-t1`))).toBe(false);
     expect(await branchExists(repoRoot, `pato/${runId}/t1`)).toBe(false);
   });
+
+  test("creates a pinned linked worktree from startRef with a custom branch and path", async () => {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    const runId = "20261227-120000-pinned";
+    const featureBranch = `feat/${runId}`;
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    const pinnedSha = await getHeadSha(repoRoot);
+    await runGit(["checkout", featureBranch], repoRoot);
+    await commitFile(repoRoot, "later.txt", "later\n", "advance feature branch");
+
+    const branch = getE2eHealBranchName(runId, "k1", "s1");
+    const worktreePath = join(worktreeRoot, "custom-heal");
+    const options = {
+      repoRoot,
+      worktreeRoot,
+      runId,
+      taskId: "e2e",
+      featureBranch,
+      startRef: pinnedSha,
+      branch,
+      worktreePath,
+      syncRemote: false,
+      force: false,
+    };
+    const wt = await createWorktree(options);
+
+    expect(wt).toMatchObject({ path: worktreePath, branch: `pato/${runId}/e2e-heal-k1-s1` });
+    expect(await getHeadSha(worktreePath)).toBe(pinnedSha);
+    expect(await getCurrentBranch(worktreePath)).toBe(branch);
+    expect(await isRegisteredLinkedWorktree(repoRoot, worktreePath)).toBe(true);
+    expect(await isRegisteredLinkedWorktree(repoRoot, repoRoot)).toBe(false);
+    expect(await isRegisteredLinkedWorktree(repoRoot, worktreeRoot)).toBe(false);
+
+    writeFileSync(join(worktreePath, "keep.txt"), "keep\n", "utf-8");
+    await expect(createWorktree({ ...options, branch: `${branch}-again` })).rejects.toMatchObject({
+      code: "GIT_COMMAND_FAILED",
+    });
+    expect(readFileSync(join(worktreePath, "keep.txt"), "utf-8")).toBe("keep\n");
+    await expect(createWorktree({ ...options, startRef: "no-such-ref" })).rejects.toMatchObject({
+      code: "GIT_COMMAND_FAILED",
+    });
+    expect(existsSync(worktreePath)).toBe(true);
+  });
 });
 
 describe("diff inspection & committing", () => {
@@ -309,6 +356,126 @@ describe("diff inspection & committing", () => {
     });
     expect(noopCommit.committed).toBe(false);
     expect(noopCommit.commitSha).toBe(commitRes.commitSha);
+  });
+});
+
+describe("verified fast-forward mergeWorktree", () => {
+  const featureBranch = "feat/verified";
+
+  /** A heal worktree holding one candidate commit on top of `featureBranch`. */
+  async function setupCandidate() {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    await ensureFeatureBranch(repoRoot, featureBranch, "main");
+    const targetSha = await getHeadSha(repoRoot);
+    const wt = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId: "verified",
+      taskId: "e2e",
+      featureBranch,
+      branch: getE2eHealBranchName("verified", "k1", "s1"),
+      syncRemote: false,
+    });
+    await commitFile(wt.path, "fix.txt", "fixed\n", "fix e2e");
+    const candidateSha = await getHeadSha(wt.path);
+    const publish = (overrides: Partial<Parameters<typeof mergeWorktree>[0]> = {}) =>
+      mergeWorktree({
+        repoRoot,
+        worktreePath: wt.path,
+        taskBranch: wt.branch,
+        featureBranch,
+        mergeLock: new MergeLock(),
+        expectedTargetSha: targetSha,
+        expectedCandidateSha: candidateSha,
+        ...overrides,
+      });
+    return { repoRoot, wt, targetSha, candidateSha, publish };
+  }
+
+  async function featureSha(repoRoot: string): Promise<string> {
+    return (await runGit(["rev-parse", `refs/heads/${featureBranch}`], repoRoot)).stdout.trim();
+  }
+
+  test.each(["main", "detached"])("publishes while the primary checkout is %s", async (mode) => {
+    const { repoRoot, wt, targetSha, candidateSha, publish } = await setupCandidate();
+    if (mode === "detached") {
+      await runGit(["checkout", "--detach"], repoRoot);
+    }
+
+    expect(await publish()).toEqual({ commitSha: candidateSha, rebased: false });
+    expect(await featureSha(repoRoot)).toBe(candidateSha);
+    expect(await getHeadSha(repoRoot)).toBe(targetSha);
+    expect(existsSync(wt.path)).toBe(false);
+    expect(await branchExists(repoRoot, wt.branch)).toBe(false);
+  });
+
+  test("fast-forwards a clean primary checkout on the feature branch", async () => {
+    const { repoRoot, wt, candidateSha, publish } = await setupCandidate();
+    await runGit(["checkout", featureBranch], repoRoot);
+
+    await publish({ removeAfterMerge: false });
+
+    expect(await getHeadSha(repoRoot)).toBe(candidateSha);
+    expect(readFileSync(join(repoRoot, "fix.txt"), "utf-8")).toBe("fixed\n");
+    expect(await isWorkingTreeClean(repoRoot)).toBe(true);
+    expect(existsSync(wt.path)).toBe(true);
+    expect(await branchExists(repoRoot, wt.branch)).toBe(true);
+  });
+
+  test.each([
+    ["uncommitted", "README.md"],
+    ["untracked", "scratch.txt"],
+  ])("rejects a primary checkout with %s changes", async (_kind, file) => {
+    const { repoRoot, wt, targetSha, publish } = await setupCandidate();
+    await runGit(["checkout", featureBranch], repoRoot);
+    writeFileSync(join(repoRoot, file), "local edit\n", "utf-8");
+
+    await expect(publish()).rejects.toMatchObject({ code: "DIRTY_WORKING_TREE" });
+    expect(await featureSha(repoRoot)).toBe(targetSha);
+    expect(readFileSync(join(repoRoot, file), "utf-8")).toBe("local edit\n");
+    expect(existsSync(wt.path)).toBe(true);
+  });
+
+  test("rejects a drifted feature branch", async () => {
+    const { repoRoot, publish } = await setupCandidate();
+    await runGit(["checkout", featureBranch], repoRoot);
+    await commitFile(repoRoot, "drift.txt", "drift\n", "concurrent commit");
+    const driftedSha = await getHeadSha(repoRoot);
+
+    await expect(publish()).rejects.toMatchObject({ code: "MERGE_FAILED" });
+    expect(await featureSha(repoRoot)).toBe(driftedSha);
+  });
+
+  test("rejects a changed candidate HEAD", async () => {
+    const { repoRoot, wt, targetSha, publish } = await setupCandidate();
+    await commitFile(wt.path, "untested.txt", "untested\n", "untested commit");
+
+    await expect(publish()).rejects.toMatchObject({ code: "MERGE_FAILED" });
+    expect(await featureSha(repoRoot)).toBe(targetSha);
+  });
+
+  test("rejects a candidate that is not a fast-forward without rebasing it", async () => {
+    const { repoRoot, wt, candidateSha, publish } = await setupCandidate();
+    await runGit(["checkout", featureBranch], repoRoot);
+    await commitFile(repoRoot, "sibling.txt", "sibling\n", "sibling commit");
+    const siblingSha = await getHeadSha(repoRoot);
+
+    await expect(publish({ expectedTargetSha: siblingSha })).rejects.toMatchObject({
+      code: "MERGE_FAILED",
+    });
+    expect(await featureSha(repoRoot)).toBe(siblingSha);
+    expect(await getHeadSha(wt.path)).toBe(candidateSha);
+  });
+
+  test("rejects when only one expected SHA is supplied", async () => {
+    const { repoRoot, targetSha, publish } = await setupCandidate();
+
+    for (const missing of ["expectedTargetSha", "expectedCandidateSha"]) {
+      await expect(publish({ [missing]: undefined })).rejects.toMatchObject({
+        code: "MERGE_FAILED",
+      });
+    }
+    expect(await featureSha(repoRoot)).toBe(targetSha);
   });
 });
 
@@ -1557,5 +1724,54 @@ describe("deleteTaskReviewRefs", () => {
     expect((await cleanupRunRefs(repoRoot, "run")).deletedRefs).toBe(3);
     expect(await isGitRefAvailable(repoRoot, getTaskReviewRefName("run", "t2", 1))).toBe(false);
     expect(await isGitRefAvailable(repoRoot, getTaskReviewRefName("other", "t1", 1))).toBe(true);
+  });
+});
+
+describe("E2E heal refs", () => {
+  test("deleteE2eReviewRefs deletes only the repo key's numbered refs", async () => {
+    const { repoRoot } = await initTempRepo();
+    const targets = [1, 12].map((n) => getE2eReviewRefName("run", "k1", n));
+    const survivors = [
+      getE2eReviewRefName("run", "k1-2", 3),
+      getE2eReviewRefName("run", "k2", 1),
+      getE2eReviewRefName("other", "k1", 1),
+      getTaskReviewRefName("run", "k1", 1),
+    ];
+    for (const ref of [...targets, ...survivors]) {
+      await runGit(["update-ref", ref, "HEAD"], repoRoot);
+    }
+
+    expect(targets[1]).toBe("refs/pato/run/e2e-review-k1-12");
+    expect(await deleteE2eReviewRefs(repoRoot, "run", "k1")).toBe(2);
+    for (const ref of targets) {
+      expect(await isGitRefAvailable(repoRoot, ref)).toBe(false);
+    }
+    for (const ref of survivors) {
+      expect(await isGitRefAvailable(repoRoot, ref)).toBe(true);
+    }
+  });
+
+  test("cleanupRunRefs removes E2E heal worktrees, branches, and review refs", async () => {
+    const { repoRoot, worktreeRoot } = await initTempRepo();
+    await ensureFeatureBranch(repoRoot, "feat/run", "main");
+    const branch = getE2eHealBranchName("run", "k1", "s1");
+    const wt = await createWorktree({
+      repoRoot,
+      worktreeRoot,
+      runId: "run",
+      taskId: "e2e",
+      featureBranch: "feat/run",
+      branch,
+      worktreePath: join(worktreeRoot, "heal"),
+      syncRemote: false,
+    });
+    const reviewRef = getE2eReviewRefName("run", "k1", 1);
+    await runGit(["update-ref", reviewRef, "HEAD"], repoRoot);
+
+    expect(await cleanupRunRefs(repoRoot, "run")).toEqual({ removedWorktrees: 1, deletedRefs: 2 });
+    expect(existsSync(wt.path)).toBe(false);
+    expect(await branchExists(repoRoot, branch)).toBe(false);
+    expect(await isGitRefAvailable(repoRoot, reviewRef)).toBe(false);
+    expect(await branchExists(repoRoot, "feat/run")).toBe(true);
   });
 });

@@ -115,6 +115,7 @@ import { formatLocalTimestamp } from "./engine/time.ts";
 import { buildReplanPrompt, getSystemPrompt, loadContextFiles } from "./prompts.ts";
 import {
   PlannerOutputSchema,
+  type RepoE2eGatesState,
   type ReposMap,
   type RepoTarget,
   type RunStatus,
@@ -152,6 +153,10 @@ export interface SpawnDaemonOptions {
   cliOverrides: CliConfigOverrides;
   globalConfigPath?: string;
   gatesConfigPath?: string;
+  /** The daemon re-runs only the final E2E gates. */
+  retryE2e?: boolean;
+  /** Skips the reviewer for E2E fixes made by this daemon. */
+  skipReview?: boolean;
 }
 
 export interface SpawnPlannerOptions {
@@ -232,6 +237,9 @@ const BOOLEAN_FLAGS = new Set([
   "--foreground",
   "--auto-approve",
   "--no-auto-approve",
+  "--e2e-auto-heal",
+  "--no-e2e-auto-heal",
+  "--retry-e2e",
   "--skip-review",
   "--here",
   "--all",
@@ -407,6 +415,15 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
     cliOverrides.autoApprove = true;
   } else if (flags.has("--no-auto-approve")) {
     cliOverrides.autoApprove = false;
+  }
+
+  if (flags.has("--e2e-auto-heal") && flags.has("--no-e2e-auto-heal")) {
+    throw new Error("--e2e-auto-heal and --no-e2e-auto-heal are mutually exclusive");
+  }
+  if (flags.has("--e2e-auto-heal")) {
+    cliOverrides.e2eAutoHeal = true;
+  } else if (flags.has("--no-e2e-auto-heal")) {
+    cliOverrides.e2eAutoHeal = false;
   }
 
   return { positionals, flags, multiFlags, cliOverrides };
@@ -1070,6 +1087,23 @@ export function isPidAlive(pid: number | null): boolean {
   }
 }
 
+/** Indented summaries for the repos that recorded E2E healing metadata or a log. */
+function formatE2eSummaryLines(e2e: StateFile["e2e_gates"]): string[] {
+  const entries: Array<[string | null, RepoE2eGatesState]> = e2e.repos
+    ? Object.entries(e2e.repos)
+    : [[null, e2e]];
+  return entries
+    .filter(([, repo]) => repo.healing !== undefined || repo.last_log !== undefined)
+    .map(([alias, { status, healing, last_log }]) => {
+      const parts = [
+        status,
+        ...(healing ? [`healing ${healing.phase}`, `attempts ${healing.attempts}`] : []),
+        ...(last_log ? [`last_log ${last_log}`] : []),
+      ];
+      return `  ${alias === null ? "" : `${alias}: `}${parts.join(", ")}`;
+    });
+}
+
 export function formatStatusTable(
   state: StateFile,
   pidAlive: boolean,
@@ -1160,6 +1194,7 @@ export function formatStatusTable(
     ...prCreatedLines,
     `Stage:     ${state.stage}`,
     `E2E Gates: ${state.e2e_gates.status}`,
+    ...formatE2eSummaryLines(state.e2e_gates),
     `Daemon:    ${daemonLabel}`,
     ...(planLogHeader !== null ? [planLogHeader] : []),
     `Started:   ${formatLocalTimestamp(state.started_at, timeZone)}`,
@@ -1318,6 +1353,15 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   if (opts.cliOverrides.thinking !== undefined) {
     daemonArgs.push("--thinking", opts.cliOverrides.thinking);
   }
+  if (opts.cliOverrides.e2eAutoHeal !== undefined) {
+    daemonArgs.push(opts.cliOverrides.e2eAutoHeal ? "--e2e-auto-heal" : "--no-e2e-auto-heal");
+  }
+  if (opts.retryE2e) {
+    daemonArgs.push("--retry-e2e");
+  }
+  if (opts.skipReview) {
+    daemonArgs.push("--skip-review");
+  }
   const [cmd, ...cmdArgs] = getSelfSpawnCommand(daemonArgs, {
     entryScriptPath: fileURLToPath(import.meta.url),
   });
@@ -1374,6 +1418,9 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   }
   if (opts.cliOverrides.thinking !== undefined) {
     plannerArgs.push("--thinking", opts.cliOverrides.thinking);
+  }
+  if (opts.cliOverrides.e2eAutoHeal !== undefined) {
+    plannerArgs.push(opts.cliOverrides.e2eAutoHeal ? "--e2e-auto-heal" : "--no-e2e-auto-heal");
   }
   const [cmd, ...cmdArgs] = getSelfSpawnCommand(plannerArgs, {
     entryScriptPath: fileURLToPath(import.meta.url),
@@ -3014,21 +3061,171 @@ async function handleResume(
   return 0;
 }
 
+type RetryDependencies = Required<
+  Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">
+> &
+  Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">;
+
+/**
+ * The foreground/detached tail of both `pato retry` forms: persists `claimedState` and
+ * executes the run. `previousState` is restored if the daemon cannot be spawned.
+ */
+async function launchRetry(options: {
+  run: ResolvedRun;
+  previousState: StateFile;
+  claimedState: StateFile;
+  primaryRepoRoot: string;
+  isMultiRepo: boolean;
+  foreground: boolean;
+  /** Set when only the final E2E gates are re-run. */
+  e2eRetry?: { skipReview: boolean };
+  /** What was retried, for the messages printed to the user. */
+  subject: string;
+  cliOverrides: CliConfigOverrides;
+  deps: RetryDependencies;
+}): Promise<number> {
+  const { previousState, claimedState, primaryRepoRoot, isMultiRepo, e2eRetry } = options;
+  const { subject, cliOverrides, deps } = options;
+  const { runsRoot, runId, paths } = options.run;
+
+  if (options.foreground) {
+    // Load config before claiming the run so an invalid config leaves it untouched and the
+    // same retry can be repeated after the config is fixed.
+    const config = loadRunConfig({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      isMultiRepo,
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: deps.gatesConfigPath,
+      cliOverrides,
+      warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
+    });
+
+    writeStateAtomic(paths.statePath, {
+      ...claimedState,
+      pid: process.pid,
+    });
+
+    const result = await runOrchestrator({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      config,
+      adapters: deps.adapters,
+      pid: process.pid,
+      log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      cliOverrides,
+      e2eRetry,
+    });
+
+    deps.stdout(`Retried ${subject} finished with status: ${result.state.status}\n`);
+    return 0;
+  }
+
+  // Persist the claimed state before spawning so the daemon never reads the stale state.
+  writeStateAtomic(paths.statePath, {
+    ...claimedState,
+    pid: null,
+  });
+
+  let pid: number;
+  try {
+    pid = deps.spawnDaemon({
+      repoRoot: primaryRepoRoot,
+      runDir: paths.runDir,
+      runId,
+      runsDir: runsRoot,
+      cliOverrides,
+      globalConfigPath: deps.globalConfigPath,
+      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
+      ...(e2eRetry ? { retryE2e: true, skipReview: e2eRetry.skipReview } : {}),
+    });
+  } catch (err) {
+    writeStateAtomic(paths.statePath, previousState);
+    throw err;
+  }
+
+  const current = readStateFile(paths.statePath);
+  if (current.status === "running" && current.pid === null) {
+    writeStateAtomic(paths.statePath, { ...current, pid });
+  }
+
+  deps.stdout(
+    `Retried ${subject}. Daemon started (pid ${pid}).\n` +
+      `Logs: ${join(paths.runDir, "logs", "daemon.log")}\n`,
+  );
+  return 0;
+}
+
+/** `pato retry <run-id>`: re-runs only the final E2E gates of a run whose tasks all merged. */
+async function retryE2eGates(
+  run: LoadedRun,
+  flags: Map<string, string | boolean>,
+  cliOverrides: CliConfigOverrides,
+  deps: RetryDependencies,
+): Promise<number> {
+  const { runId, paths, state } = run;
+  const refuse = (reason: string) =>
+    new Error(`Cannot retry E2E gates in run "${runId}": ${reason}`);
+
+  if (state.status !== "partial_failure") {
+    throw refuse(`status is "${state.status}" (must be "partial_failure")`);
+  }
+  const tasksFile = TasksFileSchema.parse(JSON.parse(readFileSync(paths.tasksPath, "utf-8")));
+  validateDag(tasksFile.tasks);
+  // Checked before the E2E status: a run with blocked tasks never ran its E2E gates.
+  const blocked = tasksFile.tasks.filter((task) => state.tasks[task.id]?.status === "blocked");
+  if (blocked.length > 0) {
+    throw refuse(
+      `blocked task(s): ${blocked.map((task) => task.id).join(", ")}. Use \`pato retry ${runId} <task-id>\` to retry a blocked task first`,
+    );
+  }
+  const unmerged = tasksFile.tasks.find((task) => state.tasks[task.id]?.status !== "merged");
+  if (unmerged) {
+    const status = state.tasks[unmerged.id]?.status ?? "missing";
+    throw refuse(`task "${unmerged.id}" is not merged (status is "${status}")`);
+  }
+  if (state.e2e_gates.status !== "failed") {
+    throw refuse(`E2E gates status is "${state.e2e_gates.status}" (must be "failed")`);
+  }
+
+  const { isMultiRepo, primaryRepoRoot } = await resolveRunRepos(runId, state, tasksFile, deps.cwd);
+  return launchRetry({
+    run,
+    previousState: state,
+    // `e2e_gates` is kept as evidence until the orchestrator re-evaluates each repo.
+    claimedState: {
+      ...state,
+      ...(isMultiRepo ? {} : { repo_root: primaryRepoRoot }),
+      status: "running",
+      stage: "e2e_gates",
+      error: null,
+    },
+    primaryRepoRoot,
+    isMultiRepo,
+    foreground: flags.get("--foreground") === true,
+    e2eRetry: { skipReview: flags.get("--skip-review") === true },
+    subject: `E2E gates in run "${runId}"`,
+    cliOverrides,
+    deps,
+  });
+}
+
 async function handleRetry(
   args: string[],
   flags: Map<string, string | boolean>,
   cliOverrides: CliConfigOverrides,
-  deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr" | "spawnDaemon">> &
-    Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
+  deps: RetryDependencies,
 ): Promise<number> {
   const rawRunId = args[0];
   const taskId = args[1];
-  if (!rawRunId || !taskId) {
-    throw new Error("Usage: pato retry <run-id> <task-id> [--skip-review] [--foreground]");
+  if (!rawRunId || args.length > 2) {
+    throw new Error("Usage: pato retry <run-id> [<task-id>] [--skip-review] [--foreground]");
   }
 
   const loaded = loadRunByInput(rawRunId, deps);
-  const { runsRoot, runId, paths } = loaded;
+  const { runId, paths } = loaded;
   const previousState = loaded.state;
   let state = previousState;
 
@@ -3039,6 +3236,9 @@ async function handleRetry(
     throw new Error(
       `Cannot retry run "${runId}": status is "${state.status}" (planning must complete before retrying)`,
     );
+  }
+  if (taskId === undefined) {
+    return retryE2eGates(loaded, flags, cliOverrides, deps);
   }
 
   const rawTasksJson = JSON.parse(readFileSync(paths.tasksPath, "utf-8")) as Record<
@@ -3155,75 +3355,17 @@ async function handleRetry(
     tasks: nextTasks,
   };
 
-  const foreground = flags.get("--foreground") === true;
-  if (foreground) {
-    // Load config before persisting the reset so an invalid config leaves the run
-    // untouched and the same retry can be retried after the config is fixed.
-    const config = loadRunConfig({
-      repoRoot: primaryRepoRoot,
-      runDir: paths.runDir,
-      isMultiRepo,
-      globalConfigPath: deps.globalConfigPath,
-      gatesConfigPath: deps.gatesConfigPath,
-      cliOverrides,
-      warn: (msg) => deps.stderr(`[warn] ${msg}\n`),
-    });
-
-    writeStateAtomic(paths.statePath, {
-      ...resetState,
-      pid: process.pid,
-    });
-
-    const result = await runOrchestrator({
-      repoRoot: primaryRepoRoot,
-      runDir: paths.runDir,
-      config,
-      adapters: deps.adapters,
-      pid: process.pid,
-      log: (msg) => deps.stdout(`[${new Date().toISOString()}] ${msg}\n`),
-      globalConfigPath: deps.globalConfigPath,
-      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
-      cliOverrides,
-    });
-
-    deps.stdout(
-      `Retried task "${taskId}" in run "${runId}" finished with status: ${result.state.status}\n`,
-    );
-    return 0;
-  }
-
-  // Persist the reset state before spawning so the daemon never reads stale blocked state.
-  writeStateAtomic(paths.statePath, {
-    ...resetState,
-    pid: null,
+  return launchRetry({
+    run: loaded,
+    previousState,
+    claimedState: resetState,
+    primaryRepoRoot,
+    isMultiRepo,
+    foreground: flags.get("--foreground") === true,
+    subject: `task "${taskId}" in run "${runId}"`,
+    cliOverrides,
+    deps,
   });
-
-  let pid: number;
-  try {
-    pid = deps.spawnDaemon({
-      repoRoot: primaryRepoRoot,
-      runDir: paths.runDir,
-      runId,
-      runsDir: runsRoot,
-      cliOverrides,
-      globalConfigPath: deps.globalConfigPath,
-      gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
-    });
-  } catch (err) {
-    writeStateAtomic(paths.statePath, previousState);
-    throw err;
-  }
-
-  const current = readStateFile(paths.statePath);
-  if (current.status === "running" && current.pid === null) {
-    writeStateAtomic(paths.statePath, { ...current, pid });
-  }
-
-  deps.stdout(
-    `Retried task "${taskId}" in run "${runId}". Daemon started (pid ${pid}).\n` +
-      `Logs: ${join(paths.runDir, "logs", "daemon.log")}\n`,
-  );
-  return 0;
 }
 
 interface PendingMergeMetadata {
@@ -4614,6 +4756,11 @@ export async function executeAbortRun(options: RunActionOptions): Promise<{
   const activeWorktreeTasks = Object.entries(state.tasks).filter(
     ([, taskState]) => taskState.worktree !== null,
   );
+  // Single-repo E2E state is top-level (no alias); multi-repo state is keyed by alias.
+  const e2eHealRecords = [
+    [undefined, state.e2e_gates] as const,
+    ...Object.entries(state.e2e_gates.repos ?? {}),
+  ].filter(([, e2e]) => e2e.healing?.worktree !== undefined);
   const taskRepoAliases = new Map<string, string>();
   if (existsSync(paths.tasksPath)) {
     try {
@@ -4650,7 +4797,7 @@ export async function executeAbortRun(options: RunActionOptions): Promise<{
     } catch (err) {
       // Preserve existing behavior when no repository can be resolved: only warn if
       // active worktrees actually needed a repository for cleanup.
-      if (activeWorktreeTasks.length > 0) {
+      if (activeWorktreeTasks.length > 0 || e2eHealRecords.length > 0) {
         repoResolutionError = err instanceof Error ? err.message : String(err);
       }
     }
@@ -4722,6 +4869,29 @@ export async function executeAbortRun(options: RunActionOptions): Promise<{
     } catch (err) {
       warn(
         `Failed to remove worktree ${taskState.worktree}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  for (const [alias, { healing }] of e2eHealRecords) {
+    if (repos === undefined || healing?.worktree === undefined) {
+      continue;
+    }
+    const worktreePath = healing.worktree.path;
+    const targetRepo =
+      alias === undefined ? (repos.default ?? Object.values(repos)[0]) : repos[alias];
+    if (targetRepo === undefined) {
+      warn(`Failed to remove worktree ${worktreePath}: unknown repo alias "${alias}"`);
+      continue;
+    }
+    try {
+      // The heal branch is deleted with the other runner refs below.
+      await removeWorktree({ repoRoot: targetRepo.path, worktreePath });
+      cleanedWorktrees++;
+      delete healing.worktree;
+    } catch (err) {
+      warn(
+        `Failed to remove worktree ${worktreePath}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -5029,6 +5199,7 @@ async function handlePlanWorker(
 
 async function handleDaemon(
   args: string[],
+  flags: Map<string, string | boolean>,
   cliOverrides: CliConfigOverrides,
   deps: Required<Pick<CliDependencies, "cwd" | "adapters" | "stdout" | "stderr">> &
     Pick<CliDependencies, "globalConfigPath" | "gatesConfigPath" | "runsDir">,
@@ -5096,6 +5267,10 @@ async function handleDaemon(
       globalConfigPath: deps.globalConfigPath,
       gatesConfigPath: isMultiRepo ? undefined : deps.gatesConfigPath,
       cliOverrides,
+      e2eRetry:
+        flags.get("--retry-e2e") === true
+          ? { skipReview: flags.get("--skip-review") === true }
+          : undefined,
     });
     log(`Daemon finished for run "${runId}" with status: ${result.state.status}`);
     return 0;
@@ -5253,7 +5428,7 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
       case "_plan":
         return await handlePlanWorker(restArgs, parsed.cliOverrides, deps);
       case "_daemon":
-        return await handleDaemon(restArgs, parsed.cliOverrides, deps);
+        return await handleDaemon(restArgs, parsed.flags, parsed.cliOverrides, deps);
       default:
         deps.stderr(`Unknown command: "${command}"\n\n${getUsageText()}`);
         return 1;

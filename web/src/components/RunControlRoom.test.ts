@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { fetchE2eLog } from "../lib/api.ts";
 import type {
   E2eGatesState,
   PrChecksStatus,
@@ -329,6 +330,151 @@ describe("E2eGates responsive markup", () => {
     const badge = /class="([^"]*)" title="boom"/.exec(html)?.[1]?.split(" ") ?? [];
     expectClasses(badge, ["max-w-full", "sm:max-w-md"]);
     expect(badge).not.toContain("max-w-md");
+  });
+});
+
+/** Rendered markup with tags dropped, so assertions read like the visible text. */
+function textOf(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function e2eLog(filename: string): UiLogSummary {
+  return { ...plannerLog, filename, role: "builder", scope: "e2e", repo_key: "abc123" };
+}
+
+/** Keys of the `E2eGates` result rows; server rendering never reports duplicate ones. */
+function resultKeys(node: ReactNode): string[] {
+  if (Array.isArray(node)) return node.flatMap(resultKeys);
+  if (!isValidElement<{ children?: ReactNode }>(node)) return [];
+  const { type, props, key } = node;
+  // `E2eRepoProgress` holds the rows and uses no hooks, so it can be expanded by calling it.
+  if (typeof type === "function" && type.name === "E2eRepoProgress") {
+    return resultKeys((type as (p: typeof props) => ReactNode)(props));
+  }
+  return [...(key?.includes("bun run") ? [key] : []), ...resultKeys(props.children)];
+}
+
+describe("E2eGates healing progress", () => {
+  function render(gates: E2eGatesState, logs: UiLogSummary[] = []): string {
+    return renderToStaticMarkup(createElement(E2eGates, { gates, logs, runId: RUN_ID }));
+  }
+
+  test("summarizes a healed single repo with its published fix and verified head", () => {
+    const text = textOf(
+      render({
+        status: "passed",
+        results: [{ command: "bun run e2e", exit_code: 0, output: "" }],
+        verified_head: "1111111122222222",
+        healing: {
+          phase: "healed",
+          attempts: 2,
+          investigated: false,
+          fix_commit: "3333333344444444",
+          last_error: "stale failure",
+        },
+      }),
+    );
+    expect(text).toContain("Healing: Healed · Attempts: 2");
+    expect(text).toContain("Fix 33333333 Verified 11111111");
+    expect(text).toContain("bun run e2e exit 0");
+    expect(text).not.toContain("stale failure");
+  });
+
+  test("renders each repo of a multi-repo run with its own progress and results", () => {
+    const api = { command: "bun run api-e2e", exit_code: 1, output: "api boom" };
+    const app = { command: "bun run app-e2e", exit_code: 0, output: "" };
+    const text = textOf(
+      render({
+        status: "failed",
+        results: [
+          { ...api, repo: "api" },
+          { ...app, repo: "app" },
+        ],
+        repos: {
+          api: {
+            status: "failed",
+            results: [{ ...api, repo: "api" }],
+            healing: {
+              phase: "exhausted",
+              attempts: 5,
+              investigated: true,
+              last_error: "reviewer rejected the fix",
+            },
+          },
+          app: { status: "passed", results: [app], verified_head: "5555555566666666" },
+        },
+      }),
+    );
+    expect(text).toContain(
+      "api Failed Healing: Exhausted · Attempts: 5 bun run api-e2e exit 1 reviewer rejected the fix",
+    );
+    expect(text).toContain("app Passed Verified 55555555 bun run app-e2e exit 0");
+    expect(text.match(/bun run api-e2e/g)).toHaveLength(1);
+    expect(text).not.toContain("Fix ");
+  });
+
+  test("renders duplicate commands as separate rows without a key collision", () => {
+    const results = [
+      { command: "bun run e2e", exit_code: 0, output: "first" },
+      { command: "bun run e2e", exit_code: 1, output: "second" },
+    ];
+    const single: E2eGatesState = { status: "failed", results };
+    const multi: E2eGatesState = {
+      status: "failed",
+      results: [],
+      repos: { api: { status: "failed", results } },
+    };
+
+    for (const [gates, repoKey] of [
+      [single, "default"],
+      [multi, "api"],
+    ] as const) {
+      expect(textOf(render(gates))).toContain("bun run e2e exit 0 bun run e2e exit 1");
+      expect(resultKeys(E2eGates({ gates }))).toEqual([
+        `${repoKey}:0:bun run e2e`,
+        `${repoKey}:1:bun run e2e`,
+      ]);
+    }
+  });
+
+  test("offers only E2E logs, highlights the latest, and has no retry control", () => {
+    const first = "e2e.abc123.builder.a1.jsonl";
+    const last = "e2e.abc123.gate.a2.log";
+    const html = render({ status: "failed", results: [], last_log: last }, [
+      plannerLog,
+      e2eLog(first),
+      e2eLog(last),
+    ]);
+    const buttons = [...html.matchAll(/<button[^>]*>(.*?)<\/button>/g)];
+
+    expect(buttons.map((match) => textOf(match[1]!))).toEqual([first, `${last} · latest`]);
+    expect(buttons[0]![0]).toContain('data-variant="outline"');
+    expect(buttons[1]![0]).toContain('data-variant="secondary"');
+    expect(html).not.toMatch(/retry/i);
+  });
+});
+
+describe("fetchE2eLog", () => {
+  const realFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test("requests the log by encoded run ID and filename", async () => {
+    const requests: Array<[string, RequestInit | undefined]> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push([String(input), init]);
+      return Response.json({ run_id: "run/1" });
+    }) as typeof fetch;
+    const { signal } = new AbortController();
+
+    await fetchE2eLog("run/1", "e2e.a&b.gate.a1.log", signal);
+
+    expect(requests).toEqual([["/api/runs/run%2F1/logs?file=e2e.a%26b.gate.a1.log", { signal }]]);
   });
 });
 

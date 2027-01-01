@@ -289,7 +289,8 @@ export function buildPrBody(options: BuildPrBodyOptions): string {
     }
   }
 
-  const gate = state.e2e_gates?.repos?.[alias] ?? state.e2e_gates;
+  // With a per-repo map, the top-level fields aggregate every repo: never fall back to them.
+  const gate = state.e2e_gates?.repos ? state.e2e_gates.repos[alias] : state.e2e_gates;
   lines.push("", "## E2E Gates", "");
   if (gate === undefined) {
     lines.push("No E2E gate status recorded.");
@@ -299,6 +300,14 @@ export function buildPrBody(options: BuildPrBodyOptions): string {
       lines.push("");
       for (const result of gate.results) {
         lines.push(`- \`${result.command}\` (exit code ${result.exit_code})`);
+      }
+    }
+    // Only these healing fields are safe to publish; the rest holds diagnostics and local paths.
+    if (gate.healing) {
+      const { phase, attempts, fix_commit } = gate.healing;
+      lines.push("", `**Auto-Heal:** ${phase} (${attempts} attempt(s))`);
+      if (fix_commit) {
+        lines.push("", `**Fix Commit:** \`${fix_commit}\``);
       }
     }
   }

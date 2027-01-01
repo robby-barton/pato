@@ -25,10 +25,13 @@ import {
   parseStructuredOutput,
   StructuredOutputError,
 } from "../src/engine/adapters/index.ts";
+import { computeE2eGateFingerprint } from "../src/engine/e2e-baseline.ts";
 import { runGit } from "../src/engine/git.ts";
+import { getE2eRepoKey } from "../src/engine/logs-discovery.ts";
 import { runPlanner } from "../src/engine/planner.ts";
 import {
   createInitialState,
+  type RunOrchestratorOptions,
   readStateFile,
   runOrchestrator,
   Semaphore,
@@ -94,6 +97,7 @@ function makeTestConfig(
     maxSteeredAttempts?: number;
     gates?: Record<string, string[]>;
     e2eGates?: string[];
+    e2eAutoHeal?: boolean;
   },
 ): PatoConfig {
   return {
@@ -102,6 +106,7 @@ function makeTestConfig(
       max_concurrent_gates: overrides?.maxGates ?? 2,
       worktree_root: worktreeRoot,
       auto_approve: false,
+      e2e_auto_heal: overrides?.e2eAutoHeal ?? true,
     },
     defaults: {
       harness: "mock",
@@ -2427,6 +2432,7 @@ describe("runOrchestrator integration", () => {
     const passingCmd = 'echo "smoke ok"';
     const config = makeTestConfig(worktreeRoot, {
       e2eGates: [passingCmd, failingCmd],
+      e2eAutoHeal: false,
     });
 
     const { state, e2eResult } = await runOrchestrator({
@@ -3280,7 +3286,7 @@ describe("runOrchestrator integration", () => {
 
     await runGit(["branch", featureBranch, "main"], repoRoot);
     mkdirSync(worktreeRoot, { recursive: true });
-    const e2eWorktreePath = join(worktreeRoot, `${runId}-e2e`);
+    const e2eWorktreePath = join(worktreeRoot, `${runId}-e2e-${getE2eRepoKey("default")}`);
     const addRes = await runGit(
       ["worktree", "add", "--detach", e2eWorktreePath, featureBranch],
       repoRoot,
@@ -3790,5 +3796,184 @@ describe("runOrchestrator review loop", () => {
     expect(reviewerRuns[1]!.maxTurns).toBe(1);
     expect(reviewerRuns[1]!.prompt).toContain("Failed to parse valid JSON from agent output");
     expect(reviewerRuns[1]!.prompt).toContain('{"approved": \\true, "issues": []}');
+  });
+});
+
+describe("runOrchestrator final E2E coordinator", () => {
+  /** A run whose only task is already merged into its feature branch. */
+  async function initMergedRun() {
+    const repo = await initTempRepo();
+    const runId = "20261227-120000-test";
+    const featureBranch = `feat/${runId}`;
+    await runGit(["branch", featureBranch, "main"], repo.repoRoot);
+    const head = (await runGit(["rev-parse", featureBranch], repo.repoRoot)).stdout.trim();
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repo.repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Already merged",
+          depends_on: [],
+          files: [],
+          instructions: "Nothing left to do",
+          acceptance_criteria: ["done"],
+        },
+      ],
+    };
+    writeRunFiles(repo.runDir, tasksFile);
+    const state = createInitialState(tasksFile, "running", process.pid);
+    state.tasks.t1 = { ...state.tasks.t1!, status: "merged", commit_sha: head };
+    const statePath = join(repo.runDir, "state.json");
+    writeStateAtomic(statePath, state);
+
+    /** Runs the orchestrator with a builder that writes `fixed.txt`, recording each agent call. */
+    const run = async (config: PatoConfig, options: Partial<RunOrchestratorOptions> = {}) => {
+      const calls: Array<{ role: string; state: ReturnType<typeof readStateFile> }> = [];
+      const adapter: AgentAdapter = {
+        name: "mock",
+        async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+          const role = opts.model.replace("mock/", "");
+          calls.push({ role, state: readStateFile(statePath) });
+          if (role === "builder") {
+            writeFileSync(join(opts.cwd, "fixed.txt"), "fixed\n", "utf-8");
+          }
+          return {
+            rawOutput: JSON.stringify({ approved: true, issues: [] }),
+            exitCode: 0,
+            timedOut: false,
+          };
+        },
+      };
+      const result = await runOrchestrator({
+        repoRoot: repo.repoRoot,
+        runDir: repo.runDir,
+        config,
+        adapters: new AdapterRegistry([adapter]),
+        ...options,
+      });
+      return { ...result, calls };
+    };
+    const featureHead = async () =>
+      (await runGit(["rev-parse", featureBranch], repo.repoRoot)).stdout.trim();
+    return { ...repo, statePath, featureBranch, head, run, featureHead };
+  }
+
+  const failingGate = "test -f fixed.txt";
+
+  test("a baseline pass records the verified head and gate fingerprint without agents", async () => {
+    const merged = await initMergedRun();
+    const config = makeTestConfig(merged.worktreeRoot, { e2eGates: ["test -f README.md"] });
+
+    const { state, calls } = await merged.run(config);
+
+    expect(calls).toEqual([]);
+    expect(state.status).toBe("completed");
+    expect(state.e2e_gates.status).toBe("passed");
+    expect(state.e2e_gates.verified_head).toBe(merged.head);
+    expect(state.e2e_gates.gate_fingerprint).toBe(
+      computeE2eGateFingerprint(["test -f README.md"], []),
+    );
+    expect(state.e2e_gates.last_log).toMatch(/^e2e\..+\.gate\.a1\.log$/);
+  });
+
+  test("opting out by config or CLI override spends no agent calls", async () => {
+    for (const cli of [false, true]) {
+      const merged = await initMergedRun();
+      const config = makeTestConfig(merged.worktreeRoot, {
+        e2eGates: [failingGate],
+        e2eAutoHeal: cli,
+      });
+
+      const { state, calls } = await merged.run(
+        config,
+        cli ? { repoConfigs: { default: config }, cliOverrides: { e2eAutoHeal: false } } : {},
+      );
+
+      expect(calls).toEqual([]);
+      expect(state.status).toBe("partial_failure");
+      expect(state.e2e_gates.status).toBe("failed");
+      expect(state.e2e_gates.results[0]?.exit_code).not.toBe(0);
+      expect(state.e2e_gates.healing).toBeUndefined();
+      expect(state.error).toContain(failingGate);
+    }
+  });
+
+  test("heals a failing gate, keeping the baseline results until publication", async () => {
+    const merged = await initMergedRun();
+    const config = makeTestConfig(merged.worktreeRoot, {
+      e2eGates: [failingGate],
+      e2eAutoHeal: false,
+    });
+
+    // The CLI override re-enables healing on a pre-resolved repo config.
+    const { state, e2eResult, calls } = await merged.run(config, {
+      repoConfigs: { default: config },
+      cliOverrides: { e2eAutoHeal: true },
+    });
+
+    expect(calls.map((call) => call.role)).toEqual(["builder", "reviewer"]);
+    for (const [index, phase] of (["building", "reviewing"] as const).entries()) {
+      const during = calls[index]!.state.e2e_gates;
+      expect(during.status).toBe("running");
+      expect(during.results[0]?.exit_code).not.toBe(0);
+      expect(during.healing?.phase).toBe(phase);
+      expect(during.last_log).toContain(`.${calls[index]!.role}.a1.jsonl`);
+    }
+    const head = await merged.featureHead();
+    expect(head).not.toBe(merged.head);
+    expect(state.status).toBe("completed");
+    expect(state.e2e_gates.status).toBe("passed");
+    expect(state.e2e_gates.results[0]?.exit_code).toBe(0);
+    expect(state.e2e_gates.verified_head).toBe(head);
+    expect(state.e2e_gates.healing?.fix_commit).toBe(head);
+    expect(e2eResult?.passed).toBe(true);
+    expect(state.tasks.t1?.commit_sha).toBe(merged.head);
+    expect(state.merge_commit).toBeNull();
+    expect(Object.keys(state.tasks)).toEqual(["t1"]);
+  });
+
+  test("an E2E retry heals without review when skipReview is set and leaves tasks alone", async () => {
+    const merged = await initMergedRun();
+    const config = makeTestConfig(merged.worktreeRoot, { e2eGates: [failingGate] });
+    const first = await merged.run(config, { cliOverrides: { e2eAutoHeal: false } });
+
+    const { state, calls } = await merged.run(config, { e2eRetry: { skipReview: true } });
+
+    expect(calls.map((call) => call.role)).toEqual(["builder"]);
+    expect(calls[0]?.state.stage).toBe("e2e_gates");
+    expect(state.status).toBe("completed");
+    expect(state.error).toBeNull();
+    expect(state.tasks).toEqual(first.state.tasks);
+  });
+
+  test("an E2E retry preserves the failure when gates were removed or the branch is gone", async () => {
+    const merged = await initMergedRun();
+    const config = makeTestConfig(merged.worktreeRoot, {
+      e2eGates: [failingGate],
+      e2eAutoHeal: false,
+    });
+    const first = await merged.run(config);
+
+    const removed = await merged.run(makeTestConfig(merged.worktreeRoot), {
+      e2eRetry: { skipReview: false },
+    });
+    expect(removed.state.status).toBe("partial_failure");
+    expect(removed.state.e2e_gates).toEqual(first.state.e2e_gates);
+    expect(removed.state.error).toContain("no longer configured");
+
+    await runGit(["branch", "-D", merged.featureBranch], merged.repoRoot);
+    await expect(merged.run(config, { e2eRetry: { skipReview: false } })).rejects.toThrow(
+      "does not exist",
+    );
+    const persisted = readStateFile(merged.statePath);
+    expect(persisted.status).toBe("partial_failure");
+    expect(persisted.pid).toBeNull();
+    expect(persisted.e2e_gates).toEqual(first.state.e2e_gates);
+    expect((await runGit(["branch", "--list", merged.featureBranch], merged.repoRoot)).stdout).toBe(
+      "",
+    );
   });
 });

@@ -29,6 +29,9 @@ export interface UiLogSummary {
   mtime: string;
   actual_model: string | null;
   model_status: ActualModelResult["status"];
+  /** Set (with `repo_key`) only on final E2E gate and healing logs. */
+  scope?: "e2e";
+  repo_key?: string;
 }
 
 export interface UiLogEntry {
@@ -39,6 +42,13 @@ export interface UiLogEntry {
 }
 
 export type UiTaskLogDetail = UiLogSummary & { task: string; entries: UiLogEntry[] };
+
+export type UiE2eLogDetail = UiLogSummary & {
+  task: null;
+  scope: "e2e";
+  repo_key: string;
+  entries: UiLogEntry[];
+};
 
 export interface UiTaskLogsFilter {
   role?: string;
@@ -72,6 +82,7 @@ function readLog(entry: LogFileEntry): { summary: UiLogSummary; content: string 
       mtime: entry.mtime.toISOString(),
       actual_model: model.model,
       model_status: model.status,
+      ...(entry.scope === "e2e" && { scope: entry.scope, repo_key: entry.repoKey }),
     },
   };
 }
@@ -133,6 +144,26 @@ export function listUiRunLogs(
   const run = resolveUiRun(runsRoot, rawRunId);
   const logs = discoverUiLogs(run).flatMap((entry) => readLog(entry)?.summary ?? []);
   return { run_id: run.runId, logs };
+}
+
+/** One E2E log by filename; only names that discovery reports as E2E logs are ever opened. */
+export function getUiE2eLog(
+  runsRoot: string,
+  rawRunId: string,
+  rawFilename: string,
+): { run_id: string; log: UiE2eLogDetail } {
+  const run = resolveUiRun(runsRoot, rawRunId);
+  const filename = assertSafeId(rawFilename, "log filename");
+  const entry = discoverUiLogs(run).find((e) => e.scope === "e2e" && e.filename === filename);
+  const log = entry && readLog(entry);
+  if (!log) {
+    throw new UiApiError(404, "LOG_NOT_FOUND", `E2E log "${filename}" not found in run`);
+  }
+  const entries = parseEntries(log.content, entry.format);
+  return {
+    run_id: run.runId,
+    log: { ...log.summary, task: null, scope: "e2e", repo_key: entry.repoKey!, entries },
+  };
 }
 
 function parseRoleFilter(raw: string): FilterableLogRole {

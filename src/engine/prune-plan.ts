@@ -356,24 +356,32 @@ function readStoredRuns(runsRoot: string): StoredRun[] {
 }
 
 /**
- * Canonical paths of the task worktrees recorded in a run's state. Legacy runs may record
- * repo-relative paths, which resolve against the task's repo alias. A relative record whose
- * repo cannot be determined is ambiguous: it is left out of `owned`, and resolved against
- * every repo in `protect` so that it can only ever keep a worktree alive.
+ * Canonical paths of the task and E2E heal worktrees recorded in a run's state. Legacy runs
+ * may record repo-relative paths, which resolve against the record's repo alias. A relative
+ * record whose repo cannot be determined is ambiguous: it is left out of `owned`, and resolved
+ * against every repo in `protect` so that it can only ever keep a worktree alive.
  */
 function recordedWorktreePaths(run: StoredRun): { owned: Set<string>; protect: Set<string> } {
   const owned = new Set<string>();
   const protect = new Set<string>();
-  for (const task of Object.values(run.state.tasks)) {
-    const worktree = task.worktree;
+  const e2e = run.state.e2e_gates;
+  const recorded = [
+    ...Object.values(run.state.tasks),
+    { repo: undefined, worktree: e2e.healing?.worktree?.path },
+    ...Object.entries(e2e.repos ?? {}).map(([repo, { healing }]) => ({
+      repo,
+      worktree: healing?.worktree?.path,
+    })),
+  ];
+  for (const { repo, worktree } of recorded) {
     if (!worktree) {
       continue;
     }
-    const taskRepoPath =
-      (task.repo === undefined ? undefined : run.repos?.[task.repo]?.path) ??
+    const repoPath =
+      (repo === undefined ? undefined : run.repos?.[repo]?.path) ??
       (run.repoPaths.length === 1 ? run.repoPaths[0] : undefined);
-    if (isAbsolute(worktree) || taskRepoPath !== undefined) {
-      const path = canonicalizeWorktreePath(resolve(taskRepoPath ?? "/", worktree));
+    if (isAbsolute(worktree) || repoPath !== undefined) {
+      const path = canonicalizeWorktreePath(resolve(repoPath ?? "/", worktree));
       owned.add(path);
       protect.add(path);
     } else {

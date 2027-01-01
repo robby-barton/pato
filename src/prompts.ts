@@ -228,6 +228,8 @@ export interface CrossRepoUpstreamChange {
 
 export const DEFAULT_MAX_DIFF_CHARS = 32_000;
 export const DEFAULT_MAX_FAILURE_OUTPUT_CHARS = 12_000;
+/** Aggregate budget shared by all non-target repo diffs in E2E healing prompts. */
+export const DEFAULT_MAX_CROSS_REPO_DIFF_CHARS = 24_000;
 
 export interface TruncatePromptContextOptions {
   /** Human-readable label for the truncated section (e.g. "diff", "failure output"). */
@@ -260,6 +262,12 @@ function formatTruncationNotice(
   }
   const hintSuffix = hints.length > 0 ? ` (${hints.join(", ")})` : "";
   return `...[truncated: omitted ${omittedBytes} bytes / ${omittedLines} lines of ${label}${hintSuffix}]`;
+}
+
+/** Moves a cut index back by one when it would split a UTF-16 surrogate pair. */
+function surrogateSafeEnd(text: string, end: number): number {
+  const code = text.charCodeAt(end - 1);
+  return code >= 0xd800 && code <= 0xdbff ? end - 1 : end;
 }
 
 /**
@@ -298,6 +306,8 @@ export function truncatePromptContext(
     }
   }
 
+  splitAt = surrogateSafeEnd(text, splitAt);
+
   const kept = text.slice(0, splitAt);
   const omitted = text.slice(splitAt);
   const omittedBytes = Buffer.byteLength(omitted, "utf-8");
@@ -313,8 +323,9 @@ export function truncatePromptContext(
     };
   }
 
+  const combined = `${kept}${marker}`;
   return {
-    text: `${kept}${marker}`.slice(0, maxChars),
+    text: combined.slice(0, surrogateSafeEnd(combined, maxChars)),
     truncated: true,
     omittedBytes,
     omittedLines,
@@ -552,8 +563,9 @@ function formatReviewDiffSection(
     rendered = result.text;
     const notice = formatTruncationNotice(result.omittedBytes, result.omittedLines, truncation);
     if (result.truncated && !result.text.endsWith(notice)) {
-      rendered = trimmed.slice(0, maxChars);
-      const omitted = trimmed.slice(maxChars);
+      const end = surrogateSafeEnd(trimmed, maxChars);
+      rendered = trimmed.slice(0, end);
+      const omitted = trimmed.slice(end);
       separateNotice = `\n\n${formatTruncationNotice(
         Buffer.byteLength(omitted, "utf-8"),
         omitted.replace(/^\n/, "").split("\n").length,
@@ -636,6 +648,306 @@ export function buildReviewerPrompt(options: BuildReviewerPromptOptions): string
         label: "git diff",
         ref: options.diffBaseRef?.slice(0, 12),
         path: options.fullDiffPath,
+      }),
+    );
+  }
+
+  sections.push('Output ONLY valid JSON: `{ "approved": true | false, "issues": ["..."] }`.');
+
+  return sections.join("\n\n");
+}
+
+export interface E2ePlanTaskSummary {
+  task: Task;
+  commitSha?: string | null;
+}
+
+export interface E2eRepoDiffContext {
+  repoAlias: string;
+  diff: string;
+  baseRef?: string;
+  /** Optional path to the full untruncated diff file for on-demand inspection. */
+  fullDiffPath?: string;
+}
+
+export interface E2ePlanContext {
+  /** Original specification from `spec.md`. */
+  spec: string;
+  legacyGoal?: string;
+  targetRepoAlias: string;
+  repos: ReposMap;
+  /** Every planned task across all repos. */
+  tasks: E2ePlanTaskSummary[];
+  targetRepoDiff: E2eRepoDiffContext;
+  otherRepoDiffs?: E2eRepoDiffContext[];
+  contextFiles?: LoadedContextFile[];
+}
+
+interface E2ePromptBaseOptions {
+  plan: E2ePlanContext;
+  /** Output of the initial failing E2E gate run. */
+  baselineFailure: string;
+  baselineLogPath?: string;
+  maxDiffChars?: number;
+  maxFailureOutputChars?: number;
+  maxOtherRepoDiffChars?: number;
+}
+
+export interface BuildE2eBuilderPromptOptions extends E2ePromptBaseOptions {
+  attempt: number;
+  latestFailure?: string;
+  latestFailureLogPath?: string;
+  reviewIssues?: string[];
+  investigatorGuidance?: {
+    rootCause: string;
+    guidance: string;
+  };
+}
+
+export interface BuildE2eInvestigatorPromptOptions extends E2ePromptBaseOptions {
+  fixDiff: string;
+  fixDiffBaseRef?: string;
+  fullFixDiffPath?: string;
+  latestFailure: string;
+  latestFailureLogPath?: string;
+}
+
+export interface BuildE2eReviewerPromptOptions extends E2ePromptBaseOptions {
+  fixDiff: string;
+  fixDiffBaseRef?: string;
+  fullFixDiffPath?: string;
+  passedGates: string[];
+  attempt?: number;
+  previousReviewIssues?: string[];
+  deltaDiff?: string;
+  previousReviewRef?: string;
+  deltaDiffPath?: string;
+  deltaFallbackReason?: string;
+}
+
+function formatE2ePlanContextSection(options: E2ePromptBaseOptions): string {
+  const { plan } = options;
+  const sections: string[] = [];
+  if (plan.spec.trim()) {
+    sections.push(`## Original Specification (spec.md)\n\n${plan.spec.trim()}`);
+  }
+  if (plan.legacyGoal?.trim()) {
+    sections.push(`## Original Goal\n\n${plan.legacyGoal.trim()}`);
+  }
+
+  const repoLines = Object.entries(plan.repos).map(
+    ([alias, repo]) =>
+      `- \`${alias}\`${alias === plan.targetRepoAlias ? " (target)" : ""}: base_branch=\`${repo.base_branch}\`, feature_branch=\`${repo.feature_branch}\``,
+  );
+  sections.push(`## Repositories\n\n${repoLines.join("\n")}`);
+
+  for (const { task, commitSha } of plan.tasks) {
+    const metadata = [
+      `- repo: \`${task.repo ?? "default"}\``,
+      `- depends_on: ${task.depends_on.join(", ") || "(none)"}`,
+      `- files: ${task.files.map((file) => `\`${file}\``).join(", ") || "(none)"}`,
+    ];
+    if (commitSha) {
+      metadata.push(`- commit_sha: \`${commitSha}\``);
+    }
+    const parts = [
+      `## Planned Task: ${task.id} — ${task.title}`,
+      metadata.join("\n"),
+      `### Instructions\n\n${task.instructions.trim()}`,
+      formatApproachAndConstraints(task.approach_and_constraints),
+    ];
+    if (task.acceptance_criteria.length > 0) {
+      parts.push(
+        `### Acceptance Criteria\n\n${task.acceptance_criteria.map((c) => `- ${c}`).join("\n")}`,
+      );
+    }
+    sections.push(parts.filter(Boolean).join("\n\n"));
+  }
+
+  const formatFeatureDiff = (repoDiff: E2eRepoDiffContext, maxChars: number) => {
+    const { repoAlias } = repoDiff;
+    const repo = plan.repos[repoAlias];
+    const range = repo ? ` (\`${repo.base_branch}..${repo.feature_branch}\`)` : "";
+    const heading = `Feature Diff (Context): \`${repoAlias}\`${range}`;
+    const truncation = {
+      label: `${repoAlias} feature diff`,
+      ref: repoDiff.baseRef?.slice(0, 12),
+      path: repoDiff.fullDiffPath,
+    };
+    const diff = repoDiff.diff.trim();
+    // An exhausted budget omits the diff entirely (a zero cap would mean "uncapped").
+    if (maxChars <= 0 && diff) {
+      return `## ${heading}\n\n${formatTruncationNotice(Buffer.byteLength(diff, "utf-8"), diff.split("\n").length, truncation)}`;
+    }
+    return formatReviewDiffSection(heading, diff, maxChars, "(no changes)", truncation);
+  };
+
+  sections.push(
+    formatFeatureDiff(plan.targetRepoDiff, options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS),
+  );
+  let remaining = options.maxOtherRepoDiffChars ?? DEFAULT_MAX_CROSS_REPO_DIFF_CHARS;
+  for (const other of plan.otherRepoDiffs ?? []) {
+    sections.push(formatFeatureDiff(other, remaining));
+    remaining = Math.max(0, remaining - other.diff.trim().length);
+  }
+
+  const contextSection = formatContextFilesSection(plan.contextFiles ?? []);
+  if (contextSection) {
+    sections.push(contextSection);
+  }
+
+  return sections.join("\n\n");
+}
+
+function formatE2eFailureSection(
+  heading: string,
+  output: string,
+  options: E2ePromptBaseOptions,
+  path?: string,
+): string {
+  const trimmed = output.trim();
+  const rendered = trimmed
+    ? truncatePromptContext(
+        trimmed,
+        options.maxFailureOutputChars ?? DEFAULT_MAX_FAILURE_OUTPUT_CHARS,
+        { label: heading.toLowerCase(), path },
+      ).text
+    : "(no output)";
+  const fence = createDiffFence(rendered);
+  return `## ${heading}\n\n${fence}\n${rendered}\n${fence}`;
+}
+
+export function buildE2eBuilderPrompt(options: BuildE2eBuilderPromptOptions): string {
+  const { plan, attempt, reviewIssues, investigatorGuidance } = options;
+  const target = plan.targetRepoAlias;
+  const sections: string[] = [
+    `# Fix Final E2E Failure: repo \`${target}\` (Attempt ${attempt})`,
+    `## Your Objective\n\nAll planned tasks are merged, but the final E2E gates failed. Fix this integration failure strictly in the \`${target}\` repository; do not edit other repositories. Do not weaken, skip, or remove gates or tests, and do not violate any planned task's acceptance criteria.`,
+    formatE2ePlanContextSection(options),
+    formatE2eFailureSection(
+      "Baseline E2E Failure",
+      options.baselineFailure,
+      options,
+      options.baselineLogPath,
+    ),
+  ];
+
+  if (options.latestFailure?.trim()) {
+    sections.push(
+      formatE2eFailureSection(
+        "Latest Attempt Failure",
+        options.latestFailure,
+        options,
+        options.latestFailureLogPath,
+      ),
+    );
+  }
+
+  if (reviewIssues && reviewIssues.length > 0) {
+    sections.push(
+      `## Code Review Issues to Address\n\n${reviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+  }
+
+  if (investigatorGuidance) {
+    sections.push(
+      `## Investigator Steering Guidance\n\n- **Root Cause:** ${investigatorGuidance.rootCause}\n- **Guidance:** ${investigatorGuidance.guidance}`,
+    );
+  }
+
+  return sections.join("\n\n");
+}
+
+export function buildE2eInvestigatorPrompt(options: BuildE2eInvestigatorPromptOptions): string {
+  const target = options.plan.targetRepoAlias;
+  return [
+    `# Investigate Final E2E Failure: repo \`${target}\``,
+    `## Your Objective\n\nDiagnose (read-only; do not modify any files) why the current fix for the \`${target}\` repository still fails, using the fix diff and failure output. Any steering must stay within that repository without weakening gates or violating any planned task's acceptance criteria.`,
+    formatE2ePlanContextSection(options),
+    formatE2eFailureSection(
+      "Baseline E2E Failure",
+      options.baselineFailure,
+      options,
+      options.baselineLogPath,
+    ),
+    formatE2eFailureSection(
+      "Latest Attempt Failure",
+      options.latestFailure,
+      options,
+      options.latestFailureLogPath,
+    ),
+    formatReviewDiffSection(
+      "Current Fix Diff",
+      options.fixDiff,
+      options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS,
+      "(no changes)",
+      {
+        label: "fix diff",
+        ref: options.fixDiffBaseRef?.slice(0, 12),
+        path: options.fullFixDiffPath,
+      },
+    ),
+    'Output ONLY valid JSON: `{ "action": "steer" | "block", "root_cause": "...", "guidance": "..." }`.',
+  ].join("\n\n");
+}
+
+export function buildE2eReviewerPrompt(options: BuildE2eReviewerPromptOptions): string {
+  const { previousReviewIssues = [], deltaDiff, fullFixDiffPath } = options;
+  const attempt = options.attempt ?? 1;
+  const isDeltaVerification = attempt > 1 && previousReviewIssues.length > 0;
+  const maxDiffChars = options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS;
+  const target = options.plan.targetRepoAlias;
+
+  const sections: string[] = [
+    `# Review Final E2E Fix: repo \`${target}\``,
+    `## Your Objective\n\nReview (read-only; do not modify any files) ONLY the fix diff for the \`${target}\` repository. The feature diffs are context, not the subject of this review. Block on correctness defects, weakened or removed gates or tests, and violations of any planned task's acceptance criteria.`,
+  ];
+  if (isDeltaVerification) {
+    sections.push(
+      `## Retry Review Scope (Attempt ${attempt} — Delta Verification)\n\nVerify only that the previously reported issues are resolved without introducing regressions. Do not re-audit untouched code or open new scope.\n\nPreviously reported code review issues:\n\n${previousReviewIssues.map((issue) => `- ${issue}`).join("\n")}`,
+    );
+  }
+  sections.push(
+    formatE2ePlanContextSection(options),
+    formatE2eFailureSection(
+      "Baseline E2E Failure",
+      options.baselineFailure,
+      options,
+      options.baselineLogPath,
+    ),
+    formatPassedGatesSection(options.passedGates),
+  );
+
+  if (isDeltaVerification && deltaDiff !== undefined) {
+    sections.push(
+      formatReviewDiffSection(
+        "Incremental Delta Diff",
+        deltaDiff,
+        maxDiffChars,
+        "(no changes since previous review)",
+        {
+          label: "delta diff",
+          ref: options.previousReviewRef?.slice(0, 12),
+          path: options.deltaDiffPath,
+        },
+      ),
+    );
+    if (fullFixDiffPath) {
+      sections.push(
+        `## Full Fix Diff Reference\n\nThe full fix diff is saved at \`${fullFixDiffPath}\`. Read it only if needed to inspect surrounding context.`,
+      );
+    }
+  } else {
+    if (isDeltaVerification && options.deltaFallbackReason) {
+      sections.push(
+        `## Delta Diff Unavailable\n\nThe incremental delta diff was unavailable: ${options.deltaFallbackReason}\n\nThe full fix diff is provided below as a fallback. Keep the review scoped strictly to verifying the prior issues and regressions.`,
+      );
+    }
+    sections.push(
+      formatReviewDiffSection("Fix Diff", options.fixDiff, maxDiffChars, "(no changes)", {
+        label: "fix diff",
+        ref: options.fixDiffBaseRef?.slice(0, 12),
+        path: fullFixDiffPath,
       }),
     );
   }
