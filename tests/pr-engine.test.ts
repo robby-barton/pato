@@ -361,6 +361,120 @@ describe("buildPrBody", () => {
     expect(body).toContain("**Status:** failed");
     expect(body).toContain("`npm run e2e` (exit code 2)");
   });
+
+  function e2eSection(state: StateFile, alias: string, isMultiRepo: boolean): string {
+    const body = buildPrBody({ runId: "run-1", alias, isMultiRepo, goal: "g", state, tasksFile });
+    return body.slice(body.indexOf("## E2E Gates"));
+  }
+
+  /** A healing record whose every non-publishable field carries a `secret-<tag>` sentinel. */
+  function healing(tag: string, attempts: number, fixCommit?: string) {
+    return {
+      phase: fixCommit ? ("healed" as const) : ("exhausted" as const),
+      attempts,
+      investigated: true,
+      last_error: `secret-${tag}-error at /home/dev/${tag}`,
+      fix_commit: fixCommit,
+      review_history: [
+        { attempt: 1, ref: `secret-${tag}-ref`, approved: false, issues: [`secret-${tag}-issue`] },
+      ],
+      worktree: { path: `/home/dev/secret-${tag}-worktree`, branch: `secret-${tag}-branch` },
+    };
+  }
+
+  function healedGate(tag: string, attempts: number, fixCommit?: string) {
+    return {
+      status: fixCommit ? ("passed" as const) : ("failed" as const),
+      results: [
+        {
+          command: `bun run e2e:${tag}`,
+          exit_code: fixCommit ? 0 : 1,
+          output: `secret-${tag}-out`,
+        },
+      ],
+      verified_head: `secret-${tag}-head`,
+      gate_fingerprint: `secret-${tag}-fingerprint`,
+      last_log: `secret-${tag}.log`,
+      healing: healing(tag, attempts, fixCommit),
+    };
+  }
+
+  test("renders the single-repo heal summary and fix commit without diagnostics", () => {
+    const state = makeState({ e2e_gates: healedGate("solo", 3, "f1f1f1f1") });
+
+    const section = e2eSection(state, "default", false);
+
+    expect(section).toBe(
+      [
+        "## E2E Gates",
+        "",
+        "**Status:** passed",
+        "",
+        "- `bun run e2e:solo` (exit code 0)",
+        "",
+        "**Auto-Heal:** healed (3 attempt(s))",
+        "",
+        "**Fix Commit:** `f1f1f1f1`",
+      ].join("\n"),
+    );
+  });
+
+  test("omits the fix commit line when healing published nothing", () => {
+    const state = makeState({ e2e_gates: healedGate("solo", 4) });
+
+    const section = e2eSection(state, "default", false);
+
+    expect(section).toContain("**Auto-Heal:** exhausted (4 attempt(s))");
+    expect(section).not.toContain("Fix Commit");
+    expect(section).not.toContain("secret-");
+  });
+
+  test("renders only the target repo's heal summary in multi-repo runs", () => {
+    const state = makeState({
+      e2e_gates: {
+        ...healedGate("aggregate", 9, "a9a9a9a9"),
+        repos: {
+          api: healedGate("api", 2, "b2b2b2b2"),
+          web: healedGate("web", 5),
+        },
+      },
+    });
+
+    const api = e2eSection(state, "api", true);
+    expect(api).toContain("**Auto-Heal:** healed (2 attempt(s))");
+    expect(api).toContain("**Fix Commit:** `b2b2b2b2`");
+    expect(api).toContain("`bun run e2e:api` (exit code 0)");
+    expect(api).not.toMatch(/secret-|\/home\/|web|aggregate|a9a9a9a9/);
+
+    const web = e2eSection(state, "web", true);
+    expect(web).toContain("**Status:** failed");
+    expect(web).toContain("**Auto-Heal:** exhausted (5 attempt(s))");
+    expect(web).not.toMatch(/secret-|\/home\/|api|aggregate|Fix Commit/);
+  });
+
+  test("does not fall back to aggregate results when the alias is missing from repos", () => {
+    const state = makeState({
+      e2e_gates: {
+        ...healedGate("aggregate", 9, "a9a9a9a9"),
+        repos: { api: healedGate("api", 2, "b2b2b2b2") },
+      },
+    });
+
+    expect(e2eSection(state, "web", true)).toBe("## E2E Gates\n\nNo E2E gate status recorded.");
+  });
+
+  test("renders legacy state without healing or repos unchanged", () => {
+    const state = makeState({
+      e2e_gates: {
+        status: "passed",
+        results: [{ command: "npm run e2e", exit_code: 0, output: "ok" }],
+      },
+    });
+
+    expect(e2eSection(state, "default", false)).toBe(
+      "## E2E Gates\n\n**Status:** passed\n\n- `npm run e2e` (exit code 0)",
+    );
+  });
 });
 
 describe("appendRelatedPrsSection", () => {
