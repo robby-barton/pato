@@ -250,6 +250,22 @@ describe("actions-utils", () => {
     }
   });
 
+  test("buildPlanRequest includes a trimmed discussionId and omits a blank one", () => {
+    const input = { prompt: "Add search", repo: "/work/app", base: "", thinking: "" } as const;
+
+    expect(buildPlanRequest({ ...input, discussionId: " disc-7 \n" })).toStrictEqual({
+      prompt: "Add search",
+      repo: "/work/app",
+      discussionId: "disc-7",
+    });
+    for (const discussionId of [undefined, "", "  "]) {
+      expect(buildPlanRequest({ ...input, discussionId })).toStrictEqual({
+        prompt: "Add search",
+        repo: "/work/app",
+      });
+    }
+  });
+
   test("extractRecentRepoPaths returns unique paths in run order", () => {
     expect(
       extractRecentRepoPaths([

@@ -156,6 +156,25 @@ describe("RunHeader pull request controls", () => {
   });
 });
 
+describe("RunHeader originating discussion link", () => {
+  function render(discussionId?: string): string {
+    const state = { ...detail.state, discussion_id: discussionId };
+    const props = { detail: { ...detail, state }, logs: [], onRefresh: () => {} };
+    return renderToStaticMarkup(createElement(RunHeader, props));
+  }
+
+  test("links back to the encoded discussion that the run came from", () => {
+    const link = /<a [^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/.exec(render("disc 7/a"));
+    expect(link?.[1]).toBe("#/discussions/disc%207%2Fa");
+    expect(link?.[2]).toEndWith("Discussion");
+  });
+
+  test("adds no link to a run without a discussion", () => {
+    expect(render()).not.toContain("<a ");
+    expect(render()).not.toContain("Discussion");
+  });
+});
+
 function checksResult(status: PrChecksStatus, reason: string | null = null): RunPrChecksResponse {
   const mergeable = status === "passed" || status === "merged";
   return { run_id: RUN_ID, mergeable, status, reason, repos: [] };

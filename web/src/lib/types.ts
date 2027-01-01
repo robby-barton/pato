@@ -1,6 +1,7 @@
 /**
  * JSON payloads of the `pato ui` API. Mirrors `src/ui/runs.ts`, `src/ui/logs.ts`,
- * `src/ui/actions.ts`, `src/ui/push.ts`, and `src/schemas.ts`; keep them in sync when the API contract changes.
+ * `src/ui/actions.ts`, `src/ui/push.ts`, `src/ui/discussions.ts`, `src/ui/events.ts`,
+ * `src/discussions/store.ts`, and `src/schemas.ts`; keep them in sync when the API contract changes.
  */
 export type RunStatus =
   | "planning"
@@ -126,6 +127,7 @@ export interface StateFile {
   error: string | null;
   planning_error?: string | null;
   plan_log?: string | null;
+  discussion_id?: string;
   e2e_gates: E2eGatesState;
   pid: number | null;
   started_at: string;
@@ -260,6 +262,7 @@ export interface PlanRunRequest {
   base?: string;
   thinking?: ThinkingLevel;
   autoApprove?: boolean;
+  discussionId?: string;
 }
 
 export interface DiscoveredRepo {
@@ -285,6 +288,7 @@ export interface PlanRunResponse {
   repo: string;
   base_branch: string;
   feature_branch: string;
+  discussion_id?: string;
 }
 
 export interface ApproveRunResponse {
@@ -533,6 +537,79 @@ export interface PushTestResponse {
   pruned: number;
 }
 
+export type DiscussionScope = "repo" | "run";
+export type DiscussionStatus = "idle" | "running" | "error";
+export type DiscussionToolCallStatus = "running" | "done" | "error";
+
+export interface DiscussionToolCall {
+  name: string;
+  summary: string;
+  status: DiscussionToolCallStatus;
+}
+
+export interface DiscussionMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  toolCalls?: DiscussionToolCall[];
+  createdAt: string;
+}
+
+export interface Discussion {
+  id: string;
+  title: string;
+  scope: DiscussionScope;
+  repoPath: string;
+  /** Always set when `scope` is `run`. */
+  runId?: string;
+  piSessionPath: string;
+  status: DiscussionStatus;
+  lastError?: string;
+  messages: DiscussionMessage[];
+  spawnedRunIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DiscussionsListResponse {
+  discussions: Discussion[];
+}
+
+export interface CreateDiscussionRequest {
+  scope: DiscussionScope;
+  /** Required when `scope` is `repo`. */
+  repoPath?: string;
+  /** Required when `scope` is `run`. */
+  runId?: string;
+  title?: string;
+  /** Starts the first turn. */
+  initialMessage?: string;
+}
+
+export interface SendDiscussionMessageResponse {
+  ok: true;
+  discussion_id: string;
+  status: DiscussionStatus;
+  message: DiscussionMessage;
+}
+
+export interface AbortDiscussionResponse {
+  ok: true;
+  /** False when no turn was running. */
+  aborted: boolean;
+}
+
+export interface DeleteDiscussionResponse {
+  ok: true;
+}
+
+export type SynthesisTarget = "plan" | "revise";
+
+export interface SynthesizeDiscussionResponse {
+  prompt: string;
+  title?: string;
+}
+
 export type EventStreamStatus = "connecting" | "live" | "reconnecting";
 
 /** Payloads of the `GET /api/events` server-sent events. */
@@ -564,9 +641,45 @@ export interface SseLogAppendedEvent {
   entries: UiLogEntry[];
 }
 
+export interface SseDiscussionUpdatedEvent {
+  discussionId: string;
+  runId?: string;
+  discussion: Discussion;
+}
+
+export interface SseDiscussionDeltaEvent {
+  discussionId: string;
+  runId?: string;
+  delta: string;
+}
+
+export interface SseDiscussionToolEvent {
+  discussionId: string;
+  runId?: string;
+  toolCallId: string;
+  tool: DiscussionToolCall;
+}
+
+export interface SseDiscussionDoneEvent {
+  discussionId: string;
+  runId?: string;
+  aborted: boolean;
+}
+
+export interface SseDiscussionErrorEvent {
+  discussionId: string;
+  runId?: string;
+  error: string;
+}
+
 /** One received event, discriminated by its SSE event name. */
 export type UiSseEvent =
   | { type: "connected"; data: SseConnectedEvent }
   | { type: "runs_changed"; data: SseRunsChangedEvent }
   | { type: "run_updated"; data: SseRunUpdatedEvent }
-  | { type: "log_appended"; data: SseLogAppendedEvent };
+  | { type: "log_appended"; data: SseLogAppendedEvent }
+  | { type: "discussion.updated"; data: SseDiscussionUpdatedEvent }
+  | { type: "discussion.delta"; data: SseDiscussionDeltaEvent }
+  | { type: "discussion.tool"; data: SseDiscussionToolEvent }
+  | { type: "discussion.done"; data: SseDiscussionDoneEvent }
+  | { type: "discussion.error"; data: SseDiscussionErrorEvent };

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
+import { DiscussionsWorkspace } from "@/components/DiscussionsWorkspace";
 import { MissionControl } from "@/components/MissionControl";
 import { RunControlRoom } from "@/components/RunControlRoom";
 import { useHashRoute } from "@/lib/router";
@@ -17,9 +18,7 @@ export function App() {
       {/* Insets sit on `main` so that they add to, not replace, the container's spacing. */}
       <main className="safe-px safe-pb flex-1">
         <div className="mx-auto w-full max-w-[1600px] px-3 py-3 sm:px-4 sm:py-4 lg:px-6">
-          {route.view === "runs" ? (
-            <MissionControl refreshKey={refreshKey} onRefresh={refresh} subscribe={subscribe} />
-          ) : (
+          {route.view === "run" ? (
             // Keyed so that switching runs never shows the previous run's data or selection.
             <RunControlRoom
               key={route.runId}
@@ -28,6 +27,14 @@ export function App() {
               onRefresh={refresh}
               subscribe={subscribe}
             />
+          ) : route.view === "discussions" ? (
+            <DiscussionsWorkspace
+              discussionId={route.discussionId}
+              refreshKey={refreshKey}
+              subscribe={subscribe}
+            />
+          ) : (
+            <MissionControl refreshKey={refreshKey} onRefresh={refresh} subscribe={subscribe} />
           )}
         </div>
       </main>

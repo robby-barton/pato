@@ -106,10 +106,29 @@ export function NewPlanForm({
 interface NewPlanDialogProps {
   recentRepos: string[];
   onCreated: (result: PlanRunResponse) => void;
+  /** Controls the dialog when set; otherwise its trigger does. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** `initialPrompt` and `initialRepo` pre-fill the form each time the dialog opens. */
+  initialPrompt?: string;
+  initialRepo?: string;
+  /** Links the created run to the discussion that it came from. */
+  discussionId?: string;
+  hideTrigger?: boolean;
 }
 
-export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
-  const [open, setOpen] = useState(false);
+export function NewPlanDialog({
+  recentRepos,
+  onCreated,
+  open,
+  onOpenChange,
+  initialPrompt,
+  initialRepo,
+  discussionId,
+  hideTrigger,
+}: NewPlanDialogProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isOpen = open ?? internalOpen;
   const [repo, setRepo] = useState("");
   const [fetchedRepos, setFetchedRepos] = useState<DiscoveredRepo[] | null>(null);
   const [reposLoading, setReposLoading] = useState(false);
@@ -125,8 +144,15 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
   const autoApprove = autoApproveOverride ?? globalAutoApprove;
   const promptError = promptTouched ? validatePlanPrompt(prompt) : null;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the form is pre-filled once per opening, so later prop changes must not overwrite the user's edits.
   useEffect(() => {
-    if (!open) return;
+    if (!isOpen) return;
+    setRepo(initialRepo || getDefaultSelectedRepo(fallbackRecentRepos(recentRepos)));
+    repoTouched.current = Boolean(initialRepo);
+    if (initialPrompt !== undefined) setPrompt(initialPrompt);
+    setAutoApproveOverride(undefined);
+    setPromptTouched(false);
+    setSubmitError(null);
     const controller = new AbortController();
     setGlobalAutoApprove(false);
     fetchUiConfig(controller.signal).then(
@@ -150,18 +176,11 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
         if (!controller.signal.aborted) setReposLoading(false);
       });
     return () => controller.abort();
-  }, [open]);
+  }, [isOpen]);
 
-  const changeOpen = (next: boolean) => {
-    if (submitting) return;
-    if (next) {
-      setRepo(getDefaultSelectedRepo(fallbackRecentRepos(recentRepos)));
-      repoTouched.current = false;
-      setAutoApproveOverride(undefined);
-    }
-    setPromptTouched(false);
-    setSubmitError(null);
-    setOpen(next);
+  const setOpen = (next: boolean) => {
+    setInternalOpen(next);
+    onOpenChange?.(next);
   };
 
   async function submit(event: React.FormEvent) {
@@ -172,7 +191,14 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
     setSubmitError(null);
     try {
       const result = await planRun(
-        buildPlanRequest({ prompt, repo, base, thinking, autoApprove: autoApproveOverride }),
+        buildPlanRequest({
+          prompt,
+          repo,
+          base,
+          thinking,
+          autoApprove: autoApproveOverride,
+          discussionId,
+        }),
       );
       setOpen(false);
       setPrompt("");
@@ -188,13 +214,15 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={changeOpen}>
-      <DialogTrigger asChild>
-        <Button size="sm">
-          <Plus />
-          New Plan
-        </Button>
-      </DialogTrigger>
+    <Dialog open={isOpen} onOpenChange={(next) => !submitting && setOpen(next)}>
+      {!hideTrigger && (
+        <DialogTrigger asChild>
+          <Button size="sm">
+            <Plus />
+            New Plan
+          </Button>
+        </DialogTrigger>
+      )}
       <DialogContent
         className="sm:max-w-lg"
         showCloseButton={!submitting}
