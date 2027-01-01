@@ -24,7 +24,7 @@ import { fallbackRecentRepos, getDefaultSelectedRepo } from "@/lib/repo-picker-u
 import type { PlanRunResponse, ThinkingLevel } from "@/lib/types";
 
 export const FIELD_CLASSES =
-  "w-full rounded-lg border border-input bg-transparent px-2.5 text-base sm:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
+  "w-full rounded-lg border border-input bg-transparent px-2.5 text-base pointer-fine:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
 
 export function planDescription(autoApprove: boolean): string {
   return autoApprove
@@ -198,6 +198,10 @@ export function NewPlanDialog({ recentRepos, onCreated }: NewPlanDialogProps) {
       <DialogContent
         className="sm:max-w-lg"
         showCloseButton={!submitting}
+        onOpenAutoFocus={(event) => {
+          // Avoid auto-focusing the repository input on open (which pops the mobile keyboard).
+          event.preventDefault();
+        }}
         onEscapeKeyDown={(event) => {
           // An open repository list takes Escape first, leaving the dialog open.
           const target = event.target as Element;
