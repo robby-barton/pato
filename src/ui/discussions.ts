@@ -55,6 +55,8 @@ export interface UiDiscussionsControllerOptions {
   runner: DiscussionRunner;
   hub: UiEventHub;
   globalConfigPath?: string;
+  /** Replaces the configured `repo_roots`, for tests. */
+  repoRoots?: string[];
   /** Replaces the synthesis agent, for tests. */
   adapter?: AgentAdapter;
 }
@@ -93,7 +95,7 @@ function resolveRunRepoPath({ runId, state, tasksFile }: ResolvedUiRun, requeste
 }
 
 export function createUiDiscussionsController(options: UiDiscussionsControllerOptions) {
-  const { discussionsDir: dir, runsRoot, runner, hub, globalConfigPath } = options;
+  const { discussionsDir: dir, runsRoot, runner, hub, globalConfigPath, repoRoots } = options;
 
   const notFound = (id: string) => new UiApiError(404, "NOT_FOUND", `Discussion not found: ${id}`);
 
@@ -124,7 +126,11 @@ export function createUiDiscussionsController(options: UiDiscussionsControllerOp
         target = { repoPath: resolveRunRepoPath(run, repoPath), runId: run.runId };
       } else {
         target = {
-          repoPath: validateDiscussionRepoPath(repoPath!, { runsRoot, globalConfigPath }),
+          repoPath: validateDiscussionRepoPath(repoPath!, {
+            runsRoot,
+            globalConfigPath,
+            repoRoots,
+          }),
         };
       }
       const created = createDiscussion(dir, { scope, ...target, title, initialMessage });

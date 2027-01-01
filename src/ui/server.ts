@@ -1,6 +1,7 @@
 /**
  * HTTP API and static asset server for `pato ui`. Reads are `GET` (plus `HEAD` for assets); the
- * only mutations are the `POST` run actions and push routes, which require a JSON `Content-Type`.
+ * mutations are the `POST` run actions and push routes, and the `POST`, `PATCH` and `DELETE`
+ * discussion routes. Every `POST` and `PATCH` requires a JSON `Content-Type`.
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
@@ -8,14 +9,29 @@ import { fileURLToPath } from "node:url";
 import { resolveConfigPath } from "../cli.ts";
 import { resolveGlobalAutoApprove } from "../config.ts";
 import {
+  createDiscussionRunner,
+  type SpawnPi as DiscussionPiSpawner,
+} from "../discussions/runner.ts";
+import { reconcileStaleDiscussions, resolveDiscussionsDir } from "../discussions/store.ts";
+import type { AgentAdapter } from "../engine/adapters/types.ts";
+import {
   createUiActionDispatcher,
   parseBody,
   type UiActionDispatcher,
   type UiActionHandlers,
   type UiActionResponse,
 } from "./actions.ts";
+import {
+  createUiDiscussionsController,
+  type UiDiscussionResponse,
+  type UiDiscussionsController,
+} from "./discussions.ts";
 import { getEmbeddedUiAssets } from "./embedded-assets.ts";
-import { createUiEventsResponse, startUiRunNotificationWatcher } from "./events.ts";
+import {
+  createUiEventHub,
+  createUiEventsResponse,
+  startUiRunNotificationWatcher,
+} from "./events.ts";
 import { formatUiUrl } from "./lifecycle.ts";
 import { getUiE2eLog, getUiTaskLogs, listUiRunLogs } from "./logs.ts";
 import {
@@ -44,6 +60,14 @@ export interface StartUiServerOptions {
   discoverRepos?: () => DiscoveredRepo[];
   /** Web Push file locations and sender, for tests. */
   push?: UiPushServiceOptions;
+  discussionsDir?: string;
+  /** Replaces the discussion agents and `repo_roots`, for tests. */
+  discussions?: {
+    spawnPi?: DiscussionPiSpawner;
+    synthesizeAdapter?: AgentAdapter;
+    hardKillGraceMs?: number;
+    repoRoots?: string[];
+  };
   signal?: AbortSignal;
 }
 
@@ -213,16 +237,61 @@ async function readJsonObjectBody(req: Request): Promise<string> {
   return text;
 }
 
+/** The methods a discussion route answers to; `undefined` for unknown routes. */
+function discussionRouteMethods(segments: string[]): string[] | undefined {
+  const [api, resource, id, sub, ...rest] = segments;
+  if (api !== "api" || resource !== "discussions" || rest.length > 0) return undefined;
+  if (sub === undefined) return id === undefined ? ["GET", "POST"] : ["GET", "PATCH", "DELETE"];
+  return ["messages", "abort", "synthesize"].includes(sub) ? ["POST"] : undefined;
+}
+
+/** The body of a mutation, which must be declared and parse as a JSON object. */
+async function readJsonRequest(req: Request): Promise<string> {
+  if (!isJsonContentType(req.headers.get("content-type"))) {
+    throw new UiApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+  }
+  return await readJsonObjectBody(req);
+}
+
+/** Serves a request whose route and method `discussionRouteMethods` accepted. */
+async function handleDiscussionRequest(
+  discussions: UiDiscussionsController,
+  segments: string[],
+  url: URL,
+  req: Request,
+): Promise<Response> {
+  const [, , id, sub] = segments;
+  const query = (name: string) => url.searchParams.get(name) ?? undefined;
+  let result: UiDiscussionResponse;
+  if (req.method === "GET") {
+    result =
+      id === undefined
+        ? discussions.list({
+            repoPath: query("repoPath"),
+            runId: query("runId"),
+            scope: query("scope"),
+          })
+        : discussions.get(id);
+  } else if (req.method === "DELETE") {
+    result = await discussions.remove(id!);
+  } else {
+    const body = await readJsonRequest(req);
+    if (id === undefined) result = discussions.create(body);
+    else if (req.method === "PATCH") result = discussions.patch(id, body);
+    else if (sub === "messages") result = discussions.sendMessage(id, body);
+    else if (sub === "abort") result = await discussions.abort(id);
+    else result = await discussions.synthesize(id, body);
+  }
+  return Response.json(result.body, { status: result.status });
+}
+
 async function handleApiPost(
   dispatcher: UiActionDispatcher,
   push: UiPushContext,
   segments: string[],
   req: Request,
 ): Promise<Response> {
-  if (!isJsonContentType(req.headers.get("content-type"))) {
-    throw new UiApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
-  }
-  const body = await readJsonObjectBody(req);
+  const body = await readJsonRequest(req);
   if (apiRouteMethod(segments) !== "POST") return jsonError(404, "Not found");
   const [, resource, id = ""] = segments;
   if (resource === "push") return await PUSH_ACTIONS[id]!(push, body, req);
@@ -242,7 +311,7 @@ async function handleApiGet(
   push: UiPushService,
   segments: string[],
   url: URL,
-  openEvents: (runId: string | undefined) => Response,
+  openEvents: (runId: string | undefined, discussionId: string | undefined) => Response,
 ): Promise<Response> {
   const [, resource, id, sub, task, ...rest] = segments;
   const query = (name: string) => url.searchParams.get(name) ?? undefined;
@@ -250,7 +319,9 @@ async function handleApiGet(
     resolveConfigPath(globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG, cwd);
 
   if (resource === "health" && id === undefined) return Response.json({ ok: true });
-  if (resource === "events" && id === undefined) return openEvents(query("runId"));
+  if (resource === "events" && id === undefined) {
+    return openEvents(query("runId"), query("discussionId"));
+  }
   if (resource === "config" && id === undefined) {
     const autoApprove = resolveGlobalAutoApprove({ globalConfigPath: configPath() });
     return Response.json({ auto_approve: autoApprove });
@@ -352,11 +423,19 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
   const { host = "127.0.0.1", signal } = options;
   const runsRoot = resolveUiRunsRoot(options);
   const streams = new AbortController();
+  const discussionsDir = resolveDiscussionsDir({ discussionsDir: options.discussionsDir });
+  reconcileStaleDiscussions(discussionsDir);
+  const eventHub = createUiEventHub();
   const dispatcher = createUiActionDispatcher({
     runsRoot,
     globalConfigPath: options.globalConfigPath,
     cwd: options.cwd,
     actions: options.actions,
+    discussionsDir,
+    onDiscussionUpdated: (discussion) => {
+      const { id: discussionId, runId } = discussion;
+      eventHub.emit("discussion.updated", { discussionId, runId, discussion });
+    },
   });
 
   const pushService = createUiPushService(options.push);
@@ -385,6 +464,29 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
   };
   const push: UiPushContext = { service: pushService, syncWatcher: syncPushWatcher };
 
+  const discussionsConfigPath = resolveConfigPath(
+    options.globalConfigPath ?? process.env.PATO_GLOBAL_CONFIG,
+    options.cwd ?? process.cwd(),
+  );
+  const discussionRunner = createDiscussionRunner({
+    discussionsDir,
+    runsRoot,
+    hub: eventHub,
+    globalConfigPath: discussionsConfigPath,
+    onNotify: (payload) => (pushService.hasSubscriptions() ? notify(payload) : undefined),
+    spawnPi: options.discussions?.spawnPi,
+    hardKillGraceMs: options.discussions?.hardKillGraceMs,
+  });
+  const discussions = createUiDiscussionsController({
+    discussionsDir,
+    runsRoot,
+    runner: discussionRunner,
+    hub: eventHub,
+    globalConfigPath: discussionsConfigPath,
+    adapter: options.discussions?.synthesizeAdapter,
+    repoRoots: options.discussions?.repoRoots,
+  });
+
   const handle = async (req: Request & { params?: Record<string, string> }): Promise<Response> => {
     const url = new URL(req.url);
     let segments: string[];
@@ -400,19 +502,29 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
 
     const isApi = segments[0] === "api";
     const routeMethod = isApi ? apiRouteMethod(segments) : undefined;
-    let allowed = isApi ? ["GET", "POST"] : ["GET", "HEAD"];
+    const discussionMethods = discussionRouteMethods(segments);
+    let allowed = discussionMethods ?? (isApi ? ["GET", "POST"] : ["GET", "HEAD"]);
     if (routeMethod && allowed.includes(req.method)) allowed = [routeMethod];
     if (!allowed.includes(req.method)) {
       return jsonError(405, "Method not allowed", { Allow: allowed.join(", ") });
     }
-    const openEvents = (runId: string | undefined): Response => {
-      const response = createUiEventsResponse(runsRoot, runId, { signal: streams.signal });
+    const openEvents = (runId: string | undefined, discussionId: string | undefined): Response => {
+      const response = createUiEventsResponse(runsRoot, runId, {
+        signal: streams.signal,
+        hub: eventHub,
+        discussionId,
+      });
       // Bun closes idle connections after 10s by default.
       server.timeout(req, 0);
       return response;
     };
     try {
       if (!isApi) return serveStatic(options.staticDir, segments.join("/"));
+      if (discussionMethods) {
+        // Synthesis and aborting a turn can outlast Bun's 10s idle timeout.
+        if (req.method !== "GET") server.timeout(req, 0);
+        return await handleDiscussionRequest(discussions, segments, url, req);
+      }
       if (req.method === "GET") {
         // PR checks and capabilities call GitHub, which can outlast Bun's 10s idle timeout.
         if (segments[3] === "pr") server.timeout(req, 0);
@@ -458,6 +570,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     stopped = true;
     signal?.removeEventListener("abort", stop);
     streams.abort();
+    void discussionRunner.abortAll();
     server.stop(true);
     markClosed();
   };
