@@ -36,7 +36,7 @@ import type { RunStatus, StateFileInput } from "../src/schemas.ts";
  *   PATO_GH_PERMISSION=<permission>|error     `gh repo view` viewerPermission (default: WRITE)
  *
  * Created PRs are recorded under PATO_GH_STUB_DIR/prs.json for `gh pr view ... --json
- * number,url,state,mergeCommit`. `gh pr merge` really moves `main` in the bare `origin` remote
+ * number,url,state,mergeCommit,baseRefName`. `gh api` reports no ruleset rules. `gh pr merge` really moves `main` in the bare `origin` remote
  * (squash, merge commit, or replayed commits), so the engine can fetch the result.
  *
  * PR bodies are stored under PATO_GH_STUB_DIR/bodies so `gh pr view <url> --json body` and
@@ -120,14 +120,19 @@ function handle() {
     return 0;
   }
 
-  if (group === "pr" && sub === "view" && valueAfter("--json") === "number,url,state,mergeCommit") {
+  if (group === "pr" && sub === "view" && valueAfter("--json") === "number,url,state,mergeCommit,baseRefName") {
     const pr = findPr(loadPrs(), rest[0], valueAfter("--repo"));
     if (!pr) {
       console.error('no pull requests found for branch "' + rest[0] + '"');
       return 1;
     }
     const mergeCommit = pr.mergeCommit ? { oid: pr.mergeCommit } : null;
-    console.log(JSON.stringify({ number: pr.number, url: pr.url, state: pr.state, mergeCommit: mergeCommit }));
+    console.log(JSON.stringify({ number: pr.number, url: pr.url, state: pr.state, mergeCommit: mergeCommit, baseRefName: pr.base }));
+    return 0;
+  }
+
+  if (group === "api") {
+    console.log("[]");
     return 0;
   }
 
@@ -202,7 +207,7 @@ function handle() {
     writeFileSync(counterPath, String(previous + 1));
     const url = "https://github.com/" + slug + "/pull/" + (previous + 1);
     saveBody(url, valueAfter("--body"));
-    const record = { repo: repoArg, head: head, number: previous + 1, url: url, state: "OPEN" };
+    const record = { repo: repoArg, head: head, base: valueAfter("--base"), number: previous + 1, url: url, state: "OPEN" };
     writeFileSync(prsPath, JSON.stringify(loadPrs().concat(record)));
     console.log(url);
     return 0;

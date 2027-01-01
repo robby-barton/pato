@@ -4,9 +4,11 @@ import type { CommandResult } from "./git.ts";
 import {
   checkRunPrs,
   evaluateRequiredPrChecks,
+  executePrMerge,
   formatRequiredChecksReason,
   type PrCheckBucket,
   type PrCommandRunner,
+  PrPreflightError,
   type PrRequiredCheck,
 } from "./pr.ts";
 
@@ -43,36 +45,65 @@ const state: StateFile = StateFileSchema.parse({
   tasks: {},
 });
 
-/** Checks one open PR, answering `gh pr checks` with or without `--json` as given. */
-async function checkPr(json: CommandResult, plain: CommandResult = result(1, "", "not expected")) {
-  const checksCalls: string[][] = [];
+const targets = [
+  {
+    alias: "default",
+    repo: { path: "/repos/api", base_branch: "main", feature_branch: "feat/x" },
+  },
+];
+
+interface GitHubStub {
+  json: CommandResult;
+  plain?: CommandResult;
+  /** Omitted from `gh pr view` when undefined. */
+  baseRefName?: string;
+  /** What `gh api` answers. */
+  rules?: CommandResult;
+  pushUrl?: string;
+}
+
+/** A runner for one open PR that records every `gh` call. */
+function stubGitHub({
+  json,
+  plain = result(1, "", "not expected"),
+  baseRefName,
+  rules = result(0, "[]"),
+  pushUrl = "https://github.com/acme/api.git",
+}: GitHubStub) {
+  const ghCalls: string[][] = [];
   const runner: PrCommandRunner = {
     async runGit() {
-      return result(0, "https://github.com/acme/api.git\n");
+      return result(0, `${pushUrl}\n`);
     },
     async runGh(args) {
+      ghCalls.push(args);
+      if (args[0] === "api") {
+        return rules;
+      }
       if (args[1] === "checks") {
-        checksCalls.push(args);
         return args.includes("--json") ? json : plain;
       }
-      return args[1] === "view"
-        ? result(0, JSON.stringify({ number: 31, url: PR_URL, state: "OPEN", mergeCommit: null }))
-        : result(0);
+      const view = { number: 31, url: PR_URL, state: "OPEN", mergeCommit: null, baseRefName };
+      return args[1] === "view" ? result(0, JSON.stringify(view)) : result(0);
     },
   };
-  const checked = await checkRunPrs({
-    runId: "run-1",
-    state,
-    targets: [
-      {
-        alias: "default",
-        repo: { path: "/repos/api", base_branch: "main", feature_branch: "feat/x" },
-      },
-    ],
-    runner,
-  });
-  return { checked, checksCalls };
+  return { runner, ghCalls };
 }
+
+/** Checks one open PR, answering `gh` as the stub describes. */
+async function checkStubbedPr(stub: GitHubStub) {
+  const { runner, ghCalls } = stubGitHub(stub);
+  const checked = await checkRunPrs({ runId: "run-1", state, targets, runner });
+  return {
+    checked,
+    checksCalls: ghCalls.filter((args) => args[1] === "checks"),
+    apiCalls: ghCalls.filter((args) => args[0] === "api"),
+    viewCalls: ghCalls.filter((args) => args[1] === "view"),
+  };
+}
+
+/** Checks one open PR, answering `gh pr checks` with or without `--json` as given. */
+const checkPr = (json: CommandResult, plain?: CommandResult) => checkStubbedPr({ json, plain });
 
 describe("required checks with gh --json support", () => {
   test.each([
@@ -206,5 +237,150 @@ describe("formatRequiredChecksReason without check states", () => {
     ]);
 
     expect(formatRequiredChecksReason(PR_URL, evaluation)).toBeNull();
+  });
+});
+
+describe("ruleset required checks", () => {
+  /** A `rules/branches` response with one `required_status_checks` rule per context group. */
+  const rulesRequiring = (...groups: string[][]) =>
+    result(
+      0,
+      JSON.stringify([
+        { type: "deletion" },
+        ...groups.map((contexts) => ({
+          type: "required_status_checks",
+          parameters: { required_status_checks: contexts.map((context) => ({ context })) },
+        })),
+      ]),
+    );
+  const NONE_REPORTED = result(1, "", "no required checks reported on the 'feat/x' branch");
+  const expected = (name: string) => check(name, "pending", "EXPECTED");
+
+  test("requests the PR's base branch from gh pr view", async () => {
+    const { viewCalls } = await checkStubbedPr({ json: NONE_REPORTED, baseRefName: "main" });
+
+    expect(viewCalls).toEqual([
+      [
+        "pr",
+        "view",
+        "feat/x",
+        "--repo",
+        "github.com/acme/api",
+        "--json",
+        "number,url,state,mergeCommit,baseRefName",
+      ],
+    ]);
+  });
+
+  test.each([
+    ["--json", { json: NONE_REPORTED }],
+    ["non-JSON", { json: NO_JSON_FLAG, plain: NONE_REPORTED }],
+  ])("is pending while a required check is unreported (%s gh)", async (_label, answers) => {
+    const { checked } = await checkStubbedPr({
+      ...answers,
+      baseRefName: "main",
+      rules: rulesRequiring(["verify"]),
+    });
+
+    expect(checked).toMatchObject({ status: "pending", mergeable: false });
+    expect(checked.checks).toEqual([expected("verify")]);
+    expect(checked.pendingChecks).toEqual([expected("verify")]);
+    expect(checked.reason).toContain("have not completed: verify (EXPECTED)");
+  });
+
+  test("adds only the unreported check to the reported ones", async () => {
+    const reported = check("build", "pass", "SUCCESS");
+    const { checked } = await checkStubbedPr({
+      json: result(0, JSON.stringify([reported])),
+      baseRefName: "main",
+      rules: rulesRequiring(["build", "verify"]),
+    });
+
+    expect(checked).toMatchObject({ status: "pending", mergeable: false });
+    expect(checked.checks).toEqual([reported, expected("verify")]);
+    expect(checked.pendingChecks).toEqual([expected("verify")]);
+  });
+
+  test("does not duplicate checks across rules or reported states", async () => {
+    const reported = [
+      check("build", "pass", "SUCCESS"),
+      check("lint", "pending", "QUEUED"),
+      check("unit", "fail", "FAILURE"),
+    ];
+    const { checked } = await checkStubbedPr({
+      json: result(1, JSON.stringify(reported)),
+      baseRefName: "main",
+      rules: rulesRequiring(["unit", "lint", "verify"], ["build", "verify", ""]),
+    });
+
+    expect(checked.checks).toEqual([...reported, expected("verify")]);
+  });
+
+  test("passes a branch with no rules when nothing is reported", async () => {
+    const { checked, apiCalls } = await checkStubbedPr({
+      json: NONE_REPORTED,
+      baseRefName: "develop",
+    });
+
+    expect(checked).toMatchObject({ status: "passed", mergeable: true, checks: [] });
+    expect(apiCalls).toEqual([
+      ["api", "--hostname", "github.com", "repos/acme/api/rules/branches/develop"],
+    ]);
+  });
+
+  test("passes once the required check is reported passing", async () => {
+    const reported = check("verify", "pass", "SUCCESS");
+    const { checked } = await checkStubbedPr({
+      json: result(0, JSON.stringify([reported])),
+      baseRefName: "main",
+      rules: rulesRequiring(["verify"]),
+    });
+
+    expect(checked).toMatchObject({ status: "passed", mergeable: true });
+    expect(checked.checks).toEqual([reported]);
+  });
+
+  test.each([
+    ["gh api fails", { ...rulesRequiring(["verify"]), exitCode: 1 }],
+    ["the response is not JSON", result(0, "<html>")],
+    ["the response is not an array", result(0, '{"message":"Not Found"}')],
+    ["a rule lacks parameters", result(0, '[{"type":"required_status_checks"}]')],
+  ])("ignores rulesets when %s", async (_label, rules) => {
+    const { checked } = await checkStubbedPr({ json: NONE_REPORTED, baseRefName: "main", rules });
+
+    expect(checked).toMatchObject({ status: "passed", mergeable: true, checks: [] });
+  });
+
+  test("does not read rulesets when gh pr checks fails", async () => {
+    const { checked, apiCalls } = await checkStubbedPr({
+      json: result(1, "", "HTTP 502: bad gateway"),
+      baseRefName: "main",
+    });
+
+    expect(checked.status).toBe("unavailable");
+    expect(apiCalls).toEqual([]);
+  });
+
+  test("executePrMerge refuses to merge, reading an encoded branch on the PR's host", async () => {
+    const { runner, ghCalls } = stubGitHub({
+      json: NONE_REPORTED,
+      baseRefName: "release/2.x",
+      rules: rulesRequiring(["verify"]),
+      pushUrl: "https://ghe.example.com/acme/api.git",
+    });
+    const merge = executePrMerge({
+      runId: "run-1",
+      state,
+      statePath: "/repos/api/state.json",
+      targets,
+      runner,
+    });
+
+    await expect(merge).rejects.toThrow(PrPreflightError);
+    await expect(merge).rejects.toThrow("have not completed: verify (EXPECTED)");
+    expect(ghCalls.filter((args) => args[0] === "api")).toEqual([
+      ["api", "--hostname", "ghe.example.com", "repos/acme/api/rules/branches/release%2F2.x"],
+    ]);
+    expect(ghCalls.some((args) => args[1] === "merge")).toBe(false);
   });
 });

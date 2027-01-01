@@ -2641,7 +2641,7 @@ describe("executePrMerge", () => {
       "--repo",
       "github.com/acme/default",
       "--json",
-      "number,url,state,mergeCommit",
+      "number,url,state,mergeCommit,baseRefName",
     ]);
     expect(mock.ghCalls("merge")[0]!.args).toContain("--squash");
     expect(mock.ghCalls("merge")[0]!.args).toContain("--delete-branch");
