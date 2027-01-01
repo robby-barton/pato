@@ -1,6 +1,6 @@
 /**
  * HTTP API and static asset server for `pato ui`. Reads are `GET` (plus `HEAD` for assets); the
- * only mutations are the `POST` run actions, which require a JSON `Content-Type`.
+ * only mutations are the `POST` run actions and push routes, which require a JSON `Content-Type`.
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -9,13 +9,23 @@ import { resolveConfigPath } from "../cli.ts";
 import { resolveGlobalAutoApprove } from "../config.ts";
 import {
   createUiActionDispatcher,
+  parseBody,
   type UiActionDispatcher,
   type UiActionHandlers,
   type UiActionResponse,
 } from "./actions.ts";
-import { createUiEventsResponse } from "./events.ts";
+import { createUiEventsResponse, startUiRunNotificationWatcher } from "./events.ts";
 import { formatUiUrl } from "./lifecycle.ts";
 import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
+import {
+  createUiPushService,
+  type PushNotificationPayload,
+  PushSubscribeBodySchema,
+  PushTestBodySchema,
+  PushUnsubscribeBodySchema,
+  type UiPushService,
+  type UiPushServiceOptions,
+} from "./push.ts";
 import { type DiscoveredRepo, discoverUiRepos } from "./repos.ts";
 import { getUiRunDetail, getUiRunDiff, listUiRuns, resolveUiRunsRoot, UiApiError } from "./runs.ts";
 
@@ -31,6 +41,8 @@ export interface StartUiServerOptions {
   actions?: Partial<UiActionHandlers>;
   /** Replaces local repository discovery, for tests. */
   discoverRepos?: () => DiscoveredRepo[];
+  /** Web Push file locations and sender, for tests. */
+  push?: UiPushServiceOptions;
   signal?: AbortSignal;
 }
 
@@ -69,6 +81,51 @@ const COLLECTION_ACTIONS: Record<
   plan: (dispatcher, body) => dispatcher.plan(body),
   prune: (dispatcher, body) => dispatcher.prune(body),
 };
+
+interface UiPushContext {
+  service: UiPushService;
+  /** Starts or stops the notification watcher to match the stored subscriptions. */
+  syncWatcher: () => void;
+}
+
+const TEST_NOTIFICATION: PushNotificationPayload = {
+  title: "Pato notifications enabled",
+  body: "Test notification from pato ui",
+  url: "/#/",
+  tag: "pato-test",
+};
+
+/** Handlers for `POST /api/push/<action>`. */
+const PUSH_ACTIONS: Record<
+  string,
+  (push: UiPushContext, body: string, req: Request) => Response | Promise<Response>
+> = {
+  subscribe: ({ service, syncWatcher }, body, req) => {
+    const input = parseBody(PushSubscribeBodySchema, body);
+    const { created } = service.subscribe(input, req.headers.get("user-agent") ?? undefined);
+    syncWatcher();
+    return Response.json({ ok: true, subscribed: true }, { status: created ? 201 : 200 });
+  },
+  unsubscribe: ({ service, syncWatcher }, body) => {
+    const removed = service.unsubscribe(parseBody(PushUnsubscribeBodySchema, body).endpoint);
+    syncWatcher();
+    return Response.json({ ok: true, removed });
+  },
+  test: async ({ service, syncWatcher }, body) => {
+    const { endpoint } = parseBody(PushTestBodySchema, body);
+    const result = await service.sendNotification(TEST_NOTIFICATION, endpoint);
+    syncWatcher();
+    return Response.json(result);
+  },
+};
+
+const STATIC_HEADERS = new Map<string, Record<string, string>>([
+  [
+    "sw.js",
+    { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache" },
+  ],
+  ["manifest.webmanifest", { "Content-Type": "application/manifest+json; charset=utf-8" }],
+]);
 
 const PLACEHOLDER_HTML = `<!doctype html>
 <html lang="en">
@@ -116,6 +173,11 @@ function apiRouteMethod(segments: string[]): "GET" | "POST" | undefined {
   if (["health", "events", "config", "repos"].includes(resource ?? "")) {
     return id === undefined ? "GET" : undefined;
   }
+  if (resource === "push") {
+    if (sub !== undefined) return undefined;
+    if (id === "public-key") return "GET";
+    return Object.hasOwn(PUSH_ACTIONS, id ?? "") ? "POST" : undefined;
+  }
   if (resource !== "runs" || rest.length > 0) return undefined;
   if (sub === undefined) return Object.hasOwn(COLLECTION_ACTIONS, id ?? "") ? "POST" : "GET";
   if (sub === "logs") return "GET";
@@ -145,6 +207,7 @@ async function readJsonObjectBody(req: Request): Promise<string> {
 
 async function handleApiPost(
   dispatcher: UiActionDispatcher,
+  push: UiPushContext,
   segments: string[],
   req: Request,
 ): Promise<Response> {
@@ -153,7 +216,8 @@ async function handleApiPost(
   }
   const body = await readJsonObjectBody(req);
   if (apiRouteMethod(segments) !== "POST") return jsonError(404, "Not found");
-  const [, , id = ""] = segments;
+  const [, resource, id = ""] = segments;
+  if (resource === "push") return await PUSH_ACTIONS[id]!(push, body, req);
   const action = segments.slice(3).join("/");
   // `POST` routes without an action are the collection actions.
   const result =
@@ -167,6 +231,7 @@ async function handleApiGet(
   { globalConfigPath, cwd = process.cwd(), discoverRepos }: StartUiServerOptions,
   runsRoot: string,
   dispatcher: UiActionDispatcher,
+  push: UiPushService,
   segments: string[],
   url: URL,
   openEvents: (runId: string | undefined) => Response,
@@ -187,6 +252,9 @@ async function handleApiGet(
       ? discoverRepos()
       : discoverUiRepos({ runsRoot, globalConfigPath: configPath() });
     return Response.json({ repos });
+  }
+  if (resource === "push" && id === "public-key" && sub === undefined) {
+    return Response.json({ enabled: true, publicKey: push.getPublicKey() });
   }
   if (resource === "runs" && rest.length === 0) {
     if (id === undefined) return Response.json({ runs: listUiRuns(runsRoot) });
@@ -233,7 +301,10 @@ function serveStatic(staticDir: string, relPath: string): Response {
   // A symlink inside the static root may still point outside of it.
   if (!isWithin(root, target)) return jsonError(403, "Forbidden");
   if (!statSync(target).isFile()) return jsonError(404, "Not found");
-  return new Response(Bun.file(target));
+  const headers =
+    STATIC_HEADERS.get(relPath) ??
+    (relPath.endsWith(".png") ? { "Content-Type": "image/png" } : undefined);
+  return new Response(Bun.file(target), { headers });
 }
 
 export function startUiServer(options: StartUiServerOptions = {}): UiServerHandle {
@@ -247,6 +318,32 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     cwd: options.cwd,
     actions: options.actions,
   });
+
+  const pushService = createUiPushService(options.push);
+  let stopPushWatcher: (() => void) | undefined;
+  const notify = async (payload: PushNotificationPayload): Promise<void> => {
+    await pushService.sendNotification(payload);
+    // Delivery may have pruned the last subscription.
+    syncPushWatcher();
+  };
+  /** Runs are only watched while someone is subscribed. */
+  const syncPushWatcher = (): void => {
+    if (streams.signal.aborted) return;
+    try {
+      if (pushService.hasSubscriptions()) {
+        stopPushWatcher ??= startUiRunNotificationWatcher(runsRoot, notify, {
+          signal: streams.signal,
+        });
+      } else {
+        stopPushWatcher?.();
+        stopPushWatcher = undefined;
+      }
+    } catch (err) {
+      // A corrupt subscription store must not take the server down.
+      console.error(`Push notifications unavailable: ${err}`);
+    }
+  };
+  const push: UiPushContext = { service: pushService, syncWatcher: syncPushWatcher };
 
   const handle = async (req: Request & { params?: Record<string, string> }): Promise<Response> => {
     const url = new URL(req.url);
@@ -279,11 +376,19 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
       if (req.method === "GET") {
         // PR checks and capabilities call GitHub, which can outlast Bun's 10s idle timeout.
         if (segments[3] === "pr") server.timeout(req, 0);
-        return await handleApiGet(options, runsRoot, dispatcher, segments, url, openEvents);
+        return await handleApiGet(
+          options,
+          runsRoot,
+          dispatcher,
+          pushService,
+          segments,
+          url,
+          openEvents,
+        );
       }
       // Merge and sync can outlast Bun's 10s idle timeout.
       server.timeout(req, 0);
-      return await handleApiPost(dispatcher, segments, req);
+      return await handleApiPost(dispatcher, push, segments, req);
     } catch (err) {
       if (err instanceof UiApiError) return jsonError(err.status, err.message);
       return jsonError(500, "Internal server error");
@@ -304,6 +409,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
     fetch: handle,
   });
   const port = server.port!;
+  syncPushWatcher();
 
   const { promise: closed, resolve: markClosed } = Promise.withResolvers<void>();
   let stopped = false;

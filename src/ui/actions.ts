@@ -129,7 +129,7 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function parseBody<T>(schema: z.ZodType<T>, raw: string): T {
+export function parseBody<T>(schema: z.ZodType<T>, raw: string): T {
   let json: unknown;
   try {
     json = JSON.parse(raw);
