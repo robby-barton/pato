@@ -33,7 +33,7 @@ import {
 import {
   type AdapterRegistry,
   createDefaultAdapterRegistry,
-  parseStructuredOutput,
+  parseOrRepairStructuredOutput,
 } from "./engine/adapters/index.ts";
 import type { SyncStrategy } from "./engine/conflict-resolver.ts";
 import { getDownstreamTaskIds, prepareDag, renderPlanMarkdown, validateDag } from "./engine/dag.ts";
@@ -2008,7 +2008,15 @@ async function handleReplan(
   }
 
   const rawTasksFile = PlannerOutputSchema.parse(
-    parseStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema),
+    await parseOrRepairStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema, {
+      adapter: plannerAdapter,
+      cwd: repoRoot,
+      model: config.roles.planner.model,
+      idleTimeoutSec: config.roles.planner.idle_timeout_sec,
+      thinking: config.roles.planner.thinking,
+      systemPrompt: getSystemPrompt("planner"),
+      repairLogPath: join(logsDir, "planner-repair.jsonl"),
+    }),
   );
   const prepared = prepareDag(rawTasksFile.tasks);
   const isMultiRepoRun =

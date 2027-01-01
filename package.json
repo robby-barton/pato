@@ -27,6 +27,7 @@
     "install:local": "bun run scripts/install-local.ts"
   },
   "dependencies": {
+    "jsonrepair": "^3.15.0",
     "picomatch": "^4.0.2",
     "web-push": "^4.0.0",
     "yaml": "^2.7.0",

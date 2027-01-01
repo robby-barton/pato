@@ -42,7 +42,7 @@ import {
 import {
   type AdapterRegistry,
   createDefaultAdapterRegistry,
-  parseStructuredOutput,
+  parseOrRepairStructuredOutput,
 } from "./adapters/index.ts";
 import { getDownstreamTaskIds, validateDag } from "./dag.ts";
 import { formatGateFailures, type GateRunResult, runCommands, runGates } from "./gates.ts";
@@ -910,7 +910,26 @@ export async function runOrchestrator(
 
         let parsedInv: InvestigatorOutput;
         try {
-          parsedInv = parseStructuredOutput(invResult.rawOutput, InvestigatorOutputSchema);
+          // One-shot 1-turn no-tool repair retry keeps the original JSONL log intact.
+          parsedInv = await parseOrRepairStructuredOutput(
+            invResult.rawOutput,
+            InvestigatorOutputSchema,
+            {
+              adapter: {
+                name: investigatorAdapter.name,
+                run: (opts) => agentSem.runExclusive(() => investigatorAdapter.run(opts)),
+              },
+              cwd: worktree.path,
+              model: taskConfig.roles.investigator.model,
+              idleTimeoutSec: taskConfig.roles.investigator.idle_timeout_sec,
+              thinking: taskConfig.roles.investigator.thinking,
+              systemPrompt: getSystemPrompt("investigator"),
+              repairLogPath: join(
+                logsDir,
+                `${task.id}.investigator.${investigatorCallCount}.repair.jsonl`,
+              ),
+            },
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           updateTaskState(task.id, {
@@ -1237,7 +1256,23 @@ export async function runOrchestrator(
 
       let parsedReview: ReviewerOutput;
       try {
-        parsedReview = parseStructuredOutput(reviewResult.rawOutput, ReviewerOutputSchema);
+        // One-shot 1-turn no-tool repair retry keeps the original JSONL log intact.
+        parsedReview = await parseOrRepairStructuredOutput(
+          reviewResult.rawOutput,
+          ReviewerOutputSchema,
+          {
+            adapter: {
+              name: reviewerAdapter.name,
+              run: (opts) => agentSem.runExclusive(() => reviewerAdapter.run(opts)),
+            },
+            cwd: worktree.path,
+            model: taskConfig.roles.reviewer.model,
+            idleTimeoutSec: taskConfig.roles.reviewer.idle_timeout_sec,
+            thinking: taskConfig.roles.reviewer.thinking,
+            systemPrompt: getSystemPrompt("reviewer"),
+            repairLogPath: join(logsDir, `${task.id}.reviewer.${reviewerCallCount}.repair.jsonl`),
+          },
+        );
       } catch (err) {
         clearPreviousReview();
         const msg = err instanceof Error ? err.message : String(err);

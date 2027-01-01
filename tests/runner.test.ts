@@ -21,6 +21,7 @@ import {
   createDefaultAdapterRegistry,
   extractAssistantTextFromPiJsonl,
   PiAdapter,
+  parseOrRepairStructuredOutput,
   parseStructuredOutput,
   StructuredOutputError,
 } from "../src/engine/adapters/index.ts";
@@ -36,6 +37,7 @@ import {
 import {
   InvestigatorOutputSchema,
   type PatoConfig,
+  PlannerOutputSchema,
   ReviewerOutputSchema,
   type TasksFile,
   type ThinkingLevel,
@@ -242,9 +244,61 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
     });
   });
 
+  test("recovers a missing comma between properties via jsonrepair", () => {
+    const output = '{"approved": false "issues": ["use \\`pato\\`"]}';
+    expect(parseStructuredOutput(output, ReviewerOutputSchema)).toEqual({
+      approved: false,
+      issues: ["use `pato`"],
+    });
+  });
+
+  test("recovers unescaped double quotes inside shell snippets in a fenced ```json planner block", () => {
+    // Modeled on the real planner failure: Markdown shell snippets such as
+    // `git rev-parse --short "$GITHUB_SHA"` emitted inside JSON string values
+    // without escaping the inner double quotes.
+    const broken = [
+      "Here is the plan:",
+      "",
+      "```json",
+      "{",
+      '  "run_id": "20261227-120000-test",',
+      '  "base_branch": "main",',
+      '  "feature_branch": "feat/20261227-120000-test",',
+      '  "tasks": [',
+      "    {",
+      '      "id": "t1",',
+      '      "title": "Fix release script",',
+      '      "instructions": "Use `git rev-parse --short "$GITHUB_SHA"` to record the sha, then `mv -f "$INSTALL_DIR/.pato.tmp.$$" "$INSTALL_DIR/pato"` to move the binary.",',
+      '      "acceptance_criteria": ["binary is replaced atomically"]',
+      "    }",
+      "  ]",
+      "}",
+      "```",
+      "",
+      "Done.",
+    ].join("\n");
+
+    const parsed = parseStructuredOutput(broken, PlannerOutputSchema);
+    expect(parsed.tasks).toHaveLength(1);
+    expect(parsed.tasks[0]!.instructions).toContain('git rev-parse --short "$GITHUB_SHA"');
+    expect(parsed.tasks[0]!.instructions).toContain(
+      'mv -f "$INSTALL_DIR/.pato.tmp.$$" "$INSTALL_DIR/pato"',
+    );
+  });
+
+  test("surfaces the underlying JSON.parse error detail in StructuredOutputError.message", () => {
+    try {
+      parseStructuredOutput('{"approved": \\false, "issues": []}', ReviewerOutputSchema);
+      throw new Error("expected parseStructuredOutput to throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(StructuredOutputError);
+      expect((err as Error).message).toMatch(/^Failed to parse valid JSON from agent output: /);
+      expect((err as Error).message).toContain("Unrecognized token");
+    }
+  });
+
   test("still throws for genuinely malformed JSON", () => {
     const malformed = [
-      '{"approved": false "issues": ["use \\`pato\\`"]}', // Missing comma.
       '{"approved": \\false, "issues": []}', // Backslash outside a string.
       '{"approved": false, "issues": ["\\u12\\34"]}', // Malformed Unicode escape.
     ];
@@ -270,6 +324,162 @@ describe("parseStructuredOutput & AdapterRegistry", () => {
     expect(registry.has("pi")).toBe(true);
     expect(registry.get("pi").name).toBe("pi");
     expect(() => registry.get("nonexistent")).toThrow(/Unknown agent adapter harness/);
+  });
+});
+
+describe("parseOrRepairStructuredOutput", () => {
+  interface RepairCallOptions {
+    adapter: AgentAdapter;
+    cwd: string;
+    model: string;
+    idleTimeoutSec: number;
+    thinking?: ThinkingLevel;
+    systemPrompt: string;
+    repairLogPath: string;
+    signal?: AbortSignal;
+  }
+
+  const makeRepairOptions = (
+    adapter: AgentAdapter,
+    overrides: Partial<RepairCallOptions> = {},
+  ): RepairCallOptions => ({
+    adapter,
+    cwd: "/tmp",
+    model: "test-model",
+    idleTimeoutSec: 10,
+    systemPrompt: "review",
+    repairLogPath: "/tmp/logs/planner-repair.jsonl",
+    ...overrides,
+  });
+
+  test("runs a 1-turn no-tool repair turn when JSON parsing fails on the first call", async () => {
+    const calls: AgentRunOptions[] = [];
+    const adapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        calls.push(opts);
+        // The adapter is only invoked for the repair turn; the initial parse
+        // failure comes from the raw output passed in.
+        return {
+          rawOutput: '{"approved": true, "issues": []}',
+          exitCode: 0,
+          timedOut: false,
+        };
+      },
+    };
+
+    const result = await parseOrRepairStructuredOutput(
+      'no json here: {"approved": \\false}',
+      ReviewerOutputSchema,
+      makeRepairOptions(adapter),
+    );
+
+    expect(result).toEqual({ approved: true, issues: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.tools).toEqual([]);
+    expect(calls[0]!.mcpTools).toEqual([]);
+    expect(calls[0]!.maxTurns).toBe(1);
+    expect(calls[0]!.logPath).toBe("/tmp/logs/planner-repair.jsonl");
+    expect(calls[0]!.systemPrompt).toBe("review");
+    expect(calls[0]!.prompt).toContain("Parse error");
+    expect(calls[0]!.prompt).toContain('no json here: {"approved": \\false}');
+  });
+
+  test("runs the repair turn when the first output parses but fails schema validation", async () => {
+    const calls: AgentRunOptions[] = [];
+    const adapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        calls.push(opts);
+        return {
+          rawOutput: '{"approved": true, "issues": []}',
+          exitCode: 0,
+          timedOut: false,
+        };
+      },
+    };
+
+    const result = await parseOrRepairStructuredOutput(
+      '{"approved": "not-a-boolean"}',
+      ReviewerOutputSchema,
+      makeRepairOptions(adapter),
+    );
+
+    expect(result).toEqual({ approved: true, issues: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.prompt).toContain("schema validation");
+  });
+
+  test("preserves the original parse error when the repair turn exits non-zero or times out", async () => {
+    const failing: AgentAdapter = {
+      name: "mock",
+      async run(): Promise<AgentRunResult> {
+        return { rawOutput: "boom", exitCode: 1, timedOut: false };
+      },
+    };
+    const exitErr = await parseOrRepairStructuredOutput(
+      '{"approved": \\false, "issues": []}',
+      ReviewerOutputSchema,
+      makeRepairOptions(failing),
+    ).catch((err: unknown) => err);
+    expect(exitErr).toBeInstanceOf(StructuredOutputError);
+    expect((exitErr as Error).message).toMatch(/^Failed to parse valid JSON from agent output/);
+    expect((exitErr as Error).message).toContain("exited with code 1");
+
+    const timingOut: AgentAdapter = {
+      name: "mock",
+      async run(): Promise<AgentRunResult> {
+        return { rawOutput: "", exitCode: 0, timedOut: true };
+      },
+    };
+    const timeoutErr = await parseOrRepairStructuredOutput(
+      '{"approved": \\false, "issues": []}',
+      ReviewerOutputSchema,
+      makeRepairOptions(timingOut),
+    ).catch((err: unknown) => err);
+    expect(timeoutErr).toBeInstanceOf(StructuredOutputError);
+    expect((timeoutErr as Error).message).toMatch(/^Failed to parse valid JSON from agent output/);
+    expect((timeoutErr as Error).message).toContain("timed out");
+  });
+
+  test("propagates abort errors thrown by the repair turn", async () => {
+    const controller = new AbortController();
+    const abortErr = new Error("Planner aborted");
+    abortErr.name = "AbortError";
+    const adapter: AgentAdapter = {
+      name: "mock",
+      async run(): Promise<AgentRunResult> {
+        controller.abort();
+        throw abortErr;
+      },
+    };
+
+    await expect(
+      parseOrRepairStructuredOutput(
+        '{"approved": \\false, "issues": []}',
+        ReviewerOutputSchema,
+        makeRepairOptions(adapter, { signal: controller.signal }),
+      ),
+    ).rejects.toBe(abortErr);
+  });
+
+  test("surfaces the original error when the repaired output also fails to parse", async () => {
+    const adapter: AgentAdapter = {
+      name: "mock",
+      async run(): Promise<AgentRunResult> {
+        return { rawOutput: "still not json", exitCode: 0, timedOut: false };
+      },
+    };
+
+    const err = await parseOrRepairStructuredOutput(
+      '{"approved": \\false, "issues": []}',
+      ReviewerOutputSchema,
+      makeRepairOptions(adapter),
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(StructuredOutputError);
+    expect((err as Error).message).toMatch(/^Failed to parse valid JSON from agent output/);
+    expect((err as Error).message).toContain("Repair turn output also failed");
   });
 });
 
@@ -1106,6 +1316,73 @@ describe("per-role thinking level pass-through", () => {
     const omitted = await runPlannerWith("");
     expect(omitted).toHaveLength(1);
     expect(omitted[0]?.thinking).toBeUndefined();
+  });
+
+  test("runPlanner succeeds via the 1-turn repair retry when the planner emits unparseable output on the first call", async () => {
+    const plannerOutput = {
+      run_id: "20261227-120000-test",
+      base_branch: "main",
+      feature_branch: "feat/20261227-120000-test",
+      tasks: [
+        {
+          id: "t1",
+          title: "Add greeting",
+          depends_on: [],
+          files: ["greet.txt"],
+          instructions: "Write greeting",
+          acceptance_criteria: ["greet.txt exists"],
+        },
+      ],
+    };
+
+    const { base, repoRoot, runDir } = await initTempRepo();
+    const globalConfigPath = join(base, "global-config.yaml");
+    writeFileSync(globalConfigPath, ["defaults:", "  harness: mock", ""].join("\n"), "utf-8");
+
+    const calls: AgentRunOptions[] = [];
+    const mockAdapter: AgentAdapter = {
+      name: "mock",
+      async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+        calls.push(opts);
+        // First call: unparseable prose. Repair call: valid planner JSON.
+        return {
+          rawOutput:
+            calls.length === 1
+              ? "Sorry, here is my plan... no JSON though."
+              : JSON.stringify(plannerOutput),
+          exitCode: 0,
+          timedOut: false,
+        };
+      },
+    };
+
+    const tasksFile = await runPlanner({
+      runDir,
+      runId: "20261227-120000-test",
+      spec: "# Spec\nAdd greeting.\n",
+      repos: {
+        default: {
+          path: repoRoot,
+          base_branch: "main",
+          feature_branch: "feat/20261227-120000-test",
+        },
+      },
+      isSingleRepo: true,
+      globalConfigPath,
+      gatesConfigPath: join(base, "missing-gates.yaml"),
+      adapters: new AdapterRegistry([mockAdapter]),
+      log: () => {},
+      warn: () => {},
+    });
+
+    expect(tasksFile.tasks).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    // The repair turn uses a separate log so planner.jsonl is preserved.
+    expect(calls[0]!.logPath).toBe(join(runDir, "logs", "planner.jsonl"));
+    expect(calls[1]!.logPath).toBe(join(runDir, "logs", "planner-repair.jsonl"));
+    expect(calls[1]!.tools).toEqual([]);
+    expect(calls[1]!.maxTurns).toBe(1);
+    expect(calls[1]!.prompt).toContain("Parse error: No JSON content found in agent output");
   });
 });
 
@@ -3462,5 +3739,56 @@ describe("runOrchestrator review loop", () => {
     await runOrchestrator({ repoRoot, runDir, config, adapters });
 
     expect(reviewerRuns.map((run) => run.maxTurns)).toEqual([3]);
+  });
+
+  test("reviewer output repair retry recovers invalid JSON via a 1-turn no-tool repair turn", async () => {
+    const { repoRoot, worktreeRoot, runDir } = await initTempRepo();
+    writeRunFiles(runDir, makeReviewTasksFile(repoRoot));
+
+    const reviewerRuns: AgentRunOptions[] = [];
+    const adapters = new AdapterRegistry([
+      {
+        name: "mock",
+        async run(opts: AgentRunOptions): Promise<AgentRunResult> {
+          const filename = opts.logPath.split("/").pop() ?? "";
+          if (filename.includes(".builder.")) {
+            writeFileSync(join(opts.cwd, "module.ts"), "export const ok = true;\n", "utf-8");
+            return { rawOutput: "done", exitCode: 0, timedOut: false };
+          }
+          if (filename.includes(".reviewer.")) {
+            reviewerRuns.push(opts);
+            if (filename.endsWith(".repair.jsonl")) {
+              // The 1-turn repair call returns valid review JSON.
+              return {
+                rawOutput: '{"approved": true, "issues": []}',
+                exitCode: 0,
+                timedOut: false,
+              };
+            }
+            // Initial review: unrecoverably malformed JSON.
+            return {
+              rawOutput: '```json\n{"approved": \\true, "issues": []}\n```',
+              exitCode: 0,
+              timedOut: false,
+            };
+          }
+          throw new Error(`Unexpected logPath ${opts.logPath}`);
+        },
+      },
+    ]);
+
+    const config = makeTestConfig(worktreeRoot);
+    const { state } = await runOrchestrator({ repoRoot, runDir, config, adapters });
+
+    expect(state.tasks.t1?.status).toBe("merged");
+    expect(reviewerRuns).toHaveLength(2);
+    expect(reviewerRuns[0]!.logPath).toBe(join(runDir, "logs", "t1.reviewer.1.jsonl"));
+    // The repair turn logs separately so the original reviewer JSONL is preserved.
+    expect(reviewerRuns[1]!.logPath).toBe(join(runDir, "logs", "t1.reviewer.1.repair.jsonl"));
+    expect(reviewerRuns[1]!.tools).toEqual([]);
+    expect(reviewerRuns[1]!.mcpTools).toEqual([]);
+    expect(reviewerRuns[1]!.maxTurns).toBe(1);
+    expect(reviewerRuns[1]!.prompt).toContain("Failed to parse valid JSON from agent output");
+    expect(reviewerRuns[1]!.prompt).toContain('{"approved": \\true, "issues": []}');
   });
 });
