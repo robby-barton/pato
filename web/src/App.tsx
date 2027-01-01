@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
+import { DiscussionsWorkspace } from "@/components/DiscussionsWorkspace";
 import { MissionControl } from "@/components/MissionControl";
 import { RunControlRoom } from "@/components/RunControlRoom";
 import { useHashRoute } from "@/lib/router";
@@ -24,6 +25,12 @@ export function App() {
               runId={route.runId}
               refreshKey={refreshKey}
               onRefresh={refresh}
+              subscribe={subscribe}
+            />
+          ) : route.view === "discussions" ? (
+            <DiscussionsWorkspace
+              discussionId={route.discussionId}
+              refreshKey={refreshKey}
               subscribe={subscribe}
             />
           ) : (
