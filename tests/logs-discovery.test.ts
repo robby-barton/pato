@@ -11,22 +11,25 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  allocateE2eLogAttempt,
   detectLogFormat,
   discoverRunLogs,
   FILTERABLE_LOG_ROLES,
   type FilterableLogRole,
   filterRunLogs,
+  formatE2eLogFilename,
   formatFileSize,
   formatLogHeader,
   formatLogListTable,
   formatLogPaths,
+  getE2eRepoKey,
   type LogFileEntry,
   type ParsedLogFilename,
   parseLogFilename,
   parseLogRole,
   selectFollowLogs,
 } from "../src/engine/logs-discovery.ts";
-import type { StateFile, TaskState, TaskStatus } from "../src/schemas.ts";
+import type { E2eGatesState, StateFile, TaskState, TaskStatus } from "../src/schemas.ts";
 
 const tempDirs: string[] = [];
 
@@ -832,6 +835,223 @@ describe("selectFollowLogs", () => {
     test("returns [] when there are no logs and the run is completed", () => {
       expect(selectFollowLogs([], makeState("completed"))).toEqual([]);
     });
+  });
+});
+
+// ============================================================================
+// E2E logs
+// ============================================================================
+
+describe("E2E log naming", () => {
+  test("getE2eRepoKey is deterministic and distinct for similar aliases", () => {
+    const keys = ["api/v2", "api-v2", "api_v2"].map(getE2eRepoKey);
+    expect(new Set(keys).size).toBe(3);
+    for (const key of keys) {
+      expect(key).toMatch(/^[0-9a-f]{12}$/);
+    }
+    expect(getE2eRepoKey("api/v2")).toBe(keys[0] ?? "");
+  });
+
+  test("formatE2eLogFilename names agent, repair, and gate logs", () => {
+    expect(formatE2eLogFilename("abc123", "builder", 1)).toBe("e2e.abc123.builder.a1.jsonl");
+    expect(formatE2eLogFilename("abc123", "reviewer", 2, { repair: true })).toBe(
+      "e2e.abc123.reviewer.a2.repair.jsonl",
+    );
+    expect(formatE2eLogFilename("abc123", "investigator", 4)).toBe(
+      "e2e.abc123.investigator.a4.jsonl",
+    );
+    expect(formatE2eLogFilename("abc123", "gate", 3, { repair: true })).toBe(
+      "e2e.abc123.gate.a3.log",
+    );
+  });
+
+  test.each<[string, ParsedLogFilename["role"], number, ParsedLogFilename["format"]]>([
+    ["e2e.0a1b2c3d4e5f.builder.a1.jsonl", "builder", 1, "jsonl"],
+    ["e2e.0a1b2c3d4e5f.reviewer.a2.repair.jsonl", "reviewer", 2, "jsonl"],
+    ["e2e.0a1b2c3d4e5f.investigator.a5.jsonl", "investigator", 5, "jsonl"],
+    ["e2e.0a1b2c3d4e5f.gate.a3.log", "gate", 3, "text"],
+  ])("parses %s as E2E-scoped without a taskId", (filename, role, attempt, format) => {
+    const parsed = parseLogFilename(filename);
+    expect(parsed).toEqual({ role, attempt, format, scope: "e2e", repoKey: "0a1b2c3d4e5f" });
+    expect(parsed?.taskId).toBeUndefined();
+  });
+
+  test.each(["e2e.abc.builder.a0.jsonl", "e2e.abc.gate.a1.jsonl", "e2e.abc.builder.a1.log"])(
+    "does not treat %s as an E2E log",
+    (filename) => {
+      expect(parseLogFilename(filename)?.role).toBe("other");
+      expect(parseLogFilename(filename)?.scope).toBeUndefined();
+    },
+  );
+
+  test("logs of a task literally named e2e keep their taskId and no scope", () => {
+    expect(parseLogFilename("e2e.builder.1.jsonl")).toEqual({
+      role: "builder",
+      taskId: "e2e",
+      attempt: 1,
+      format: "jsonl",
+    });
+    expect(parseLogFilename("e2e.gate.jsonl")).toEqual({
+      role: "gate",
+      taskId: "e2e",
+      format: "jsonl",
+    });
+    for (const alias of ["e2e-gates.log", "e2e_gates.log", "e2e.gate.log"]) {
+      expect(parseLogFilename(alias)).toEqual({ role: "gate", format: "text" });
+    }
+  });
+
+  test("allocateE2eLogAttempt starts at 1 and increments per repo and role", () => {
+    const runDir = createRunDir();
+    expect(allocateE2eLogAttempt(join(runDir, "logs"), "aaa", "builder")).toBe(1);
+
+    const logsDir = writeLogs(runDir, {
+      "e2e.aaa.builder.a1.jsonl": {},
+      "e2e.aaa.builder.a4.jsonl": {},
+      "e2e.aaa.reviewer.a2.repair.jsonl": {},
+      "e2e.aaa.gate.a6.log": {},
+      "e2e.bbb.builder.a9.jsonl": {},
+      "e2e.builder.12.jsonl": {},
+    });
+    expect(allocateE2eLogAttempt(logsDir, "aaa", "builder")).toBe(5);
+    expect(allocateE2eLogAttempt(logsDir, "aaa", "reviewer")).toBe(3);
+    expect(allocateE2eLogAttempt(logsDir, "aaa", "gate")).toBe(7);
+    expect(allocateE2eLogAttempt(logsDir, "aaa", "investigator")).toBe(1);
+    expect(allocateE2eLogAttempt(logsDir, "bbb", "builder")).toBe(10);
+
+    const next = formatE2eLogFilename("aaa", "builder", 5);
+    writeFileSync(join(logsDir, next), "retry\n");
+    expect(allocateE2eLogAttempt(logsDir, "aaa", "builder")).toBe(6);
+  });
+
+  test("discovery groups E2E logs after task logs, ordered by repo, attempt, and stage", () => {
+    const runDir = createRunDir();
+    writeLogs(runDir, {
+      "daemon.log": { mtime: 1 },
+      "e2e.bbb.gate.a1.log": { mtime: 2 },
+      "e2e.aaa.reviewer.a1.jsonl": { mtime: 3 },
+      "e2e.aaa.builder.a2.jsonl": { mtime: 4 },
+      "e2e.aaa.investigator.a1.jsonl": { mtime: 5 },
+      "e2e.aaa.builder.a1.jsonl": { mtime: 6 },
+      "e2e.aaa.gate.a1.log": { mtime: 7 },
+      "gate.log": { mtime: 8 },
+      "e2e.builder.1.jsonl": { mtime: 9 },
+      "planner.jsonl": { mtime: 10 },
+      "zzz.log": { mtime: 11 },
+    });
+    const entries = discoverRunLogs(runDir);
+    expect(names(entries)).toEqual([
+      "planner.jsonl",
+      "e2e.builder.1.jsonl",
+      "gate.log",
+      "e2e.aaa.gate.a1.log",
+      "e2e.aaa.builder.a1.jsonl",
+      "e2e.aaa.investigator.a1.jsonl",
+      "e2e.aaa.reviewer.a1.jsonl",
+      "e2e.aaa.builder.a2.jsonl",
+      "e2e.bbb.gate.a1.log",
+      "daemon.log",
+      "zzz.log",
+    ]);
+    const e2eEntry = entries.find((entry) => entry.filename === "e2e.bbb.gate.a1.log");
+    expect(e2eEntry).toMatchObject({ scope: "e2e", repoKey: "bbb", role: "gate", attempt: 1 });
+    expect(e2eEntry && "taskId" in e2eEntry).toBe(false);
+    const taskEntry = entries.find((entry) => entry.filename === "e2e.builder.1.jsonl");
+    expect(taskEntry && ("scope" in taskEntry || "repoKey" in taskEntry)).toBe(false);
+  });
+});
+
+describe("selectFollowLogs for E2E gates", () => {
+  const api = getE2eRepoKey("api");
+  const web = getE2eRepoKey("web");
+
+  function select(
+    files: Record<string, number>,
+    status: StateFile["status"],
+    stage: StateFile["stage"],
+    e2eGates: E2eGatesState,
+  ): string[] {
+    const runDir = createRunDir();
+    writeLogs(
+      runDir,
+      Object.fromEntries(Object.entries(files).map(([name, mtime]) => [name, { mtime }])),
+    );
+    const state = { ...makeState(status, { t1: "merged" }), stage, e2e_gates: e2eGates };
+    return names(selectFollowLogs(discoverRunLogs(runDir), state));
+  }
+
+  const singleRepoFiles = {
+    "e2e.aaa.gate.a1.log": 100,
+    "e2e.aaa.builder.a1.jsonl": 200,
+    "t1.builder.1.jsonl": 800,
+    "daemon.log": 900,
+  };
+
+  test("running E2E stage prefers last_log over newer logs", () => {
+    const selected = select(singleRepoFiles, "running", "e2e_gates", {
+      status: "running",
+      results: [],
+      last_log: "e2e.aaa.gate.a1.log",
+    });
+    expect(selected).toEqual(["e2e.aaa.gate.a1.log"]);
+  });
+
+  test("single-repo failure selects last_log, else the latest E2E log", () => {
+    const failed: E2eGatesState = { status: "failed", results: [] };
+    expect(
+      select(singleRepoFiles, "partial_failure", "done", {
+        ...failed,
+        last_log: "e2e.aaa.gate.a1.log",
+      }),
+    ).toEqual(["e2e.aaa.gate.a1.log"]);
+    expect(
+      select(singleRepoFiles, "partial_failure", "done", { ...failed, last_log: "gone.log" }),
+    ).toEqual(["e2e.aaa.builder.a1.jsonl"]);
+  });
+
+  test("falls back to a run-level gate log, then daemon.log", () => {
+    const failed: E2eGatesState = { status: "failed", results: [] };
+    expect(
+      select({ "e2e-gates.log": 100, "daemon.log": 900 }, "partial_failure", "done", failed),
+    ).toEqual(["e2e-gates.log"]);
+    expect(
+      select({ "e2e.gate.jsonl": 900, "daemon.log": 100 }, "partial_failure", "done", failed),
+    ).toEqual(["daemon.log"]);
+  });
+
+  const multiRepoFiles = {
+    [`e2e.${api}.gate.a1.log`]: 100,
+    [`e2e.${api}.builder.a1.jsonl`]: 200,
+    [`e2e.${web}.gate.a1.log`]: 300,
+    [`e2e.${web}.reviewer.a1.jsonl`]: 400,
+    "daemon.log": 900,
+  };
+
+  test("multi-repo failure selects each failed repo's last_log or newest own log", () => {
+    const selected = select(multiRepoFiles, "partial_failure", "done", {
+      status: "failed",
+      results: [],
+      repos: {
+        api: { status: "failed", results: [], last_log: `e2e.${api}.gate.a1.log` },
+        web: { status: "failed", results: [] },
+        docs: { status: "passed", results: [] },
+      },
+    });
+    expect(selected.sort()).toEqual(
+      [`e2e.${api}.gate.a1.log`, `e2e.${web}.reviewer.a1.jsonl`].sort(),
+    );
+  });
+
+  test("multi-repo run follows the running repo rather than an earlier failed one", () => {
+    const selected = select(multiRepoFiles, "running", "e2e_gates", {
+      status: "running",
+      results: [],
+      repos: {
+        api: { status: "running", results: [], last_log: `e2e.${api}.builder.a1.jsonl` },
+        web: { status: "failed", results: [], last_log: `e2e.${web}.gate.a1.log` },
+      },
+    });
+    expect(selected).toEqual([`e2e.${api}.builder.a1.jsonl`]);
   });
 });
 
