@@ -1,8 +1,9 @@
-import { ArrowLeft, ChevronRight } from "lucide-react";
+import { ArrowLeft, ChevronRight, MessagesSquare } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
 import { PrLinkBadge } from "@/components/PrBadge";
 import { RunActionBar } from "@/components/RunActionBar";
 import { RunDiffView } from "@/components/RunDiffView";
+import { RunDiscussTab } from "@/components/RunDiscussTab";
 import { StatusBadge } from "@/components/StatusBadge";
 import { TaskCard } from "@/components/TaskCard";
 import { TaskInspectorDrawer } from "@/components/TaskInspectorDrawer";
@@ -19,6 +20,7 @@ import {
 } from "@/lib/actions-utils";
 import { fetchE2eLog, fetchRunDetail, fetchRunLogs, fetchRunPrChecks } from "@/lib/api";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
+import { discussionsRouteHash } from "@/lib/router";
 import type {
   E2eGatesState,
   RepoE2eGatesState,
@@ -117,6 +119,14 @@ export function RunHeader({ detail, logs, onRefresh, prChecks, prChecksLoading }
             {formatStatusLabel(state.stage)}
           </Badge>
           {pr && <PrLinkBadge pr={pr} />}
+          {state.discussion_id && (
+            <Badge variant="outline" asChild>
+              <a href={discussionsRouteHash(state.discussion_id)}>
+                <MessagesSquare />
+                Discussion
+              </a>
+            </Badge>
+          )}
           {mergePr && badgeLabel && badgeTone && (
             <Badge
               variant="outline"
@@ -482,12 +492,16 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
             <TabsList aria-label="Run view">
               <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
               <TabsTrigger value="diff">Diff</TabsTrigger>
+              <TabsTrigger value="discuss">Discuss</TabsTrigger>
             </TabsList>
             <TabsContent value="pipeline">
               <Pipeline detail={data.detail} logs={data.logs} subscribe={subscribe} />
             </TabsContent>
             <TabsContent value="diff">
               <RunDiffView runId={runId} refreshKey={refreshKey} />
+            </TabsContent>
+            <TabsContent value="discuss">
+              <RunDiscussTab detail={data.detail} subscribe={subscribe} />
             </TabsContent>
           </Tabs>
         </>
