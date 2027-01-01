@@ -429,6 +429,7 @@ describe("static assets", () => {
     const index = await get(handle, "/");
     expect(index).toMatchObject({ status: 200, text: "<h1>built</h1>" });
     expect(index.headers.get("content-type")).toContain("text/html");
+    expect(index.headers.get("cache-control")).toBe("no-cache");
     const script = await get(handle, "/assets/app%20name.js");
     expect(script).toMatchObject({ status: 200, text: "console.log(1);" });
     expect(script.headers.get("content-type")).toContain("javascript");
@@ -524,8 +525,8 @@ describe("embedded assets", () => {
 
     const immutable = "public, max-age=31536000, immutable";
     for (const [path, filename, type, cache] of [
-      ["/", "index-1.html", "text/html", null],
-      ["/runs/123", "index-1.html", "text/html", null],
+      ["/", "index-1.html", "text/html", "no-cache"],
+      ["/runs/123", "index-1.html", "text/html", "no-cache"],
       ["/sw.js", "sw-2.js", "application/javascript; charset=utf-8", "no-cache"],
       [
         "/manifest.webmanifest",

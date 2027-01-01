@@ -121,6 +121,7 @@ const PUSH_ACTIONS: Record<
 };
 
 const STATIC_HEADERS = new Map<string, Record<string, string>>([
+  ["index.html", { "Cache-Control": "no-cache" }],
   [
     "sw.js",
     { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache" },

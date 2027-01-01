@@ -59,6 +59,7 @@ describe("index.html", () => {
     ]) {
       expect(head).toContain(tag);
     }
+    expect(head).toMatch(/<meta\s+name="viewport"\s+content="[^"]*maximum-scale=1\.0[^"]*"/);
   });
 });
 
