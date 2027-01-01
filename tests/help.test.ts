@@ -16,7 +16,7 @@ const COMMANDS_BY_GROUP = {
   "Planning & Execution": ["plan", "replan", "approve", "resume", "retry"],
   Inspection: ["status", "list", "show", "logs", "ui"],
   Integration: ["merge", "sync", "pr"],
-  Maintenance: ["abort", "prune", "version"],
+  Maintenance: ["abort", "prune", "upgrade", "version"],
 };
 
 const E2E_AUTO_HEAL_FLAGS = ["--e2e-auto-heal", "--no-e2e-auto-heal"];
@@ -78,6 +78,7 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
     "-f, --force",
     "--json",
   ],
+  upgrade: ["--stable", "--unstable", "--version", "--check", "--force"],
   version: ["--json"],
 };
 
