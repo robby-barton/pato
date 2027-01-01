@@ -1,5 +1,6 @@
 import { RefreshCw } from "lucide-react";
 import { type MouseEvent, useEffect, useState } from "react";
+import { PushNotificationsControl } from "@/components/PushNotificationsControl";
 import { Button } from "@/components/ui/button";
 import { fetchHealth } from "@/lib/api";
 import type { Route } from "@/lib/router";
@@ -108,6 +109,7 @@ export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHea
           <RefreshCw />
           <span className="sr-only sm:not-sr-only">Refresh</span>
         </Button>
+        <PushNotificationsControl />
       </div>
     </header>
   );
