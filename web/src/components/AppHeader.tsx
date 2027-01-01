@@ -3,7 +3,7 @@ import { type MouseEvent, useEffect, useState } from "react";
 import { PushNotificationsControl } from "@/components/PushNotificationsControl";
 import { Button } from "@/components/ui/button";
 import { fetchHealth } from "@/lib/api";
-import type { Route } from "@/lib/router";
+import { discussionsRouteHash, type Route } from "@/lib/router";
 import type { EventStreamStatus } from "@/lib/types";
 
 const HEALTH = {
@@ -59,6 +59,22 @@ export function AppHeaderBrand({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
+function NavLink({ href, label, active }: { href: string; label: string; active: boolean }) {
+  return (
+    <a
+      href={href}
+      aria-current={active ? "page" : undefined}
+      className={`rounded-full px-1 py-1 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 ${
+        active
+          ? "bg-accent text-foreground"
+          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+      }`}
+    >
+      {label}
+    </a>
+  );
+}
+
 interface AppHeaderProps {
   route: Route;
   refreshKey: number;
@@ -84,8 +100,16 @@ export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHea
   return (
     // Side insets sit on `header` so that they add to, not replace, the bar's spacing.
     <header className="safe-pt safe-px sticky top-0 z-30 border-b bg-card/95 backdrop-blur-xs">
-      <div className="mx-auto flex min-h-12 w-full max-w-[1600px] flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-1.5 sm:px-4 lg:px-6">
+      <div className="mx-auto flex min-h-12 w-full max-w-[1600px] flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-1.5 sm:gap-x-3 sm:px-4 lg:px-6">
         <AppHeaderBrand />
+        <nav aria-label="Primary" className="flex shrink-0 items-center gap-0.5 text-xs">
+          <NavLink href="#/" label="Runs" active={route.view !== "discussions"} />
+          <NavLink
+            href={discussionsRouteHash()}
+            label="Discussions"
+            active={route.view === "discussions"}
+          />
+        </nav>
         {route.view === "run" && (
           // Its own row below `md`; `md:w-0` lets a long run ID truncate instead of wrapping the bar.
           <nav

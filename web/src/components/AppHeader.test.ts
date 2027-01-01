@@ -66,6 +66,31 @@ describe("AppHeader brand markup", () => {
   });
 });
 
+describe("AppHeader primary navigation", () => {
+  function primaryLinks(hash: string) {
+    const nav = /<nav aria-label="Primary"[^>]*>([\s\S]*?)<\/nav>/.exec(renderHeader(hash))?.[1];
+    return [...(nav ?? "").matchAll(/<a ([^>]*)>([^<]*)<\/a>/g)].map(([, attributes, label]) => ({
+      label,
+      href: /href="([^"]*)"/.exec(attributes ?? "")?.[1],
+      current: /aria-current="([^"]*)"/.exec(attributes ?? "")?.[1] ?? null,
+    }));
+  }
+
+  test.each([
+    ["#/", "Runs"],
+    ["#/runs/123", "Runs"],
+    ["#/discussions", "Discussions"],
+    ["#/discussions/abc", "Discussions"],
+  ])("on %s marks only %s as the current page", (hash, active) => {
+    expect(primaryLinks(hash)).toEqual(
+      [
+        { label: "Runs", href: "#/" },
+        { label: "Discussions", href: "#/discussions" },
+      ].map((link) => ({ ...link, current: link.label === active ? "page" : null })),
+    );
+  });
+});
+
 describe("AppHeader responsive markup", () => {
   function classesOf(html: string, pattern: RegExp): string[] {
     return pattern.exec(html)?.[1]?.split(" ") ?? [];
