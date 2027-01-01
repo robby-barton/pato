@@ -1116,23 +1116,23 @@ function parsePrChecksTabOutput(stdout: string): PrRequiredCheck[] | null {
 }
 
 /**
- * Reads and evaluates a PR's required checks; a string result describes why they could not be
- * verified. `gh pr checks` exits non-zero for failed or pending checks, so readable output is
+ * Reads the required checks `gh pr checks` reports for a PR; a string result describes why they
+ * could not be verified. `gh pr checks` exits non-zero for failed or pending checks, so readable output is
  * trusted whatever the exit code. Older `gh` releases lack `--json`, so their tab-separated
  * output is read instead.
  */
-async function fetchRequiredPrChecks(
+async function fetchReportedPrChecks(
   runner: PrCommandRunner,
   selector: string,
   slug: string,
   cwd: string,
-): Promise<PrRequiredChecksEvaluation | string> {
+): Promise<PrRequiredCheck[] | string> {
   const args = ["pr", "checks", selector, "--repo", slug, "--required"];
   const res = await runner.runGh([...args, "--json", "name,state,bucket"], cwd);
   try {
     const parsed: unknown = JSON.parse(res.stdout);
     if (Array.isArray(parsed)) {
-      return evaluateRequiredPrChecks(parsed as PrRequiredCheck[]);
+      return parsed as PrRequiredCheck[];
     }
   } catch {
     // Not JSON: handled below.
@@ -1142,7 +1142,7 @@ async function fetchRequiredPrChecks(
   }
   const output = `${res.stderr}\n${res.stdout}`;
   if (NO_CHECKS_REPORTED.test(output)) {
-    return evaluateRequiredPrChecks([]);
+    return [];
   }
   if (!/unknown flag:\s*--json/i.test(output)) {
     return describeFailure(res);
@@ -1151,15 +1151,78 @@ async function fetchRequiredPrChecks(
   const fallback = await runner.runGh(args, cwd);
   const checks = parsePrChecksTabOutput(fallback.stdout);
   if (checks !== null) {
-    return evaluateRequiredPrChecks(checks);
+    return checks;
   }
   if (NO_CHECKS_REPORTED.test(`${fallback.stderr}\n${fallback.stdout}`)) {
-    return evaluateRequiredPrChecks([]);
+    return [];
   }
   if (fallback.exitCode === 0) {
     return `unexpected output: ${redactCredentials(fallback.stdout.trim()) || "(empty)"}`;
   }
   return describeFailure(fallback);
+}
+
+/**
+ * The status check contexts the repository rulesets of `baseRefName` require. Returns an empty
+ * list when they cannot be read (for example, a GitHub Enterprise release without rulesets).
+ */
+async function fetchRulesetRequiredCheckContexts(
+  runner: PrCommandRunner,
+  slug: string,
+  baseRefName: string,
+  cwd: string,
+): Promise<string[]> {
+  const host = ghHostOfSlug(slug);
+  const ownerRepo = slug.slice(host.length + 1);
+  const endpoint = `repos/${ownerRepo}/rules/branches/${encodeURIComponent(baseRefName)}`;
+  const res = await runner.runGh(["api", "--hostname", host, endpoint], cwd);
+  if (res.exitCode !== 0) {
+    return [];
+  }
+  const contexts = new Set<string>();
+  try {
+    for (const rule of JSON.parse(res.stdout)) {
+      if (rule.type !== "required_status_checks") {
+        continue;
+      }
+      for (const { context } of rule.parameters.required_status_checks) {
+        if (typeof context === "string" && context !== "") {
+          contexts.add(context);
+        }
+      }
+    }
+  } catch {
+    // Not JSON, or not the documented shape.
+    return [];
+  }
+  return [...contexts];
+}
+
+/**
+ * Reads and evaluates a PR's required checks; a string result describes why they could not be
+ * verified. A check required by a ruleset is not reported until its run is created, so each one
+ * missing from `gh pr checks` counts as pending.
+ */
+async function fetchRequiredPrChecks(
+  runner: PrCommandRunner,
+  selector: string,
+  slug: string,
+  baseRefName: string | null,
+  cwd: string,
+): Promise<PrRequiredChecksEvaluation | string> {
+  const reported = await fetchReportedPrChecks(runner, selector, slug, cwd);
+  if (typeof reported === "string") {
+    return reported;
+  }
+  const required =
+    baseRefName === null
+      ? []
+      : await fetchRulesetRequiredCheckContexts(runner, slug, baseRefName, cwd);
+  const reportedNames = new Set(reported.map((check) => check.name));
+  const missing = required
+    .filter((name) => !reportedNames.has(name))
+    .map((name): PrRequiredCheck => ({ name, state: "EXPECTED", bucket: "pending" }));
+  return evaluateRequiredPrChecks([...reported, ...missing]);
 }
 
 // ============================================================================
@@ -1225,6 +1288,8 @@ interface PrView {
   url: string;
   state: string;
   mergeCommit: string | null;
+  /** The branch the PR merges into; null when `gh` does not report it. */
+  baseRefName: string | null;
 }
 
 /** Reads a PR by number or branch name; a string result describes why none could be read. */
@@ -1234,15 +1299,22 @@ async function viewPr(
   slug: string,
   cwd: string,
 ): Promise<PrView | string> {
-  const args = ["pr", "view", selector, "--repo", slug, "--json", "number,url,state,mergeCommit"];
+  const fields = "number,url,state,mergeCommit,baseRefName";
+  const args = ["pr", "view", selector, "--repo", slug, "--json", fields];
   const res = await runner.runGh(args, cwd);
   if (res.exitCode !== 0) {
     return describeFailure(res);
   }
   try {
-    const { number, url, state, mergeCommit } = JSON.parse(res.stdout);
+    const { number, url, state, mergeCommit, baseRefName } = JSON.parse(res.stdout);
     if (typeof number === "number" && typeof url === "string" && typeof state === "string") {
-      return { number, url, state, mergeCommit: mergeCommit?.oid ?? null };
+      return {
+        number,
+        url,
+        state,
+        mergeCommit: mergeCommit?.oid ?? null,
+        baseRefName: typeof baseRefName === "string" && baseRefName !== "" ? baseRefName : null,
+      };
     }
   } catch {
     // Reported below with the other unusable responses.
@@ -1353,7 +1425,13 @@ export async function executePrMerge(
       throw reject(`pull request ${view.url} is closed without being merged`);
     }
     if (view.state !== "MERGED") {
-      const checks = await fetchRequiredPrChecks(runner, String(view.number), slug, repo.path);
+      const checks = await fetchRequiredPrChecks(
+        runner,
+        String(view.number),
+        slug,
+        view.baseRefName,
+        repo.path,
+      );
       if (typeof checks === "string") {
         throw reject(`could not verify required checks of ${view.url} (gh pr checks: ${checks})`);
       }
@@ -1559,7 +1637,13 @@ async function checkRepoPr(
     return { ...found, status: "closed", reason };
   }
   const { runner } = context;
-  const checks = await fetchRequiredPrChecks(runner, String(view.number), slug, target.repo.path);
+  const checks = await fetchRequiredPrChecks(
+    runner,
+    String(view.number),
+    slug,
+    view.baseRefName,
+    target.repo.path,
+  );
   if (typeof checks === "string") {
     const reason = `could not verify required checks of ${view.url} (gh pr checks: ${checks})`;
     return { ...found, reason };
