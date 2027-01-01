@@ -341,6 +341,7 @@ export const StateFileSchema = z.object({
   error: z.string().nullable().default(null),
   planning_error: z.string().nullable().optional(),
   plan_log: z.string().nullable().optional(),
+  discussion_id: z.string().min(1).optional(),
   e2e_gates: E2eGatesStateSchema.default(() => ({
     status: "pending" as const,
     results: [],
