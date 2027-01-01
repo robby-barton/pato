@@ -218,10 +218,22 @@ export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhi
 
 export interface PlanRunRequest {
   prompt: string;
-  repo?: string;
+  repo: string;
   base?: string;
   thinking?: ThinkingLevel;
   autoApprove?: boolean;
+}
+
+export interface DiscoveredRepo {
+  name: string;
+  path: string;
+  displayPath: string;
+  isRecent: boolean;
+  lastUsedAt?: string;
+}
+
+export interface ReposResponse {
+  repos: DiscoveredRepo[];
 }
 
 export interface UiConfigResponse {

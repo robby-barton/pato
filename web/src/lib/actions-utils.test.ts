@@ -14,6 +14,7 @@ import {
   resolveRunPr,
   THINKING_LEVELS,
   validatePlanPrompt,
+  validatePlanRepo,
 } from "./actions-utils.ts";
 import { ApiError } from "./api.ts";
 import type {
@@ -201,6 +202,13 @@ describe("actions-utils", () => {
     expect(validatePlanPrompt("  Add search  ")).toBeNull();
   });
 
+  test("validatePlanRepo rejects only blank repository paths", () => {
+    for (const blank of ["", "   ", "\n\t "]) {
+      expect(validatePlanRepo(blank)).toBe("Select or enter a repository path.");
+    }
+    expect(validatePlanRepo("  /work/app  ")).toBeNull();
+  });
+
   test("buildPlanRequest trims every string field", () => {
     expect(
       buildPlanRequest({
@@ -219,22 +227,24 @@ describe("actions-utils", () => {
 
   test("buildPlanRequest omits blank optional fields", () => {
     expect(
-      buildPlanRequest({ prompt: "Add search", repo: "  ", base: "", thinking: "" }),
-    ).toStrictEqual({ prompt: "Add search" });
+      buildPlanRequest({ prompt: " Add search ", repo: " /work/app ", base: "  ", thinking: "" }),
+    ).toStrictEqual({ prompt: "Add search", repo: "/work/app" });
     expect(
-      buildPlanRequest({ prompt: "Add search", repo: "", base: "develop", thinking: "off" }),
-    ).toStrictEqual({ prompt: "Add search", base: "develop", thinking: "off" });
+      buildPlanRequest({ prompt: "Add search", repo: "  ", base: "develop", thinking: "off" }),
+    ).toStrictEqual({ prompt: "Add search", repo: "", base: "develop", thinking: "off" });
   });
 
   test("buildPlanRequest omits an undefined autoApprove and keeps explicit values", () => {
-    const input = { prompt: "Add search", repo: "", base: "", thinking: "" } as const;
+    const input = { prompt: "Add search", repo: "/work/app", base: "", thinking: "" } as const;
 
     expect(buildPlanRequest({ ...input, autoApprove: undefined })).toStrictEqual({
       prompt: "Add search",
+      repo: "/work/app",
     });
     for (const autoApprove of [true, false]) {
       expect(buildPlanRequest({ ...input, autoApprove })).toStrictEqual({
         prompt: "Add search",
+        repo: "/work/app",
         autoApprove,
       });
     }

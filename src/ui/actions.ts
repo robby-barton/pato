@@ -76,7 +76,10 @@ export const SyncBodySchema = z
 export const PlanBodySchema = z
   .object({
     prompt: z.string().trim().min(1),
-    repo: z.string().trim().min(1).optional(),
+    repo: z
+      .string({ required_error: "Repository path is required" })
+      .trim()
+      .min(1, "Repository path is required"),
     base: z.string().trim().min(1).optional(),
     thinking: ThinkingLevelSchema.optional(),
     autoApprove: z.boolean().optional(),
@@ -551,7 +554,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
     async plan(rawBody: string): Promise<UiActionResponse> {
       const body = parsePlanBody(rawBody);
       const { gitRoot, baseBranch } = await resolvePlanRepo(
-        resolve(cwd, expandTilde(body.repo ?? ".")),
+        resolve(cwd, expandTilde(body.repo)),
         body.base,
       );
 

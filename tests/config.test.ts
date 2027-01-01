@@ -6,12 +6,14 @@ import {
   DEFAULT_DEFAULTS_CONFIG,
   DEFAULT_ENGINE_CONFIG,
   expandTilde,
+  getDefaultGlobalConfigPath,
   getDefaultRunsDir,
   getDefaultStateDir,
   loadConfig,
   loadWorkspaces,
   resolveAutoApprove,
   resolveGlobalAutoApprove,
+  resolveGlobalRepoRoots,
   resolveRepoConfig,
   resolveRunsDir,
   resolveStateDir,
@@ -1591,5 +1593,75 @@ describe("engine.auto_approve", () => {
 
     writeFileSync(globalConfigPath, "engine: [unclosed\n", "utf-8");
     expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(false);
+  });
+});
+
+describe("getDefaultGlobalConfigPath", () => {
+  test("uses XDG_CONFIG_HOME when set, expanding a leading tilde", () => {
+    expect(getDefaultGlobalConfigPath({ XDG_CONFIG_HOME: "/xdg/config" })).toBe(
+      "/xdg/config/pato/config.yaml",
+    );
+    expect(getDefaultGlobalConfigPath({ XDG_CONFIG_HOME: "~/cfg" })).toBe(
+      join(homedir(), "cfg", "pato", "config.yaml"),
+    );
+  });
+
+  test("falls back to ~/.config when XDG_CONFIG_HOME is unset or blank", () => {
+    const expected = join(homedir(), ".config", "pato", "config.yaml");
+    expect(getDefaultGlobalConfigPath({})).toBe(expected);
+    expect(getDefaultGlobalConfigPath({ XDG_CONFIG_HOME: "   " })).toBe(expected);
+  });
+});
+
+describe("resolveGlobalRepoRoots", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "pato-repo-roots-"));
+    mkdirSync(join(tempDir, "pato"));
+    globalConfigPath = join(tempDir, "pato", "config.yaml");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test("expands tildes, resolves relative entries, and drops blanks", () => {
+    writeFileSync(
+      globalConfigPath,
+      'repo_roots: ["~", " ~/src ", "  ", "../code", "/abs/repos"]\nengine: { max_concurrent_agents: nope }\n',
+    );
+    expect(resolveGlobalRepoRoots({ globalConfigPath, homeDir: "/home/duck" })).toEqual([
+      "/home/duck",
+      "/home/duck/src",
+      join(tempDir, "code"),
+      "/abs/repos",
+    ]);
+  });
+
+  test("locates the config via XDG_CONFIG_HOME", () => {
+    writeFileSync(globalConfigPath, "repo_roots: [/from/xdg]\n");
+    expect(resolveGlobalRepoRoots({ env: { XDG_CONFIG_HOME: tempDir } })).toEqual(["/from/xdg"]);
+  });
+
+  test("returns [] for a missing file", () => {
+    expect(resolveGlobalRepoRoots({ globalConfigPath })).toEqual([]);
+  });
+
+  test.each([
+    ["an empty file", ""],
+    ["no repo_roots", "engine: {}\n"],
+    ["a non-array repo_roots", "repo_roots: /src\n"],
+    ["non-string entries", "repo_roots: [1, 2]\n"],
+    ["malformed YAML", "repo_roots: [unclosed\n"],
+  ])("returns [] for %s", (_label, yaml) => {
+    writeFileSync(globalConfigPath, yaml);
+    expect(resolveGlobalRepoRoots({ globalConfigPath })).toEqual([]);
+  });
+
+  test("loadConfig accepts repo_roots", () => {
+    writeFileSync(globalConfigPath, "repo_roots: [~/src]\n");
+    expect(() => loadConfig({ globalConfigPath, repoRoot: tempDir, warn: () => {} })).not.toThrow();
   });
 });

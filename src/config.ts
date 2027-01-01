@@ -77,8 +77,14 @@ const DEFAULT_ROLE_INPUTS = {
   },
 } as const;
 
-export function getDefaultGlobalConfigPath(): string {
-  return join(homedir(), ".config", "pato", "config.yaml");
+/**
+ * Returns the default global config path:
+ * ${XDG_CONFIG_HOME:-~/.config}/pato/config.yaml (with `~` expanded).
+ */
+export function getDefaultGlobalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  const baseDir = xdgConfigHome ? expandTilde(xdgConfigHome) : join(homedir(), ".config");
+  return resolve(baseDir, "pato", "config.yaml");
 }
 
 export function getDefaultGatesConfigPath(repoRoot: string): string {
@@ -86,15 +92,15 @@ export function getDefaultGatesConfigPath(repoRoot: string): string {
 }
 
 /**
- * Expands a leading `~` or `~/...` to the current user's home directory.
+ * Expands a leading `~` or `~/...` to `home` (the current user's home directory by default).
  * Other paths are returned unchanged.
  */
-export function expandTilde(inputPath: string): string {
+export function expandTilde(inputPath: string, home: string = homedir()): string {
   if (inputPath === "~") {
-    return homedir();
+    return home;
   }
   if (inputPath.startsWith("~/")) {
-    return join(homedir(), inputPath.slice(2));
+    return join(home, inputPath.slice(2));
   }
   return inputPath;
 }
@@ -218,6 +224,38 @@ export function resolveGlobalAutoApprove(options: { globalConfigPath?: string } 
     return result.success && result.data.engine?.auto_approve === true;
   } catch {
     return false;
+  }
+}
+
+// Like RunsDirConfigSchema: validate only the repo_roots setting.
+const RepoRootsConfigSchema = z
+  .object({ repo_roots: z.array(z.string()).optional() })
+  .passthrough();
+
+export interface ResolveGlobalRepoRootsOptions {
+  globalConfigPath?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+}
+
+/**
+ * Returns repo_roots from the global config YAML as absolute paths (relative entries
+ * resolve against the config's directory), or [] when the file is missing,
+ * unreadable, or the setting is invalid.
+ */
+export function resolveGlobalRepoRoots(options: ResolveGlobalRepoRootsOptions = {}): string[] {
+  const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath(options.env);
+  try {
+    const result = RepoRootsConfigSchema.safeParse(readYamlFile(globalConfigPath));
+    if (!result.success) {
+      return [];
+    }
+    return (result.data.repo_roots ?? [])
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== "")
+      .map((entry) => resolve(dirname(globalConfigPath), expandTilde(entry, options.homeDir)));
+  } catch {
+    return [];
   }
 }
 

@@ -615,6 +615,25 @@ describe("plan", () => {
     expect(err.message).toContain(join(homedir(), "pato-missing-repo"));
   });
 
+  test.each([undefined, "  \n "])(
+    "rejects repo %p with 400 without reserving a run",
+    async (repo) => {
+      const runsRoot = tempDir();
+      const calls: string[] = [];
+
+      const err = await apiError(
+        dispatch(runsRoot, forbiddenHandlers(calls)).plan(
+          JSON.stringify({ prompt: "Add dark mode", repo }),
+        ),
+      );
+
+      expect(err.status).toBe(400);
+      expect(err.message).toContain("repo: Repository path is required");
+      expect(readdirSync(runsRoot)).toEqual([]);
+      expect(calls).toEqual([]);
+    },
+  );
+
   test("rejects an unreadable repo with 400 without reserving a run", async () => {
     // Root can read any directory, so permissions cannot be tested as root.
     if (process.getuid?.() === 0) return;
@@ -664,7 +683,7 @@ describe("plan", () => {
     const calls: string[] = [];
     const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
 
-    const err = await apiError(dispatcher.plan('{"prompt":"x","autoApprove":"true"}'));
+    const err = await apiError(dispatcher.plan('{"prompt":"x","repo":".","autoApprove":"true"}'));
     expect(err.status).toBe(400);
     expect(err.message).toContain("autoApprove");
     expect(calls).toEqual([]);

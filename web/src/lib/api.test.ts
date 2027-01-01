@@ -6,6 +6,7 @@ import {
   createRunPr,
   extractApiErrorMessage,
   fetchHealth,
+  fetchRepos,
   fetchRunDetail,
   fetchRunDiff,
   fetchRunLogs,
@@ -71,6 +72,38 @@ describe("api", () => {
     expect(calls.map((call) => call.url)).toEqual(["/api/config"]);
     expect(calls[0]?.init?.method).toBeUndefined();
     expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("fetchRepos GETs /api/repos with the signal and returns the repos", async () => {
+    const body = {
+      repos: [
+        {
+          name: "zeta",
+          path: "/home/dev/src/zeta",
+          displayPath: "~/src/zeta",
+          isRecent: true,
+          lastUsedAt: "2026-01-02T03:04:05.000Z",
+        },
+        { name: "alpha", path: "/work/alpha", displayPath: "/work/alpha", isRecent: false },
+      ],
+    };
+    stubFetch(() => Response.json(body));
+    const { signal } = new AbortController();
+
+    expect(await fetchRepos(signal)).toEqual(body);
+
+    expect(calls.map((call) => call.url)).toEqual(["/api/repos"]);
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("fetchRepos throws ApiError on a non-2xx response", async () => {
+    stubFetch(() => Response.json({ error: "Invalid global config" }, { status: 500 }));
+
+    const error = await fetchRepos().catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 500, message: "Invalid global config" });
   });
 
   test("fetchRunPrChecks GETs the encoded checks endpoint with the signal", async () => {
@@ -250,12 +283,12 @@ describe("api mutations", () => {
   test("planRun sends an explicit autoApprove override of either value", async () => {
     stubFetch(() => Response.json({ ok: true }, { status: 202 }));
 
-    await planRun({ prompt: "Add search", autoApprove: true });
-    await planRun({ prompt: "Add filters", autoApprove: false });
+    await planRun({ prompt: "Add search", repo: "/work/app", autoApprove: true });
+    await planRun({ prompt: "Add filters", repo: "/work/web", autoApprove: false });
 
     expect(sent()).toEqual([
-      post("/api/runs/plan", { prompt: "Add search", autoApprove: true }),
-      post("/api/runs/plan", { prompt: "Add filters", autoApprove: false }),
+      post("/api/runs/plan", { prompt: "Add search", repo: "/work/app", autoApprove: true }),
+      post("/api/runs/plan", { prompt: "Add filters", repo: "/work/web", autoApprove: false }),
     ]);
   });
 
@@ -270,7 +303,9 @@ describe("api mutations", () => {
     ] as const) {
       stubFetch(respond);
 
-      const error = await planRun({ prompt: "Add search" }).catch((err: unknown) => err);
+      const error = await planRun({ prompt: "Add search", repo: "/work/app" }).catch(
+        (err: unknown) => err,
+      );
 
       expect(error).toBeInstanceOf(ApiError);
       expect(error).toMatchObject({ status, message });
