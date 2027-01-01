@@ -3,6 +3,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -111,6 +112,12 @@ export interface CreateWorktreeOptions {
   force?: boolean;
   /** Fast-forward `featureBranch` from its remote before creating (default: true). */
   syncRemote?: boolean;
+  /** Commit-ish the new branch starts from (default: `featureBranch`). */
+  startRef?: string;
+  /** Defaults to `getTaskBranchName(runId, taskId)`. */
+  branch?: string;
+  /** Defaults to `getWorktreePath(worktreeRoot, runId, taskId)`. */
+  worktreePath?: string;
 }
 
 export type RemoteBranchSyncStatus =
@@ -212,6 +219,13 @@ export interface MergeWorktreeOptions {
   mergeLock: MergeLock;
   /** Remove worktree and delete temporary task branch / merge ref after merging (default: true). */
   removeAfterMerge?: boolean;
+  /**
+   * Supply together with `expectedCandidateSha` to publish by verified fast-forward:
+   * no rebase, and `featureBranch` must still be at this SHA. `mergeRef` is unused.
+   */
+  expectedTargetSha?: string;
+  /** Commit the worktree's `HEAD` must be at when publishing by verified fast-forward. */
+  expectedCandidateSha?: string;
 }
 
 export interface MergeResult {
@@ -311,6 +325,14 @@ export function getTaskMergeRefName(runId: string, taskId: string): string {
  */
 export function getTaskReviewRefName(runId: string, taskId: string, attempt: number): string {
   return `refs/pato/${runId}/review-${taskId}-${attempt}`;
+}
+
+export function getE2eHealBranchName(runId: string, repoKey: string, suffix: string): string {
+  return `pato/${runId}/e2e-heal-${repoKey}-${suffix}`;
+}
+
+export function getE2eReviewRefName(runId: string, repoKey: string, attempt: number): string {
+  return `refs/pato/${runId}/e2e-review-${repoKey}-${attempt}`;
 }
 
 export function getWorktreePath(worktreeRoot: string, runId: string, taskId: string): string {
@@ -615,6 +637,7 @@ export async function ensureFeatureBranch(
 /**
  * Creates a task worktree at `<worktreeRoot>/<runId>-<taskId>` checked out on a dedicated
  * task branch starting from `featureBranch`, then executes any `worktreeSetup` commands.
+ * `worktreePath`, `branch`, and `startRef` override those defaults.
  */
 export async function createWorktree(options: CreateWorktreeOptions): Promise<WorktreeInfo> {
   const {
@@ -626,6 +649,8 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
     worktreeSetup = [],
     force = false,
     syncRemote = true,
+    startRef,
+    branch = getTaskBranchName(runId, taskId),
   } = options;
 
   if (!(await branchExists(repoRoot, featureBranch))) {
@@ -640,8 +665,22 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
     await ensureBranchUpToDateWithRemote(repoRoot, featureBranch);
   }
 
-  const worktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, taskId);
-  const branch = getTaskBranchName(runId, taskId);
+  const worktreePath = resolve(
+    repoRoot,
+    options.worktreePath ?? getWorktreePath(resolve(repoRoot, worktreeRoot), runId, taskId),
+  );
+
+  // Also before the `force` removal. Resolved to a SHA so the start point stays pinned.
+  let startPoint = featureBranch;
+  if (startRef !== undefined) {
+    const startRes = await execGitOrThrow(
+      ["rev-parse", "--verify", `${startRef}^{commit}`],
+      repoRoot,
+      "GIT_COMMAND_FAILED",
+      `Start ref "${startRef}" does not resolve to a commit in ${repoRoot}`,
+    );
+    startPoint = startRes.stdout.trim();
+  }
 
   if (force) {
     await removeWorktree({ repoRoot, worktreePath, branch });
@@ -650,7 +689,7 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
   mkdirSync(dirname(worktreePath), { recursive: true });
 
   await execGitOrThrow(
-    ["worktree", "add", "-b", branch, worktreePath, featureBranch],
+    ["worktree", "add", "-b", branch, worktreePath, startPoint],
     repoRoot,
     "GIT_COMMAND_FAILED",
     `Failed to create worktree for task "${taskId}"`,
@@ -858,6 +897,9 @@ export async function commitWorktreeChanges(options: CommitWorktreeOptions): Pro
  * rebasing or deleting a non-runner-owned branch. On rebase conflict, aborts the
  * rebase, leaves the worktree intact, releases the lock, and throws
  * `GitError("REBASE_CONFLICT")`.
+ *
+ * With `expectedTargetSha` and `expectedCandidateSha`, publishes exactly that candidate
+ * by fast-forward or throws, never rebasing.
  */
 export async function mergeWorktree(options: MergeWorktreeOptions): Promise<MergeResult> {
   const {
@@ -868,7 +910,16 @@ export async function mergeWorktree(options: MergeWorktreeOptions): Promise<Merg
     featureBranch,
     mergeLock,
     removeAfterMerge = true,
+    expectedTargetSha,
+    expectedCandidateSha,
   } = options;
+
+  if ((expectedTargetSha === undefined) !== (expectedCandidateSha === undefined)) {
+    throw new GitError(
+      "MERGE_FAILED",
+      "expectedTargetSha and expectedCandidateSha must be supplied together",
+    );
+  }
 
   if (mergeRef !== undefined && !mergeRef.startsWith("refs/pato/")) {
     throw new GitError(
@@ -885,6 +936,65 @@ export async function mergeWorktree(options: MergeWorktreeOptions): Promise<Merg
       `Feature branch "${featureBranch}" not found`,
     );
     const oldFeatureSha = oldFeatureRes.stdout.trim();
+
+    if (expectedTargetSha !== undefined && expectedCandidateSha !== undefined) {
+      if (oldFeatureSha !== expectedTargetSha) {
+        throw new GitError(
+          "MERGE_FAILED",
+          `"${featureBranch}" moved: expected ${expectedTargetSha}, found ${oldFeatureSha}`,
+        );
+      }
+      const headSha = await getHeadSha(worktreePath);
+      if (headSha !== expectedCandidateSha) {
+        throw new GitError(
+          "MERGE_FAILED",
+          `Candidate HEAD changed: expected ${expectedCandidateSha}, found ${headSha}`,
+        );
+      }
+      if (!(await isAncestor(repoRoot, expectedTargetSha, expectedCandidateSha))) {
+        throw new GitError(
+          "MERGE_FAILED",
+          `Fast-forward check failed: ${expectedTargetSha} is not an ancestor of ${expectedCandidateSha}`,
+        );
+      }
+
+      if ((await getCurrentBranch(repoRoot)) === featureBranch) {
+        const operation = await findInProgressGitOperation(repoRoot);
+        if (operation !== null || !(await isWorkingTreeClean(repoRoot))) {
+          throw new GitError(
+            "DIRTY_WORKING_TREE",
+            `Cannot fast-forward "${featureBranch}" in ${repoRoot}: ${
+              operation !== null
+                ? `another git operation is in progress (${operation} exists)`
+                : "the working tree has uncommitted, staged, or untracked changes"
+            }`,
+          );
+        }
+        await execGitOrThrow(
+          ["merge", "--ff-only", "--no-overwrite-ignore", expectedCandidateSha],
+          repoRoot,
+          "MERGE_FAILED",
+          `Fast-forward merge into checked-out "${featureBranch}" failed`,
+        );
+      } else {
+        await execGitOrThrow(
+          ["update-ref", `refs/heads/${featureBranch}`, expectedCandidateSha, expectedTargetSha],
+          repoRoot,
+          "MERGE_FAILED",
+          `Failed to fast-forward "${featureBranch}" to ${expectedCandidateSha}`,
+        );
+      }
+
+      if (removeAfterMerge) {
+        const ownsBranch = (await getCurrentBranch(worktreePath)) === taskBranch;
+        await removeWorktree({
+          repoRoot,
+          worktreePath,
+          branch: ownsBranch ? taskBranch : undefined,
+        });
+      }
+      return { commitSha: expectedCandidateSha, rebased: false };
+    }
 
     // Never rebase a branch other than the explicit runner-owned `taskBranch`.
     const currentBranch = await getCurrentBranch(worktreePath);
@@ -1412,6 +1522,44 @@ function canonicalizeWorktreePath(repoRoot: string, path: string): string {
 }
 
 /**
+ * Returns `true` only when `resolvedPath` is a linked worktree registered to the
+ * repository at `repoRoot`, never the primary checkout or `repoRoot` itself.
+ */
+export async function isRegisteredLinkedWorktree(
+  repoRoot: string,
+  resolvedPath: string,
+): Promise<boolean> {
+  const canonical = (path: string) => canonicalizeWorktreePath(repoRoot, path);
+  const dotGitPath = join(resolvedPath, ".git");
+  let linkedGitDir: string;
+  let backlink: string;
+  try {
+    // A linked worktree's `.git` is a pointer file; reading a standalone checkout's
+    // `.git` directory throws.
+    const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGitPath, "utf-8"))?.[1];
+    if (!pointer) {
+      return false;
+    }
+    linkedGitDir = canonical(resolve(resolvedPath, pointer.trim()));
+    backlink = readFileSync(join(linkedGitDir, "gitdir"), "utf-8").trim();
+  } catch {
+    return false;
+  }
+
+  const commonDir = await getGitCommonDir(repoRoot);
+  if (commonDir === null || dirname(linkedGitDir) !== canonical(join(commonDir, "worktrees"))) {
+    return false;
+  }
+  if (backlink === "" || canonical(resolve(linkedGitDir, backlink)) !== canonical(dotGitPath)) {
+    return false;
+  }
+
+  const target = canonical(resolvedPath);
+  const linked = (await listGitWorktrees(repoRoot)).slice(1);
+  return target !== canonical(repoRoot) && linked.some((entry) => canonical(entry.path) === target);
+}
+
+/**
  * Removes the registered linked worktree at `worktreePath`, preferring a clean
  * removal and falling back to forced removal for dirty or locked worktrees.
  * Never removes the primary checkout or an unregistered directory, and never
@@ -1836,19 +1984,14 @@ export async function getDeltaDiff(options: GetDeltaDiffOptions): Promise<DeltaD
   return { available: true, diff: res.stdout };
 }
 
-/** Deletes the review snapshot refs of one task and returns how many were removed. */
-export async function deleteTaskReviewRefs(
-  repoRoot: string,
-  runId: string,
-  taskId: string,
-): Promise<number> {
+/** Deletes the refs under `refs/pato/<runId>` named `prefix` plus an attempt number. */
+async function deleteAttemptRefs(repoRoot: string, runId: string, prefix: string): Promise<number> {
   const refsRes = await execGitOrThrow(
     ["for-each-ref", "--format=%(refname)", `refs/pato/${runId}`],
     repoRoot,
     "GIT_COMMAND_FAILED",
     "Failed to list review refs",
   );
-  const prefix = `refs/pato/${runId}/review-${taskId}-`;
 
   let deletedRefs = 0;
   for (const ref of refsRes.stdout.split(/\r?\n/)) {
@@ -1866,4 +2009,22 @@ export async function deleteTaskReviewRefs(
   }
 
   return deletedRefs;
+}
+
+/** Deletes the review snapshot refs of one task and returns how many were removed. */
+export async function deleteTaskReviewRefs(
+  repoRoot: string,
+  runId: string,
+  taskId: string,
+): Promise<number> {
+  return deleteAttemptRefs(repoRoot, runId, `refs/pato/${runId}/review-${taskId}-`);
+}
+
+/** Deletes the E2E review snapshot refs of one repo and returns how many were removed. */
+export async function deleteE2eReviewRefs(
+  repoRoot: string,
+  runId: string,
+  repoKey: string,
+): Promise<number> {
+  return deleteAttemptRefs(repoRoot, runId, `refs/pato/${runId}/e2e-review-${repoKey}-`);
 }

@@ -1,13 +1,5 @@
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type CliConfigOverrides, resolveRepoConfig } from "../config.ts";
 import {
@@ -63,6 +55,7 @@ import {
   getTaskMergeRefName,
   getTaskReviewRefName,
   getWorktreePath,
+  isRegisteredLinkedWorktree,
   MergeLock,
   mergeWorktree,
   removeWorktree,
@@ -283,100 +276,6 @@ function applyCliOverridesToConfig(
     return config;
   }
   return { ...config, engine };
-}
-
-function canonicalizePath(inputPath: string): string {
-  try {
-    return realpathSync(inputPath);
-  } catch {
-    return resolve(inputPath);
-  }
-}
-
-async function isRegisteredLinkedWorktree(
-  repoRoot: string,
-  resolvedPath: string,
-): Promise<boolean> {
-  // Verify the path's `.git` metadata is a linked-worktree pointer file, not a
-  // standalone checkout (whose `.git` is a directory) or an unrelated directory.
-  const dotGitPath = join(resolvedPath, ".git");
-  try {
-    if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-
-  let dotGitContent: string;
-  try {
-    dotGitContent = readFileSync(dotGitPath, "utf-8");
-  } catch {
-    return false;
-  }
-  const gitdirMatch = dotGitContent.match(/^gitdir:\s*(.+)$/m);
-  if (!gitdirMatch?.[1]) {
-    return false;
-  }
-  const linkedGitDir = canonicalizePath(resolve(resolvedPath, gitdirMatch[1].trim()));
-  try {
-    if (!statSync(linkedGitDir).isDirectory()) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-
-  const commonDirRes = await runGit(["rev-parse", "--git-common-dir"], repoRoot);
-  if (commonDirRes.exitCode !== 0) {
-    return false;
-  }
-  const commonDirRaw = commonDirRes.stdout.trim();
-  if (commonDirRaw.length === 0) {
-    return false;
-  }
-  const repoCommonDir = canonicalizePath(resolve(repoRoot, commonDirRaw));
-  if (dirname(linkedGitDir) !== canonicalizePath(join(repoCommonDir, "worktrees"))) {
-    return false;
-  }
-
-  const backlinkPath = join(linkedGitDir, "gitdir");
-  try {
-    if (!existsSync(backlinkPath) || !statSync(backlinkPath).isFile()) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  let backlinkContent: string;
-  try {
-    backlinkContent = readFileSync(backlinkPath, "utf-8").trim();
-  } catch {
-    return false;
-  }
-  if (backlinkContent.length === 0) {
-    return false;
-  }
-  if (canonicalizePath(resolve(linkedGitDir, backlinkContent)) !== canonicalizePath(dotGitPath)) {
-    return false;
-  }
-
-  const listRes = await runGit(["worktree", "list", "--porcelain"], repoRoot);
-  if (listRes.exitCode !== 0) {
-    return false;
-  }
-  const registeredPaths = listRes.stdout
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("worktree "))
-    .map((line) => line.slice("worktree ".length).trim())
-    .filter((line) => line.length > 0)
-    .map((line) => canonicalizePath(line));
-  const target = canonicalizePath(resolvedPath);
-  const primary = canonicalizePath(repoRoot);
-  // The first entry is the repository's primary worktree; only accept linked worktrees
-  // registered to this repository, never the primary checkout itself.
-  const index = registeredPaths.indexOf(target);
-  return index > 0 && target !== primary;
 }
 
 function createDiffFence(diff: string): string {
