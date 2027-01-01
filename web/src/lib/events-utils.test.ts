@@ -61,6 +61,12 @@ describe("buildEventsUrl", () => {
   test("builds a relative URL with an encoded run filter", () => {
     expect(buildEventsUrl()).toBe("/api/events");
     expect(buildEventsUrl("r/1")).toBe("/api/events?runId=r%2F1");
+    expect(buildEventsUrl("a b")).toBe("/api/events?runId=a%20b");
+  });
+
+  test("adds an encoded discussion filter, alone or with a run", () => {
+    expect(buildEventsUrl(undefined, "d&1")).toBe("/api/events?discussionId=d%261");
+    expect(buildEventsUrl("r/1", "d 2")).toBe("/api/events?runId=r%2F1&discussionId=d%202");
   });
 });
 

@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   ApiError,
+  abortDiscussion,
   abortRun,
   approveRun,
+  createDiscussion,
   createRunPr,
+  deleteDiscussion,
   extractApiErrorMessage,
+  fetchDiscussion,
+  fetchDiscussions,
   fetchHealth,
   fetchRepos,
   fetchRunDetail,
@@ -20,9 +25,12 @@ import {
   mergeRunPr,
   planRun,
   pruneRuns,
+  renameDiscussion,
+  sendDiscussionMessage,
   sendTestPush,
   subscribePush,
   syncRunAction,
+  synthesizeDiscussion,
   unsubscribePush,
 } from "./api.ts";
 import { formatBytes, formatRelativeTime, formatStatusLabel, formatTimestamp } from "./format.ts";
@@ -397,6 +405,98 @@ describe("api mutations", () => {
     expect(extractApiErrorMessage(409, { error: "Run is locked" })).toBe("Run is locked");
     for (const body of [null, undefined, "boom", {}, { error: 7 }, { error: "" }]) {
       expect(extractApiErrorMessage(500, body)).toBe("Request failed with status 500");
+    }
+  });
+});
+
+describe("api discussions", () => {
+  const sent = () =>
+    calls.map(({ url, init }) => ({
+      url,
+      method: init?.method ?? "GET",
+      contentType: new Headers(init?.headers).get("Content-Type"),
+      body: init?.body === undefined ? undefined : (JSON.parse(String(init.body)) as unknown),
+    }));
+  const get = (url: string) => ({ url, method: "GET", contentType: null, body: undefined });
+  const json = (method: string, url: string, body?: unknown) => ({
+    url,
+    method,
+    contentType: "application/json",
+    body,
+  });
+
+  test("fetchDiscussions sends only the given filters, encoded", async () => {
+    stubFetch(() => Response.json({ discussions: [] }));
+    const { signal } = new AbortController();
+
+    expect(await fetchDiscussions()).toEqual({ discussions: [] });
+    await fetchDiscussions({ repoPath: "/work/a&b c" }, signal);
+    await fetchDiscussions({ runId: "r/1" });
+    await fetchDiscussions({ scope: "repo" });
+    await fetchDiscussions({ repoPath: "/work/app", runId: "r2", scope: "run" });
+
+    expect(sent()).toEqual([
+      get("/api/discussions"),
+      get("/api/discussions?repoPath=%2Fwork%2Fa%26b+c"),
+      get("/api/discussions?runId=r%2F1"),
+      get("/api/discussions?scope=repo"),
+      get("/api/discussions?repoPath=%2Fwork%2Fapp&runId=r2&scope=run"),
+    ]);
+    expect(calls[1]?.init?.signal).toBe(signal);
+  });
+
+  test("calls each discussion endpoint with the method, encoded ID, body, and signal", async () => {
+    stubFetch(() => Response.json({ ok: true }));
+    const { signal } = new AbortController();
+    const input = { scope: "run", runId: "r1", initialMessage: "Why did it fail?" } as const;
+
+    expect(await fetchDiscussion("a/1", signal)).toMatchObject({ ok: true });
+    await createDiscussion(input, signal);
+    await renameDiscussion("b?2", "New title", signal);
+    await deleteDiscussion("c#3", signal);
+    await sendDiscussionMessage("d 4", "Hello", signal);
+    await abortDiscussion("e%5", signal);
+    await synthesizeDiscussion("f&6", "revise", signal);
+
+    expect(sent()).toEqual([
+      get("/api/discussions/a%2F1"),
+      json("POST", "/api/discussions", input),
+      json("PATCH", "/api/discussions/b%3F2", { title: "New title" }),
+      json("DELETE", "/api/discussions/c%233"),
+      json("POST", "/api/discussions/d%204/messages", { content: "Hello" }),
+      json("POST", "/api/discussions/e%255/abort", {}),
+      json("POST", "/api/discussions/f%266/synthesize", { target: "revise" }),
+    ]);
+    for (const { init } of calls) expect(init?.signal).toBe(signal);
+  });
+
+  test("planRun sends the discussion ID and returns the linked response", async () => {
+    stubFetch(() => Response.json({ ok: true, discussion_id: "d1" }, { status: 202 }));
+    const request = { prompt: "Add search", repo: "/work/app", discussionId: "d1" };
+
+    expect(await planRun(request)).toMatchObject({ discussion_id: "d1" });
+
+    expect(sent()).toEqual([json("POST", "/api/runs/plan", request)]);
+  });
+
+  test("every discussion call throws ApiError with the server message", async () => {
+    const message = "A turn is already running for this discussion";
+    stubFetch(() => Response.json({ error: message }, { status: 409 }));
+
+    for (const call of [
+      () => fetchDiscussions(),
+      () => fetchDiscussion("d"),
+      () => createDiscussion({ scope: "repo", repoPath: "/work/app" }),
+      () => renameDiscussion("d", "Title"),
+      () => deleteDiscussion("d"),
+      () => sendDiscussionMessage("d", "Hi"),
+      () => abortDiscussion("d"),
+      () => synthesizeDiscussion("d", "plan"),
+      () => planRun({ prompt: "p", repo: "/work/app", discussionId: "d" }),
+    ]) {
+      const error = await call().catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status: 409, message });
     }
   });
 });

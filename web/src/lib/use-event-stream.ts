@@ -3,7 +3,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { buildEventsUrl, parseSseEventData } from "./events-utils.ts";
 import type { EventStreamStatus, UiSseEvent } from "./types.ts";
 
-const EVENT_TYPES = ["connected", "runs_changed", "run_updated", "log_appended"] as const;
+const EVENT_TYPES = [
+  "connected",
+  "runs_changed",
+  "run_updated",
+  "log_appended",
+  "discussion.updated",
+  "discussion.delta",
+  "discussion.tool",
+  "discussion.done",
+  "discussion.error",
+] as const;
 const MIN_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 30_000;
 
@@ -11,7 +21,10 @@ type Listener = (event: UiSseEvent) => void;
 export type SubscribeEvents = (listener: Listener) => () => void;
 
 /** Events go to subscribers only; the calling component re-renders just on `status` changes. */
-export function useEventStream(runId?: string): {
+export function useEventStream(
+  runId?: string,
+  discussionId?: string,
+): {
   status: EventStreamStatus;
   subscribe: SubscribeEvents;
 } {
@@ -36,7 +49,7 @@ export function useEventStream(runId?: string): {
     };
 
     const connect = () => {
-      source = new EventSource(buildEventsUrl(runId));
+      source = new EventSource(buildEventsUrl(runId, discussionId));
       source.onopen = live;
       source.onerror = () => {
         setStatus("reconnecting");
@@ -62,7 +75,7 @@ export function useEventStream(runId?: string): {
       clearTimeout(retry);
       source.close();
     };
-  }, [runId]);
+  }, [runId, discussionId]);
 
   return { status, subscribe };
 }

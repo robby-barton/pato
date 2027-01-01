@@ -1,9 +1,15 @@
-/** Typed `GET` and `POST` wrappers for the `pato ui` API. */
+/** Typed wrappers for the `pato ui` API. */
 import type {
+  AbortDiscussionResponse,
   AbortRunResponse,
   ApproveRunResponse,
+  CreateDiscussionRequest,
   CreateRunPrRequest,
   CreateRunPrResponse,
+  DeleteDiscussionResponse,
+  Discussion,
+  DiscussionScope,
+  DiscussionsListResponse,
   E2eLogResponse,
   FilterableLogRole,
   HealthResponse,
@@ -27,8 +33,11 @@ import type {
   RunPrCapabilitiesResponse,
   RunPrChecksResponse,
   RunsListResponse,
+  SendDiscussionMessageResponse,
   SyncRunRequest,
   SyncRunResponse,
+  SynthesisTarget,
+  SynthesizeDiscussionResponse,
   TaskLogsResponse,
   UiConfigResponse,
   UiRunDetail,
@@ -49,6 +58,12 @@ export class ApiError extends Error {
 export interface TaskLogsFilter {
   role?: FilterableLogRole;
   attempt?: number;
+}
+
+export interface DiscussionsFilter {
+  repoPath?: string;
+  runId?: string;
+  scope?: DiscussionScope;
 }
 
 export function extractApiErrorMessage(status: number, body: unknown): string {
@@ -76,6 +91,25 @@ async function postJson<T>(path: string, body: unknown = {}, signal?: AbortSigna
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
+  });
+  return readJson(res);
+}
+
+async function patchJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  return readJson(res);
+}
+
+async function deleteJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
     signal,
   });
   return readJson(res);
@@ -225,4 +259,69 @@ export function unsubscribePush(
 export function sendTestPush(endpoint?: string, signal?: AbortSignal): Promise<PushTestResponse> {
   const body: PushTestRequest = { endpoint };
   return postJson("/api/push/test", body, signal);
+}
+
+function discussionPath(id: string): string {
+  return `/api/discussions/${encodeURIComponent(id)}`;
+}
+
+export function fetchDiscussions(
+  filter: DiscussionsFilter = {},
+  signal?: AbortSignal,
+): Promise<DiscussionsListResponse> {
+  const query = new URLSearchParams();
+  if (filter.repoPath !== undefined) query.set("repoPath", filter.repoPath);
+  if (filter.runId !== undefined) query.set("runId", filter.runId);
+  if (filter.scope !== undefined) query.set("scope", filter.scope);
+  const suffix = query.size > 0 ? `?${query}` : "";
+  return requestJson(`/api/discussions${suffix}`, signal);
+}
+
+export function fetchDiscussion(id: string, signal?: AbortSignal): Promise<Discussion> {
+  return requestJson(discussionPath(id), signal);
+}
+
+export function createDiscussion(
+  input: CreateDiscussionRequest,
+  signal?: AbortSignal,
+): Promise<Discussion> {
+  return postJson("/api/discussions", input, signal);
+}
+
+export function renameDiscussion(
+  id: string,
+  title: string,
+  signal?: AbortSignal,
+): Promise<Discussion> {
+  return patchJson(discussionPath(id), { title }, signal);
+}
+
+export function deleteDiscussion(
+  id: string,
+  signal?: AbortSignal,
+): Promise<DeleteDiscussionResponse> {
+  return deleteJson(discussionPath(id), signal);
+}
+
+export function sendDiscussionMessage(
+  id: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<SendDiscussionMessageResponse> {
+  return postJson(`${discussionPath(id)}/messages`, { content }, signal);
+}
+
+export function abortDiscussion(
+  id: string,
+  signal?: AbortSignal,
+): Promise<AbortDiscussionResponse> {
+  return postJson(`${discussionPath(id)}/abort`, {}, signal);
+}
+
+export function synthesizeDiscussion(
+  id: string,
+  target: SynthesisTarget,
+  signal?: AbortSignal,
+): Promise<SynthesizeDiscussionResponse> {
+  return postJson(`${discussionPath(id)}/synthesize`, { target }, signal);
 }

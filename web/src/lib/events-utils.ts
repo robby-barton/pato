@@ -2,8 +2,11 @@
 import type { SseLogAppendedEvent, UiLogEntry, UiRunSummary, UiTaskLogDetail } from "./types.ts";
 
 /** Always relative, so the stream follows whatever host or proxy served the page. */
-export function buildEventsUrl(runId?: string): string {
-  return runId === undefined ? "/api/events" : `/api/events?runId=${encodeURIComponent(runId)}`;
+export function buildEventsUrl(runId?: string, discussionId?: string): string {
+  const query = Object.entries({ runId, discussionId })
+    .flatMap(([name, id]) => (id === undefined ? [] : [`${name}=${encodeURIComponent(id)}`]))
+    .join("&");
+  return query === "" ? "/api/events" : `/api/events?${query}`;
 }
 
 /** Null for a malformed frame. */

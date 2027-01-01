@@ -1,14 +1,21 @@
 /** Hash-based routing: the static server only ever sees `/`, so reloads need no URL rewrites. */
 import { useSyncExternalStore } from "react";
 
-export type Route = { view: "runs" } | { view: "run"; runId: string };
+export type Route =
+  | { view: "runs" }
+  | { view: "run"; runId: string }
+  | { view: "discussions"; discussionId?: string };
 
-/** Anything other than `#/runs/<id>` is the runs list. */
+/** Anything other than `#/runs/<id>` or `#/discussions[/<id>]` is the runs list. */
 export function parseHashRoute(hash: string): Route {
-  const encoded = /^#\/runs\/([^/]+)\/?$/.exec(hash)?.[1];
+  if (/^#\/discussions\/?$/.test(hash)) return { view: "discussions" };
+  const [, section, encoded] = /^#\/(runs|discussions)\/([^/]+)\/?$/.exec(hash) ?? [];
   if (encoded) {
     try {
-      return { view: "run", runId: decodeURIComponent(encoded) };
+      const id = decodeURIComponent(encoded);
+      return section === "runs"
+        ? { view: "run", runId: id }
+        : { view: "discussions", discussionId: id };
     } catch {
       // Malformed percent-encoding in a hand-edited URL.
     }
@@ -18,6 +25,12 @@ export function parseHashRoute(hash: string): Route {
 
 export function runRouteHash(runId: string): string {
   return `#/runs/${encodeURIComponent(runId)}`;
+}
+
+export function discussionsRouteHash(discussionId?: string): string {
+  return discussionId === undefined
+    ? "#/discussions"
+    : `#/discussions/${encodeURIComponent(discussionId)}`;
 }
 
 function subscribe(onChange: () => void): () => void {
