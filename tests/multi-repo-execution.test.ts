@@ -20,7 +20,13 @@ import {
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
 import { branchExists, getCurrentBranch, getHeadSha, runGit } from "../src/engine/git.ts";
-import { readStateFile, runOrchestrator, writeStateAtomic } from "../src/engine/runner.ts";
+import {
+  createInitialTaskState,
+  type RunOrchestratorOptions,
+  readStateFile,
+  runOrchestrator,
+  writeStateAtomic,
+} from "../src/engine/runner.ts";
 import type {
   ReposMap,
   RunStatus,
@@ -143,6 +149,7 @@ function writeRepoGatesFile(
   config: {
     gates?: Record<string, string[]>;
     e2e_gates?: string[];
+    e2e_auto_heal?: boolean;
   },
 ): void {
   const lines: string[] = [];
@@ -167,6 +174,9 @@ function writeRepoGatesFile(
     for (const command of e2eGates) {
       lines.push(`  - ${JSON.stringify(command)}`);
     }
+  }
+  if (config.e2e_auto_heal !== undefined) {
+    lines.push("engine:", `  e2e_auto_heal: ${config.e2e_auto_heal}`);
   }
   mkdirSync(join(repoRoot, ".pato"), { recursive: true });
   writeFileSync(join(repoRoot, ".pato", "gates.yaml"), `${lines.join("\n")}\n`, "utf-8");
@@ -1056,6 +1066,7 @@ describe("per-repo gates and E2E gates", () => {
     writeRepoGatesFile(webRepo, {
       gates: { "*.txt": [webGateCommand] },
       e2e_gates: [webE2eCommand],
+      e2e_auto_heal: false,
     });
 
     const adapters = createMockAdapter((opts) => {
@@ -1128,6 +1139,124 @@ describe("per-repo gates and E2E gates", () => {
     expect(readFileSync(webTaskMarker, "utf-8")).toBe("web");
     expect(readFileSync(apiE2eMarker, "utf-8")).toBe("api-e2e");
     expect(readFileSync(webE2eMarker, "utf-8")).toBe("web-e2e-attempt");
+  });
+});
+
+describe("multi-repo final E2E auto-heal and retry", () => {
+  /** Two repos with merged tasks, and an orchestrator run whose builder writes `fixed.txt`. */
+  async function createMergedFixture(runId: string) {
+    const fixture = await createTwoRepoFeatureFixture(runId);
+    writeGlobalConfig(createTempDir("pato-multi-exec-heal-wt-"));
+    const state = readStateFile(fixture.statePath);
+    state.tasks = {
+      t1: { ...createInitialTaskState("api"), status: "merged" },
+      t2: { ...createInitialTaskState("web"), status: "merged" },
+    };
+    writeStateAtomic(fixture.statePath, state);
+    const markerDir = createTempDir("pato-multi-exec-heal-markers-");
+    const apiMarker = join(markerDir, "api.marker");
+    const base = loadConfig({ repoRoot: fixture.apiRepo, globalConfigPath });
+
+    const run = async (
+      gates: { api: string[]; web: string[] },
+      options: Partial<RunOrchestratorOptions> = {},
+    ) => {
+      const calls: string[] = [];
+      const adapters = createMockAdapter((opts) => {
+        const role = /\.(builder|reviewer|investigator)\.a\d+\.jsonl$/.exec(opts.logPath)![1]!;
+        calls.push(role);
+        if (role === "builder") {
+          writeFileSync(join(opts.cwd, "fixed.txt"), "fixed\n", "utf-8");
+        }
+        const rawOutput =
+          role === "investigator"
+            ? JSON.stringify({ action: "block", root_cause: "unfixable-api", guidance: "none" })
+            : JSON.stringify({ approved: true, issues: [] });
+        return { rawOutput, exitCode: 0, timedOut: false };
+      });
+      const result = await runOrchestrator({
+        runDir: dirname(fixture.statePath),
+        config: base,
+        repoConfigs: {
+          api: { ...base, e2e_gates: gates.api },
+          web: { ...base, e2e_gates: gates.web },
+        },
+        adapters,
+        ...options,
+      });
+      return { ...result, calls };
+    };
+    const apiPassing = `test -f api-feature.txt && printf x >> ${JSON.stringify(apiMarker)}`;
+    const apiRuns = () => readFileSync(apiMarker, "utf-8").length;
+    return { ...fixture, run, apiPassing, apiRuns };
+  }
+
+  const webGate = "test -f web-feature.txt && test -f fixed.txt";
+
+  test("continues past an unhealable repo and heals the next one", async () => {
+    const fixture = await createMergedFixture("20261228-090000-heal");
+    const apiFailing = "test -f never.txt";
+
+    const { state, e2eResultsByRepo, calls } = await fixture.run({
+      api: [apiFailing],
+      web: [webGate],
+    });
+
+    // api: two builder attempts, then the investigator blocks. web: one fix and review.
+    expect(calls).toEqual(["builder", "builder", "investigator", "builder", "reviewer"]);
+    expect(state.status).toBe("partial_failure");
+    expect(state.stage).toBe("done");
+    expect(state.e2e_gates.status).toBe("failed");
+    expect(state.e2e_gates.repos?.api?.status).toBe("failed");
+    expect(state.e2e_gates.repos?.api?.healing?.phase).toBe("exhausted");
+    expect(state.e2e_gates.repos?.web?.status).toBe("passed");
+    expect(state.e2e_gates.repos?.web?.healing?.fix_commit).toBe(
+      (await runGit(["rev-parse", fixture.featureBranch], fixture.webRepo)).stdout.trim(),
+    );
+    expect(state.e2e_gates.results.map((r) => [r.repo, r.command, r.exit_code === 0])).toEqual([
+      ["api", apiFailing, false],
+      ["web", webGate, true],
+    ]);
+    expect(state.error).toContain('Repo "api" E2E gates failed');
+    expect(state.error).toContain("unfixable-api");
+    expect(state.error).not.toContain('Repo "web"');
+    expect(e2eResultsByRepo?.api?.passed).toBe(false);
+    expect(e2eResultsByRepo?.web?.passed).toBe(true);
+  });
+
+  test("retry keeps unchanged verified passes and rechecks legacy or failed repos", async () => {
+    const fixture = await createMergedFixture("20261228-091000-retry");
+    const gates = { api: [fixture.apiPassing], web: [webGate] };
+    const retry = { e2eRetry: { skipReview: false } };
+    const first = await fixture.run(gates, { cliOverrides: { e2eAutoHeal: false } });
+    expect(first.calls).toEqual([]);
+    expect(first.state.e2e_gates.repos?.web?.status).toBe("failed");
+    expect(fixture.apiRuns()).toBe(1);
+
+    const removed = await fixture.run({ api: gates.api, web: [] }, retry);
+    expect(removed.state.status).toBe("partial_failure");
+    expect(removed.state.e2e_gates.repos?.web).toEqual(first.state.e2e_gates.repos!.web!);
+    expect(removed.state.error).toContain('Repo "web" E2E gates failed');
+    expect(removed.state.error).toContain("no longer configured");
+
+    const healed = await fixture.run(gates, retry);
+    expect(healed.calls).toEqual(["builder", "reviewer"]);
+    expect(healed.state.status).toBe("completed");
+    expect(healed.state.e2e_gates.repos?.api).toEqual(first.state.e2e_gates.repos!.api!);
+    expect(healed.state.e2e_gates.results.map((r) => r.repo)).toEqual(["api", "web"]);
+    expect(healed.state.tasks).toEqual(first.state.tasks);
+    expect(fixture.apiRuns()).toBe(1);
+
+    const legacy = readStateFile(fixture.statePath);
+    delete legacy.e2e_gates.repos!.api!.verified_head;
+    writeStateAtomic(fixture.statePath, legacy);
+    const rechecked = await fixture.run(gates, retry);
+    expect(rechecked.state.e2e_gates.repos?.api?.verified_head).toBeDefined();
+    expect(fixture.apiRuns()).toBe(2);
+
+    // A changed gate configuration invalidates the recorded pass.
+    await fixture.run({ api: [fixture.apiPassing, "true"], web: gates.web }, retry);
+    expect(fixture.apiRuns()).toBe(3);
   });
 });
 

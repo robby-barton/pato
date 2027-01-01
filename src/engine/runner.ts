@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { type CliConfigOverrides, resolveRepoConfig } from "../config.ts";
@@ -12,11 +11,11 @@ import {
   loadContextFiles,
 } from "../prompts.ts";
 import {
-  type E2eGateResult,
   type E2eGateStatus,
   type InvestigatorOutput,
   InvestigatorOutputSchema,
   type PatoConfig,
+  type RepoE2eGatesState,
   type ReposMap,
   type ReviewAttemptRecord,
   type ReviewerOutput,
@@ -37,8 +36,17 @@ import {
   parseOrRepairStructuredOutput,
 } from "./adapters/index.ts";
 import { getDownstreamTaskIds, validateDag } from "./dag.ts";
-import { formatGateFailures, type GateRunResult, runCommands, runGates } from "./gates.ts";
 import {
+  collectE2ePlanContext,
+  computeE2eGateFingerprint,
+  reclaimStaleE2eWorktree,
+  recordE2eGateResults,
+  runDetachedE2eBaseline,
+} from "./e2e-baseline.ts";
+import { runRepoE2eHeal } from "./e2e-heal.ts";
+import { formatGateFailures, type GateRunResult, runGates } from "./gates.ts";
+import {
+  branchExists,
   commitWorktreeChanges,
   createReviewSnapshot,
   createWorktree,
@@ -58,11 +66,10 @@ import {
   isRegisteredLinkedWorktree,
   MergeLock,
   mergeWorktree,
-  removeWorktree,
   runGit,
-  runShellCommand,
   type WorktreeInfo,
 } from "./git.ts";
+import { getE2eRepoKey } from "./logs-discovery.ts";
 
 /**
  * Bounded FIFO async semaphore used for `agentSem` and `gateSem`.
@@ -221,6 +228,8 @@ export interface RunOrchestratorOptions {
   cliOverrides?: CliConfigOverrides;
   /** Optional pre-resolved per-repo configurations keyed by repo alias. */
   repoConfigs?: Record<string, PatoConfig>;
+  /** Re-run only the final E2E gates of a run whose tasks are all merged. */
+  e2eRetry?: { skipReview: boolean };
 }
 
 export interface OrchestratorResult {
@@ -236,25 +245,6 @@ const CROSS_REPO_SECTION_PREAMBLE =
   "## Cross-Repo Upstream Changes\n\nUpstream tasks in other repositories changed code that this task depends on. Use the following diffs as the source of truth for cross-repo contracts and APIs.";
 const TRUNCATED_SUFFIX = "\n...[truncated]";
 
-function sanitizeRepoAliasForWorktree(alias: string): string {
-  // Percent-encode every path-unsafe character instead of collapsing runs to "-".
-  // This is injective: distinct aliases such as "api/v2" and "api-v2" map to
-  // distinct ("api%2Fv2" vs "api-v2") suffixes and can never share a worktree path.
-  const encoded = alias.replace(/[^A-Za-z0-9._-]/gu, (char) =>
-    Array.from(
-      Buffer.from(char, "utf8"),
-      (byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
-    ).join(""),
-  );
-  const base = encoded.length > 0 ? encoded : "repo";
-  if (base.length <= 80) {
-    return base;
-  }
-  // Keep filenames within filesystem limits while staying collision-resistant.
-  const hash = createHash("sha256").update(alias).digest("hex").slice(0, 10);
-  return `${base.slice(0, 40)}-${hash}`;
-}
-
 function applyCliOverridesToConfig(
   config: PatoConfig,
   cliOverrides: CliConfigOverrides | undefined,
@@ -269,11 +259,11 @@ function applyCliOverridesToConfig(
   if (cliOverrides.maxGates !== undefined) {
     engine.max_concurrent_gates = cliOverrides.maxGates;
   }
-  if (
-    engine.max_concurrent_agents === config.engine.max_concurrent_agents &&
-    engine.max_concurrent_gates === config.engine.max_concurrent_gates
-  ) {
-    return config;
+  if (cliOverrides.autoApprove !== undefined) {
+    engine.auto_approve = cliOverrides.autoApprove;
+  }
+  if (cliOverrides.e2eAutoHeal !== undefined) {
+    engine.e2e_auto_heal = cliOverrides.e2eAutoHeal;
   }
   return { ...config, engine };
 }
@@ -357,25 +347,6 @@ function fitCrossRepoDiffToBudget(
     }
   }
   return plain;
-}
-
-function createE2eInfrastructureFailure(command: string, error: unknown): GateRunResult {
-  const message = error instanceof Error ? error.message : String(error);
-  return {
-    passed: false,
-    matchedGroups: [],
-    results: [
-      {
-        command,
-        exitCode: 1,
-        stdout: "",
-        stderr: message,
-        passed: false,
-        durationMs: 0,
-        timedOut: false,
-      },
-    ],
-  };
 }
 
 /**
@@ -469,14 +440,15 @@ export async function runOrchestrator(
     if (!repo) {
       continue;
     }
-    const repoConfig =
-      options.repoConfigs?.[alias] ??
-      resolveRepoConfig(config, repo.path, {
-        gatesConfigPath: isMultiRepo ? undefined : options.gatesConfigPath,
-        cliOverrides: options.cliOverrides,
-        warn: (msg) => log(`[warn] ${msg}`),
-        inheritBaseGatesIfMissing: !isMultiRepo,
-      });
+    const preResolved = options.repoConfigs?.[alias];
+    const repoConfig = preResolved
+      ? applyCliOverridesToConfig(preResolved, options.cliOverrides)
+      : resolveRepoConfig(config, repo.path, {
+          gatesConfigPath: isMultiRepo ? undefined : options.gatesConfigPath,
+          cliOverrides: options.cliOverrides,
+          warn: (msg) => log(`[warn] ${msg}`),
+          inheritBaseGatesIfMissing: !isMultiRepo,
+        });
     repoConfigs.set(alias, repoConfig);
   }
 
@@ -515,10 +487,14 @@ export async function runOrchestrator(
   } else {
     state.repo_root = state.repo_root ?? tasksFile.repo_root ?? resolve(legacyRepoRoot!);
   }
+  const priorE2e = state.e2e_gates;
   state.status = "running";
-  state.stage = "executing";
+  state.stage = options.e2eRetry ? "e2e_gates" : "executing";
   state.error = null;
-  state.e2e_gates = { status: "pending", results: [] };
+  // An E2E retry keeps the earlier evidence until each repo is re-evaluated.
+  if (!options.e2eRetry) {
+    state.e2e_gates = { status: "pending", results: [] };
+  }
   state.pid = options.pid ?? process.pid;
   if (!state.started_at) {
     state.started_at = new Date().toISOString();
@@ -527,21 +503,46 @@ export async function runOrchestrator(
 
   // Ensure each touched repo's feature branch exists before launching any worktrees
   try {
+    if (options.e2eRetry && tasksFile.tasks.some((t) => state.tasks[t.id]?.status !== "merged")) {
+      throw new Error("An E2E retry requires every task to be merged");
+    }
     for (const alias of touchedRepoAliases) {
       const repo = resolvedRepos[alias];
       if (!repo) {
         continue;
       }
-      await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch, { log });
+      if (!options.e2eRetry) {
+        await ensureFeatureBranch(repo.path, repo.feature_branch, repo.base_branch, { log });
+      } else if (!(await branchExists(repo.path, repo.feature_branch))) {
+        // A retry verifies what was already merged, so the branch is never recreated.
+        throw new Error(
+          `Feature branch "${repo.feature_branch}" does not exist in repo "${alias}" (${repo.path})`,
+        );
+      }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     state.status = "partial_failure";
     state.stage = "done";
-    state.error = truncateText(`Git setup failed: ${msg}`);
+    state.error = truncateText(`${options.e2eRetry ? "E2E retry" : "Git setup"} failed: ${msg}`);
     state.pid = null;
     persistState();
     throw err;
+  }
+
+  // Reclaim heal worktrees left behind by an interrupted activation.
+  for (const alias of touchedRepoAliases) {
+    const repo = resolvedRepos[alias];
+    if (!repo) {
+      continue;
+    }
+    await reclaimStaleE2eWorktree({
+      repoRoot: repo.path,
+      runId: tasksFile.run_id,
+      repoKey: getE2eRepoKey(alias),
+      worktree: (isMultiRepo ? priorE2e.repos?.[alias] : priorE2e)?.healing?.worktree,
+      log,
+    }).catch((err) => log(`[warn] Failed to reclaim E2E worktree for repo "${alias}": ${err}`));
   }
 
   // Propagate any pre-existing blocked tasks (e.g. after resume)
@@ -1310,196 +1311,190 @@ export async function runOrchestrator(
   const allMerged = tasksFile.tasks.every((task) => state.tasks[task.id]?.status === "merged");
 
   let e2eResult: GateRunResult | undefined;
-  let e2eResultsByRepo: Record<string, GateRunResult> | undefined = isMultiRepo ? {} : undefined;
+  const e2eResultsByRepo: Record<string, GateRunResult> = {};
   let finalStatus: RunStatus = allMerged ? "completed" : "partial_failure";
 
-  const recordE2eResults = (
-    result: GateRunResult,
-  ): Array<{ command: string; exit_code: number; output: string }> =>
-    result.results.map((r) => {
-      const combinedOutput = [r.stdout.trim(), r.stderr.trim()]
-        .filter((part) => part.length > 0)
-        .join("\n");
-      const output = r.timedOut
-        ? truncateText(combinedOutput ? `${combinedOutput}\n[timed out]` : "[timed out]")
-        : truncateText(combinedOutput);
-      return {
-        command: r.command,
-        exit_code: r.exitCode,
-        output,
-      };
-    });
+  /** The repo's entry in the E2E state that preceded an E2E retry. */
+  const priorRepoE2e = (alias: string): RepoE2eGatesState | undefined => {
+    if (!isMultiRepo) {
+      return priorE2e;
+    }
+    if (priorE2e.repos) {
+      return priorE2e.repos[alias];
+    }
+    // Legacy aggregate failure: an untagged failing result implicates every repo.
+    const failed =
+      priorE2e.status === "failed" &&
+      priorE2e.results.some((r) => r.exit_code !== 0 && (r.repo ?? alias) === alias);
+    return failed
+      ? { status: "failed", results: priorE2e.results.filter((r) => r.repo === alias) }
+      : undefined;
+  };
+
+  const repoStates: Record<string, RepoE2eGatesState> = {};
+  if (options.e2eRetry) {
+    for (const alias of touchedRepoAliases) {
+      const prior = priorRepoE2e(alias);
+      if (prior) {
+        repoStates[alias] = prior;
+      }
+    }
+  }
+
+  /** Writes top-level state for single-repo runs, per-repo plus aggregate otherwise. */
+  const persistE2e = (status: E2eGateStatus) => {
+    state.e2e_gates = isMultiRepo
+      ? {
+          status,
+          results: touchedRepoAliases.flatMap((alias) =>
+            (repoStates[alias]?.results ?? []).map((r) => ({ repo: alias, ...r })),
+          ),
+          repos: { ...repoStates },
+        }
+      : (repoStates[touchedRepoAliases[0]!] ?? { status, results: [] });
+    persistState();
+  };
+  const setRepoE2e = (alias: string, repoState: RepoE2eGatesState) => {
+    repoStates[alias] = repoState;
+    persistE2e("running");
+  };
 
   if (allMerged) {
-    if (!isMultiRepo) {
-      const singleAlias = touchedRepoAliases[0] ?? Object.keys(resolvedRepos)[0];
-      const singleRepo = singleAlias !== undefined ? resolvedRepos[singleAlias] : undefined;
-      const singleConfig =
-        singleAlias !== undefined ? (repoConfigs.get(singleAlias) ?? config) : config;
+    const failures: string[] = [];
+    for (const alias of touchedRepoAliases) {
+      const repo = resolvedRepos[alias];
+      if (!repo) {
+        continue;
+      }
+      const repoConfig = repoConfigs.get(alias) ?? config;
+      const { e2e_gates: e2eGates, worktree_setup: worktreeSetup } = repoConfig;
+      const prior = repoStates[alias];
+      const recordFailure = (detail: string) =>
+        failures.push(isMultiRepo ? `Repo "${alias}" E2E gates failed:\n${detail}` : detail);
 
-      if (singleRepo && singleConfig.e2e_gates.length > 0) {
-        state.stage = "e2e_gates";
-        state.e2e_gates = {
-          status: "running",
-          results: [],
-        };
-        persistState();
-
-        log(`Running ${singleConfig.e2e_gates.length} e2e gate(s) on ${singleRepo.feature_branch}`);
-        const singleAliasLabel = singleAlias ?? "default";
-        let singleE2eResult: GateRunResult;
-        try {
-          singleE2eResult = await runE2eGates({
-            repoRoot: singleRepo.path,
-            worktreeRoot: resolve(singleRepo.path, singleConfig.engine.worktree_root),
-            runId: tasksFile.run_id,
-            featureBranch: singleRepo.feature_branch,
-            worktreeSetup: singleConfig.worktree_setup,
-            e2eGates: singleConfig.e2e_gates,
-            usePrimaryCheckout: true,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          log(`[warn] E2E gates for repo "${singleAliasLabel}" failed to run: ${msg}`);
-          singleE2eResult = createE2eInfrastructureFailure(
-            `run E2E gates for repo "${singleAliasLabel}"`,
-            err,
+      if (e2eGates.length === 0) {
+        if (prior?.status === "failed") {
+          recordFailure(
+            "e2e_gates are no longer configured, so the earlier E2E failure cannot be re-verified. Restore the gates and retry.",
           );
-        }
-        e2eResult = singleE2eResult;
-
-        const recordedResults = recordE2eResults(singleE2eResult);
-
-        if (singleE2eResult.passed) {
-          state.e2e_gates = {
-            status: "passed",
-            results: recordedResults,
-          };
         } else {
-          state.e2e_gates = {
-            status: "failed",
-            results: recordedResults,
+          setRepoE2e(alias, { status: "skipped", results: [] });
+        }
+        continue;
+      }
+
+      if (isMultiRepo && prior?.status === "passed") {
+        const head = await runGit(["rev-parse", `refs/heads/${repo.feature_branch}`], repo.path);
+        if (
+          prior.verified_head === head.stdout.trim() &&
+          prior.gate_fingerprint === computeE2eGateFingerprint(e2eGates, worktreeSetup)
+        ) {
+          log(`Keeping verified E2E pass for repo "${alias}"`);
+          continue;
+        }
+      }
+
+      state.stage = "e2e_gates";
+      setRepoE2e(alias, { status: "running", results: prior?.results ?? [] });
+      log(`Running ${e2eGates.length} e2e gate(s) for repo "${alias}" on ${repo.feature_branch}`);
+      const repoKey = getE2eRepoKey(alias);
+      const baseline = await runDetachedE2eBaseline({
+        repoRoot: repo.path,
+        worktreeRoot: repoConfig.engine.worktree_root,
+        runId: tasksFile.run_id,
+        repoAlias: alias,
+        repoKey,
+        featureBranch: repo.feature_branch,
+        worktreeSetup,
+        e2eGates,
+        logsDir,
+        runWithGatePermit: (fn) => gateSem.runExclusive(fn),
+      });
+
+      let result = baseline.result;
+      let repoState: RepoE2eGatesState = {
+        status: "failed",
+        results: baseline.recordedResults,
+        last_log: baseline.logFilename,
+      };
+      const verifiedPass = (head: string) => ({
+        status: "passed" as const,
+        verified_head: head,
+        gate_fingerprint: baseline.gateFingerprint,
+      });
+
+      if (baseline.kind === "passed") {
+        repoState = { ...repoState, ...verifiedPass(baseline.pinnedHeadSha!) };
+      } else if (baseline.kind === "gate_failed" && repoConfig.engine.e2e_auto_heal) {
+        setRepoE2e(alias, { ...repoState, status: "running" });
+        const heal = await runRepoE2eHeal({
+          repoRoot: repo.path,
+          runDir,
+          runId: tasksFile.run_id,
+          repoAlias: alias,
+          featureBranch: repo.feature_branch,
+          pinnedHeadSha: baseline.pinnedHeadSha!,
+          repoConfig,
+          plan: await collectE2ePlanContext({
+            runDir,
+            tasksFile,
+            state,
+            spec,
+            targetRepoAlias: alias,
+            repos: resolvedRepos,
+            pinnedTargetSha: baseline.pinnedHeadSha!,
+          }),
+          baselineFailure: baseline.errorMessage!,
+          baselineLogPath: baseline.logPath,
+          adapters,
+          agentSem,
+          gateSem,
+          mergeLock: getMergeLock(alias),
+          skipReview: options.e2eRetry?.skipReview,
+          onStateChange: ({ healing, lastLog }) =>
+            setRepoE2e(alias, {
+              ...repoState,
+              status: "running",
+              healing,
+              last_log: lastLog ?? repoState.last_log,
+            }),
+          log,
+        });
+        repoState = {
+          ...repoState,
+          healing: heal.healing,
+          last_log: heal.lastLog ?? repoState.last_log,
+        };
+        // Results only change once the fix is published (or the baseline proved flaky).
+        if (heal.healed) {
+          result = heal.passingResults!;
+          repoState = {
+            ...repoState,
+            ...verifiedPass(heal.verifiedHead!),
+            results: recordE2eGateResults(result),
           };
-          const failedSummary = formatGateFailures(singleE2eResult);
-          state.error =
-            failedSummary ||
-            recordedResults
-              .filter((r) => r.exit_code !== 0)
-              .map(
-                (r) =>
-                  `E2E gate failed (exit ${r.exit_code}): ${r.command}${r.output ? `\n${r.output}` : ""}`,
-              )
-              .join("\n\n") ||
-            "E2E gates failed";
-          finalStatus = "partial_failure";
         }
+      }
+      setRepoE2e(alias, repoState);
+
+      if (repoState.status === "failed") {
+        const healError = repoState.healing?.last_error;
+        recordFailure(
+          `${formatGateFailures(result)}${healError ? `\n\nE2E auto-heal failed: ${healError}` : ""}`,
+        );
+      }
+      if (isMultiRepo) {
+        e2eResultsByRepo[alias] = result;
       } else {
-        state.e2e_gates = {
-          status: "skipped",
-          results: [],
-        };
+        e2eResult = result;
       }
-    } else {
-      const repoStates: Record<string, { status: E2eGateStatus; results: E2eGateResult[] }> = {};
-      const aggregatedResults: E2eGateResult[] = [];
-      const failureDetails: string[] = [];
+    }
 
-      const reposWithGates = touchedRepoAliases.filter(
-        (alias) => (repoConfigs.get(alias) ?? config).e2e_gates.length > 0,
-      );
-      if (reposWithGates.length > 0) {
-        state.stage = "e2e_gates";
-        state.e2e_gates = {
-          status: "running",
-          results: [],
-          repos: {},
-        };
-        persistState();
-      }
-
-      for (const alias of touchedRepoAliases) {
-        const repo = resolvedRepos[alias];
-        if (!repo) {
-          continue;
-        }
-        const repoConfig = repoConfigs.get(alias) ?? config;
-        const gates = repoConfig.e2e_gates;
-        if (gates.length === 0) {
-          repoStates[alias] = { status: "skipped", results: [] };
-          continue;
-        }
-
-        log(`Running ${gates.length} e2e gate(s) for repo "${alias}" on ${repo.feature_branch}`);
-        let repoE2eResult: GateRunResult;
-        try {
-          repoE2eResult = await runE2eGates({
-            repoRoot: repo.path,
-            worktreeRoot: resolve(repo.path, repoConfig.engine.worktree_root),
-            runId: tasksFile.run_id,
-            featureBranch: repo.feature_branch,
-            worktreeSetup: repoConfig.worktree_setup,
-            e2eGates: gates,
-            worktreeSuffix: `e2e-${sanitizeRepoAliasForWorktree(alias)}`,
-            usePrimaryCheckout: false,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          log(`[warn] E2E gates for repo "${alias}" failed to run: ${msg}`);
-          repoE2eResult = createE2eInfrastructureFailure(`run E2E gates for repo "${alias}"`, err);
-        }
-        if (!e2eResultsByRepo) {
-          e2eResultsByRepo = {};
-        }
-        e2eResultsByRepo[alias] = repoE2eResult;
-
-        const recorded = recordE2eResults(repoE2eResult);
-        repoStates[alias] = {
-          status: repoE2eResult.passed ? "passed" : "failed",
-          results: recorded,
-        };
-        for (const item of recorded) {
-          aggregatedResults.push({ repo: alias, ...item });
-        }
-
-        if (!repoE2eResult.passed) {
-          const failedSummary =
-            formatGateFailures(repoE2eResult) ||
-            recorded
-              .filter((r) => r.exit_code !== 0)
-              .map(
-                (r) =>
-                  `E2E gate failed (exit ${r.exit_code}): ${r.command}${r.output ? `\n${r.output}` : ""}`,
-              )
-              .join("\n\n") ||
-            "E2E gates failed";
-          failureDetails.push(`Repo "${alias}" E2E gates failed:\n${failedSummary}`);
-        }
-      }
-
-      const anyExecuted = Object.values(repoStates).some(
-        (repoState) => repoState.status !== "skipped",
-      );
-      if (!anyExecuted) {
-        state.e2e_gates = {
-          status: "skipped",
-          results: [],
-          repos: repoStates,
-        };
-      } else if (failureDetails.length > 0) {
-        state.e2e_gates = {
-          status: "failed",
-          results: aggregatedResults,
-          repos: repoStates,
-        };
-        state.error = failureDetails.join("\n\n");
-        finalStatus = "partial_failure";
-      } else {
-        state.e2e_gates = {
-          status: "passed",
-          results: aggregatedResults,
-          repos: repoStates,
-        };
-      }
+    const anyPassed = Object.values(repoStates).some((repoState) => repoState.status === "passed");
+    persistE2e(failures.length > 0 ? "failed" : anyPassed ? "passed" : "skipped");
+    if (failures.length > 0) {
+      state.error = failures.join("\n\n");
+      finalStatus = "partial_failure";
     }
   } else {
     state.e2e_gates = {
@@ -1516,105 +1511,6 @@ export async function runOrchestrator(
   return {
     state,
     e2eResult,
-    ...(isMultiRepo ? { e2eResultsByRepo: e2eResultsByRepo ?? {} } : {}),
+    ...(isMultiRepo ? { e2eResultsByRepo } : {}),
   };
-}
-
-async function runE2eGates(options: {
-  repoRoot: string;
-  worktreeRoot: string;
-  runId: string;
-  featureBranch: string;
-  worktreeSetup: string[];
-  e2eGates: string[];
-  /** Worktree suffix to disambiguate per-repo E2E checkouts (default: "e2e"). */
-  worktreeSuffix?: string;
-  /**
-   * Legacy single-repo shortcut: when true and the primary checkout is on the
-   * feature branch, run gates directly there. Multi-repo runs disable this so
-   * repo-scoped worktree setup always executes in an isolated worktree.
-   */
-  usePrimaryCheckout?: boolean;
-}): Promise<GateRunResult> {
-  const {
-    repoRoot,
-    worktreeRoot,
-    runId,
-    featureBranch,
-    worktreeSetup,
-    e2eGates,
-    worktreeSuffix = "e2e",
-    usePrimaryCheckout = true,
-  } = options;
-  if (usePrimaryCheckout) {
-    const currentBranch = await getCurrentBranch(repoRoot);
-    if (currentBranch === featureBranch) {
-      return runCommands(e2eGates, { cwd: repoRoot });
-    }
-  }
-
-  const e2eWorktreePath = getWorktreePath(resolve(repoRoot, worktreeRoot), runId, worktreeSuffix);
-  if (
-    existsSync(e2eWorktreePath) &&
-    !(await isRegisteredLinkedWorktree(repoRoot, e2eWorktreePath))
-  ) {
-    // Only remove an existing linked worktree registered to this repository; never
-    // delete an unrelated directory or another repository's checkout on a path collision.
-    throw new Error(
-      `Refusing to remove existing path "${e2eWorktreePath}": it is not a registered linked worktree for repository ${repoRoot}`,
-    );
-  }
-  // Always prune stale worktree registrations (even when the directory is already
-  // gone) before creating the E2E checkout.
-  await removeWorktree({ repoRoot, worktreePath: e2eWorktreePath });
-  mkdirSync(dirname(e2eWorktreePath), { recursive: true });
-
-  const addRes = await runGit(
-    ["worktree", "add", "--detach", e2eWorktreePath, featureBranch],
-    repoRoot,
-  );
-  if (addRes.exitCode !== 0) {
-    return {
-      passed: false,
-      matchedGroups: [],
-      results: [
-        {
-          command: `git worktree add --detach ${e2eWorktreePath} ${featureBranch}`,
-          exitCode: addRes.exitCode,
-          stdout: addRes.stdout,
-          stderr: addRes.stderr,
-          passed: false,
-          durationMs: 0,
-          timedOut: false,
-        },
-      ],
-    };
-  }
-
-  try {
-    for (const cmd of worktreeSetup) {
-      const setupRes = await runShellCommand(cmd, e2eWorktreePath);
-      if (setupRes.exitCode !== 0) {
-        return {
-          passed: false,
-          matchedGroups: [],
-          results: [
-            {
-              command: cmd,
-              exitCode: setupRes.exitCode,
-              stdout: setupRes.stdout,
-              stderr: setupRes.stderr,
-              passed: false,
-              durationMs: 0,
-              timedOut: false,
-            },
-          ],
-        };
-      }
-    }
-
-    return await runCommands(e2eGates, { cwd: e2eWorktreePath });
-  } finally {
-    await removeWorktree({ repoRoot, worktreePath: e2eWorktreePath });
-  }
 }
