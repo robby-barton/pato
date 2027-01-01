@@ -44,6 +44,7 @@ export const GLOBAL_OPTIONS: readonly GlobalOptionHelp[] = [
     description: `Override thinking level for all roles (${ThinkingLevelSchema.options.join("|")})`,
   },
   { flag: "-h, --help", description: "Show help for pato or a command" },
+  { flag: "-v, --version", description: "Show version information" },
 ];
 
 const FOREGROUND_OPTION: CommandOptionHelp = {
@@ -326,6 +327,15 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
       JSON_OPTION,
     ],
     examples: ["pato prune --dry-run", "pato prune --older-than 7d --keep 5"],
+  },
+  {
+    name: "version",
+    group: "Maintenance",
+    summary: "Show version information",
+    usage: "pato version [options]",
+    description: "Print the pato version, release channel, and build commit.",
+    options: [JSON_OPTION],
+    examples: ["pato version", "pato version --json"],
   },
 ];
 

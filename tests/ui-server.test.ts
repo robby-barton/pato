@@ -6,6 +6,13 @@ import { join } from "node:path";
 import { runGit } from "../src/engine/git.ts";
 import { type StateFileInput, StateFileSchema } from "../src/schemas.ts";
 import {
+  clearEmbeddedUiAssets,
+  getEmbeddedUiAssets,
+  registerEmbeddedUiAssets,
+} from "../src/ui/embedded-assets.ts";
+import {
+  getMissingUiBundleWarning,
+  hasUiBundle,
   resolveUiStaticDir,
   type StartUiServerOptions,
   startUiServer,
@@ -19,6 +26,7 @@ const tempDirs: string[] = [];
 const handles: UiServerHandle[] = [];
 
 afterEach(() => {
+  clearEmbeddedUiAssets();
   for (const handle of handles.splice(0)) handle.stop();
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -453,6 +461,124 @@ describe("static assets", () => {
     const post = await get(handle, "/", { method: "POST" });
     expect(post.status).toBe(405);
     expect(post.headers.get("allow")).toBe("GET, HEAD");
+  });
+});
+
+test("serves index.html for client-side routes from staticDir", async () => {
+  const staticDir = tempDir();
+  mkdirSync(join(staticDir, "assets"));
+  writeFileSync(join(staticDir, "index.html"), "<h1>spa</h1>");
+  writeFileSync(join(staticDir, "assets", "index-abc.js"), "console.log(2);");
+  const handle = start({ runsDir: tempDir(), staticDir });
+
+  const route = await get(handle, "/runs/123");
+  expect(route).toMatchObject({ status: 200, text: "<h1>spa</h1>" });
+  expect(route.headers.get("content-type")).toContain("text/html");
+  const asset = await get(handle, "/assets/index-abc.js");
+  expect(asset.headers.get("content-type")).toContain("javascript");
+  expect(asset.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+  for (const path of ["/sw.js", "/manifest.webmanifest", "/icons/nope", "/assets/nope"]) {
+    expect({ path, status: (await get(handle, path)).status }).toEqual({ path, status: 404 });
+  }
+});
+
+describe("embedded assets", () => {
+  /** Registers one file per URL path, each containing its own URL path. */
+  function registerAssets(): void {
+    const dir = tempDir();
+    // Bundler-style flat names, so that URL paths cannot be mistaken for disk paths.
+    const files = {
+      "index.html": "index-1.html",
+      "/sw.js": "sw-2.js",
+      "./manifest.webmanifest": "manifest-3.webmanifest",
+      "icons\\apple-touch-icon.png": "icon-4.png",
+      "/assets/index-abc.js": "index-5.js",
+    };
+    registerEmbeddedUiAssets(
+      Object.fromEntries(
+        Object.entries(files).map(([key, filename]) => {
+          writeFileSync(join(dir, filename), `embedded ${filename}`);
+          return [key, join(dir, filename)];
+        }),
+      ),
+    );
+  }
+
+  test("normalizes keys to URL paths and stores a copy until cleared", () => {
+    const assets = { "index.html": "/a", "/sw.js": "/b", "./icons\\icon.png": "/c" };
+    registerEmbeddedUiAssets(assets);
+    assets["index.html"] = "/changed";
+
+    expect(getEmbeddedUiAssets()).toEqual({
+      "/index.html": "/a",
+      "/sw.js": "/b",
+      "/icons/icon.png": "/c",
+    });
+    clearEmbeddedUiAssets();
+    expect(getEmbeddedUiAssets()).toBeNull();
+  });
+
+  test("serves registered files with static headers and SPA fallback", async () => {
+    registerAssets();
+    const handle = start({ runsDir: tempDir() });
+
+    const immutable = "public, max-age=31536000, immutable";
+    for (const [path, filename, type, cache] of [
+      ["/", "index-1.html", "text/html", null],
+      ["/runs/123", "index-1.html", "text/html", null],
+      ["/sw.js", "sw-2.js", "application/javascript; charset=utf-8", "no-cache"],
+      [
+        "/manifest.webmanifest",
+        "manifest-3.webmanifest",
+        "application/manifest+json; charset=utf-8",
+        null,
+      ],
+      ["/icons/apple-touch-icon.png", "icon-4.png", "image/png", null],
+      ["/assets/index-abc.js", "index-5.js", "javascript", immutable],
+    ] as const) {
+      const res = await get(handle, path);
+      expect({ path, status: res.status, text: res.text }).toEqual({
+        path,
+        status: 200,
+        text: `embedded ${filename}`,
+      });
+      expect(res.headers.get("content-type")).toContain(type);
+      expect(res.headers.get("cache-control")).toBe(cache);
+    }
+  });
+
+  test("returns 404 for missing files", async () => {
+    registerEmbeddedUiAssets({ "/index.html": join(tempDir(), "index.html") });
+    const handle = start({ runsDir: tempDir() });
+
+    for (const path of [
+      "/assets",
+      "/assets/nope.js",
+      "/assets/nope",
+      "/icons/nope.png",
+      "/icons/nope",
+      "/sw.js",
+      "/manifest.webmanifest",
+      "/nope.js",
+      "/api/nope",
+    ]) {
+      expect({ path, status: (await get(handle, path)).status }).toEqual({ path, status: 404 });
+    }
+  });
+
+  test("counts as a UI bundle unless staticDir is overridden", async () => {
+    registerAssets();
+    const staticDir = tempDir();
+
+    expect(hasUiBundle()).toBe(true);
+    expect(getMissingUiBundleWarning()).toBeNull();
+    expect(hasUiBundle(staticDir)).toBe(false);
+    expect(getMissingUiBundleWarning(staticDir)).toContain(staticDir);
+
+    writeFileSync(join(staticDir, "index.html"), "<h1>override</h1>");
+    const handle = start({ runsDir: tempDir(), staticDir });
+    expect((await get(handle, "/")).text).toBe("<h1>override</h1>");
+    expect((await get(handle, "/sw.js")).status).toBe(404);
   });
 });
 

@@ -3,7 +3,7 @@
  * only mutations are the `POST` run actions and push routes, which require a JSON `Content-Type`.
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveConfigPath } from "../cli.ts";
 import { resolveGlobalAutoApprove } from "../config.ts";
@@ -14,6 +14,7 @@ import {
   type UiActionHandlers,
   type UiActionResponse,
 } from "./actions.ts";
+import { getEmbeddedUiAssets } from "./embedded-assets.ts";
 import { createUiEventsResponse, startUiRunNotificationWatcher } from "./events.ts";
 import { formatUiUrl } from "./lifecycle.ts";
 import { getUiTaskLogs, listUiRunLogs } from "./logs.ts";
@@ -148,14 +149,20 @@ export function resolveUiStaticDir(staticDir?: string): string {
   return staticDir ?? resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/ui");
 }
 
+/** The embedded UI files, unless an explicit `staticDir` overrides them. */
+function embeddedAssetsFor(staticDir?: string): Record<string, string> | null {
+  return staticDir === undefined ? getEmbeddedUiAssets() : null;
+}
+
 export function hasUiBundle(staticDir?: string): boolean {
+  if (embeddedAssetsFor(staticDir)) return true;
   return existsSync(join(resolveUiStaticDir(staticDir), "index.html"));
 }
 
 /** The warning to print when the web UI has not been built, or `null` when it has. */
 export function getMissingUiBundleWarning(staticDir?: string): string | null {
+  if (hasUiBundle(staticDir)) return null;
   const resolved = resolveUiStaticDir(staticDir);
-  if (hasUiBundle(resolved)) return null;
   return `Warning: UI bundle not found in ${resolved}; run "bun run ui:build".\n`;
 }
 
@@ -283,15 +290,46 @@ function isWithin(root: string, path: string): boolean {
   return path.startsWith(root + sep);
 }
 
-function serveStatic(staticDir: string, relPath: string): Response {
-  if (!hasUiBundle(staticDir)) {
+/** Whether a missing static path is a client-side route rather than a missing file. */
+function shouldFallbackToIndex(relPath: string): boolean {
+  return extname(relPath) === "" && !/^(assets|icons)(\/|$)/.test(relPath);
+}
+
+function staticHeaders(relPath: string): Record<string, string> {
+  const headers = { ...STATIC_HEADERS.get(relPath) };
+  if (relPath.endsWith(".png")) headers["Content-Type"] = "image/png";
+  // Bundled asset names are content-hashed.
+  if (relPath.startsWith("assets/")) {
+    headers["Cache-Control"] = "public, max-age=31536000, immutable";
+  }
+  return headers;
+}
+
+function serveEmbedded(assets: Record<string, string>, relPath: string): Response {
+  let name = relPath || "index.html";
+  if (!assets[`/${name}`] && shouldFallbackToIndex(name)) name = "index.html";
+  const path = assets[`/${name}`];
+  if (!path) return jsonError(404, "Not found");
+  return new Response(Bun.file(path), { headers: staticHeaders(name) });
+}
+
+function serveStatic(staticDir: string | undefined, relPath: string): Response {
+  const embedded = embeddedAssetsFor(staticDir);
+  if (embedded) return serveEmbedded(embedded, relPath);
+  const dir = resolveUiStaticDir(staticDir);
+  if (!hasUiBundle(dir)) {
     return new Response(PLACEHOLDER_HTML, {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
   }
-  const root = realpathSync(staticDir);
-  const requested = resolve(root, relPath || "index.html");
+  const root = realpathSync(dir);
+  let name = relPath || "index.html";
+  let requested = resolve(root, name);
   if (!isWithin(root, requested)) return jsonError(403, "Forbidden");
+  if (!existsSync(requested) && shouldFallbackToIndex(name)) {
+    name = "index.html";
+    requested = join(root, name);
+  }
   let target: string;
   try {
     target = realpathSync(requested);
@@ -301,15 +339,11 @@ function serveStatic(staticDir: string, relPath: string): Response {
   // A symlink inside the static root may still point outside of it.
   if (!isWithin(root, target)) return jsonError(403, "Forbidden");
   if (!statSync(target).isFile()) return jsonError(404, "Not found");
-  const headers =
-    STATIC_HEADERS.get(relPath) ??
-    (relPath.endsWith(".png") ? { "Content-Type": "image/png" } : undefined);
-  return new Response(Bun.file(target), { headers });
+  return new Response(Bun.file(target), { headers: staticHeaders(name) });
 }
 
 export function startUiServer(options: StartUiServerOptions = {}): UiServerHandle {
   const { host = "127.0.0.1", signal } = options;
-  const staticDir = resolveUiStaticDir(options.staticDir);
   const runsRoot = resolveUiRunsRoot(options);
   const streams = new AbortController();
   const dispatcher = createUiActionDispatcher({
@@ -372,7 +406,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
       return response;
     };
     try {
-      if (!isApi) return serveStatic(staticDir, segments.join("/"));
+      if (!isApi) return serveStatic(options.staticDir, segments.join("/"));
       if (req.method === "GET") {
         // PR checks and capabilities call GitHub, which can outlast Bun's 10s idle timeout.
         if (segments[3] === "pr") server.timeout(req, 0);

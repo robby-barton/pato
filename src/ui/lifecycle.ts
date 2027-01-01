@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { getSelfSpawnCommand, isCompiledBinary } from "../utils/self-spawn.ts";
 
 export const UiStateSchema = z.object({
   pid: z.number().int().positive(),
@@ -221,9 +222,10 @@ export function buildUiChildCommand({
   port,
   execPath = process.execPath,
 }: BuildUiChildCommandOptions): string[] {
+  const args = ["ui", "--foreground", "--host", host, "--port", String(port)];
   // Without an entry script on disk, `execPath` is the CLI itself.
-  const entry = existsSync(cliEntryPath) ? [cliEntryPath] : [];
-  return [execPath, ...entry, "ui", "--foreground", "--host", host, "--port", String(port)];
+  if (!isCompiledBinary({ execPath }) && !existsSync(cliEntryPath)) return [execPath, ...args];
+  return getSelfSpawnCommand(args, { execPath, entryScriptPath: cliEntryPath });
 }
 
 /** Starts the server in the background, returning once it is healthy or has failed to start. */

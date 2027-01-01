@@ -16,7 +16,7 @@ const COMMANDS_BY_GROUP = {
   "Planning & Execution": ["plan", "replan", "approve", "resume", "retry"],
   Inspection: ["status", "list", "show", "logs", "ui"],
   Integration: ["merge", "sync", "pr"],
-  Maintenance: ["abort", "prune"],
+  Maintenance: ["abort", "prune", "version"],
 };
 
 /** The command-specific flags each handler in `src/cli.ts` reads. */
@@ -75,6 +75,7 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
     "-f, --force",
     "--json",
   ],
+  version: ["--json"],
 };
 
 function entryFor(name: string): CommandHelpEntry {
@@ -194,6 +195,7 @@ describe("formatTopLevelHelp", () => {
       "--max-gates",
       "--thinking",
       "-h, --help",
+      "-v, --version",
     ]);
     expect(globals).toContain("--thinking <level>");
     expect(globals).toContain("(off|minimal|low|medium|high|xhigh|max)");
