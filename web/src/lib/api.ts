@@ -14,6 +14,12 @@ import type {
   PlanRunResponse,
   PruneRunsRequest,
   PruneRunsResponse,
+  PushPublicKeyResponse,
+  PushSubscribeResponse,
+  PushSubscriptionPayload,
+  PushTestRequest,
+  PushTestResponse,
+  PushUnsubscribeResponse,
   ReposResponse,
   RunDiffResponse,
   RunLogsResponse,
@@ -187,4 +193,27 @@ export function pruneRuns(
   signal?: AbortSignal,
 ): Promise<PruneRunsResponse> {
   return postJson("/api/runs/prune", options, signal);
+}
+
+export function getPushPublicKey(signal?: AbortSignal): Promise<PushPublicKeyResponse> {
+  return requestJson("/api/push/public-key", signal);
+}
+
+export function subscribePush(
+  subscription: PushSubscriptionPayload,
+  signal?: AbortSignal,
+): Promise<PushSubscribeResponse> {
+  return postJson("/api/push/subscribe", subscription, signal);
+}
+
+export function unsubscribePush(
+  endpoint: string,
+  signal?: AbortSignal,
+): Promise<PushUnsubscribeResponse> {
+  return postJson("/api/push/unsubscribe", { endpoint }, signal);
+}
+
+export function sendTestPush(endpoint?: string, signal?: AbortSignal): Promise<PushTestResponse> {
+  const body: PushTestRequest = { endpoint };
+  return postJson("/api/push/test", body, signal);
 }

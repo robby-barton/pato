@@ -1,6 +1,6 @@
 /**
  * JSON payloads of the `pato ui` API. Mirrors `src/ui/runs.ts`, `src/ui/logs.ts`,
- * `src/ui/actions.ts`, and `src/schemas.ts`; keep them in sync when the API contract changes.
+ * `src/ui/actions.ts`, `src/ui/push.ts`, and `src/schemas.ts`; keep them in sync when the API contract changes.
  */
 export type RunStatus =
   | "planning"
@@ -461,6 +461,38 @@ export interface PruneRunsResponse {
     bytes_reclaimed: number;
     reclaimed_human: string;
   };
+}
+
+export interface PushPublicKeyResponse {
+  enabled: boolean;
+  publicKey: string;
+}
+
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: { p256dh: string; auth: string };
+}
+
+export interface PushSubscribeResponse {
+  ok: boolean;
+  subscribed: boolean;
+}
+
+export interface PushUnsubscribeResponse {
+  ok: boolean;
+  removed: boolean;
+}
+
+export interface PushTestRequest {
+  /** Omitted to notify every stored subscription. */
+  endpoint?: string;
+}
+
+export interface PushTestResponse {
+  sent: number;
+  failed: number;
+  pruned: number;
 }
 
 export type EventStreamStatus = "connecting" | "live" | "reconnecting";
