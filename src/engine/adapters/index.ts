@@ -14,9 +14,12 @@ export {
   type AgentAdapter,
   type AgentRunOptions,
   type AgentRunResult,
+  buildStructuredOutputRepairPrompt,
   extractJsonCandidates,
+  parseOrRepairStructuredOutput,
   parseStructuredOutput,
   StructuredOutputError,
+  type StructuredOutputRepairOptions,
 } from "./types.ts";
 
 export class AdapterRegistry {

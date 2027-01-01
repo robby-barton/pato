@@ -9,7 +9,7 @@ import {
   type TasksFile,
   TasksFileSchema,
 } from "../schemas.ts";
-import { type AdapterRegistry, parseStructuredOutput } from "./adapters/index.ts";
+import { type AdapterRegistry, parseOrRepairStructuredOutput } from "./adapters/index.ts";
 import { prepareDag, renderPlanMarkdown } from "./dag.ts";
 import { createInitialState, readStateFile, writeStateAtomic } from "./runner.ts";
 
@@ -19,6 +19,10 @@ export function getPlanLogPath(runDir: string): string {
 
 export function getPlannerJsonlPath(runDir: string): string {
   return join(runDir, "logs", "planner.jsonl");
+}
+
+export function getPlannerRepairJsonlPath(runDir: string): string {
+  return join(runDir, "logs", "planner-repair.jsonl");
 }
 
 export interface CreateInitialPlanningStateOptions {
@@ -265,7 +269,16 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
     }
 
     const rawTasksFile = PlannerOutputSchema.parse(
-      parseStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema),
+      await parseOrRepairStructuredOutput(plannerResult.rawOutput, PlannerOutputSchema, {
+        adapter: plannerAdapter,
+        cwd: primaryRepo.path,
+        model: config.roles.planner.model,
+        idleTimeoutSec: config.roles.planner.idle_timeout_sec,
+        thinking: config.roles.planner.thinking,
+        systemPrompt: getSystemPrompt("planner"),
+        signal: options.signal,
+        repairLogPath: getPlannerRepairJsonlPath(runDir),
+      }),
     );
     const prepared = prepareDag(rawTasksFile.tasks);
     const tasksFile: TasksFile = TasksFileSchema.parse({
