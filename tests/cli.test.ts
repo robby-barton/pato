@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -20,6 +21,7 @@ import patoExtension, {
   type PiExtensionAPI,
   splitShellArgs,
 } from "../extensions/pi/index.ts";
+import pkg from "../package.json" with { type: "json" };
 import {
   computeShortIdForRun,
   computeShortIdsForRunsDir,
@@ -53,6 +55,7 @@ import {
   type TasksFile,
   type ThinkingLevel,
 } from "../src/schemas.ts";
+import { formatVersionString } from "../src/version.ts";
 
 const tempDirs: string[] = [];
 const originalPatoRunsDir = process.env.PATO_RUNS_DIR;
@@ -213,6 +216,66 @@ describe("CLI helpers", () => {
     expect(globalOptionsIdx).toBeGreaterThan(-1);
     expect(thinkingIdx).toBeGreaterThan(globalOptionsIdx);
     expect(usage).toContain("off|minimal|low|medium|high|xhigh|max");
+  });
+});
+
+describe("CLI version reporting", () => {
+  /** Runs pato from an empty non-git directory with no config file or runs directory. */
+  async function runOutsideRepo(args: string[]) {
+    const cwd = createTempDir("pato-cli-version-");
+    const io = createIoCapture();
+    const code = await runCli(args, {
+      cwd,
+      runsDir: join(cwd, "runs"),
+      globalConfigPath: join(cwd, "config.yaml"),
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    expect(readdirSync(cwd)).toEqual([]);
+    return { code, out: io.getOut(), err: io.getErr() };
+  }
+
+  test.each([[["-v"]], [["--version"]], [["version"]]])(
+    "pato %j prints the version",
+    async (args) => {
+      expect(await runOutsideRepo(args)).toEqual({
+        code: 0,
+        out: `${formatVersionString()}\n`,
+        err: "",
+      });
+    },
+  );
+
+  test.each([[["version", "--json"]], [["--version", "--json"]], [["-v", "--json"]]])(
+    "pato %j prints build info as JSON",
+    async (args) => {
+      const res = await runOutsideRepo(args);
+
+      expect(res.code).toBe(0);
+      expect(res.err).toBe("");
+      expect(JSON.parse(res.out)).toEqual({
+        version: pkg.version,
+        channel: "dev",
+        commit: "dev",
+        buildDate: null,
+      });
+    },
+  );
+
+  test("pato version rejects positional arguments", async () => {
+    const res = await runOutsideRepo(["version", "extra"]);
+
+    expect(res.code).toBe(1);
+    expect(res.out).toBe("");
+    expect(res.err).toContain('Unexpected argument "extra"');
+  });
+
+  test("pato logs <id> -v runs logs rather than printing the version", async () => {
+    const res = await runOutsideRepo(["logs", "missing-run", "-v"]);
+
+    expect(res.code).toBe(1);
+    expect(res.out).toBe("");
+    expect(res.err).toContain("missing-run");
   });
 });
 

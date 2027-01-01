@@ -134,6 +134,8 @@ import {
   stopUiServer,
 } from "./ui/lifecycle.ts";
 import { getMissingUiBundleWarning, startUiServer } from "./ui/server.ts";
+import { getSelfSpawnCommand } from "./utils/self-spawn.ts";
+import { formatVersionString, getBuildInfo } from "./version.ts";
 
 export const STALE_ACTIVE_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
@@ -251,6 +253,7 @@ const BOOLEAN_FLAGS = new Set([
   "--path",
   "--verbose",
   "-v",
+  "--version",
   "--raw",
   "--follow",
   "-f",
@@ -1304,9 +1307,8 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   const logsDir = join(opts.runDir, "logs");
   mkdirSync(logsDir, { recursive: true });
   const daemonLogPath = join(logsDir, "daemon.log");
-  const cliEntryPath = fileURLToPath(import.meta.url);
 
-  const daemonArgs: string[] = [cliEntryPath, "_daemon", opts.runId];
+  const daemonArgs: string[] = ["_daemon", opts.runId];
   if (opts.cliOverrides.maxAgents !== undefined) {
     daemonArgs.push("--max-agents", String(opts.cliOverrides.maxAgents));
   }
@@ -1316,6 +1318,9 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   if (opts.cliOverrides.thinking !== undefined) {
     daemonArgs.push("--thinking", opts.cliOverrides.thinking);
   }
+  const [cmd, ...cmdArgs] = getSelfSpawnCommand(daemonArgs, {
+    entryScriptPath: fileURLToPath(import.meta.url),
+  });
 
   const logFd = openSync(daemonLogPath, "a");
   try {
@@ -1335,7 +1340,7 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
       // leak a parent-provided single-repo gates override into the daemon.
       delete childEnv.PATO_GATES_CONFIG;
     }
-    const child = spawn(process.execPath, daemonArgs, {
+    const child = spawn(cmd!, cmdArgs, {
       cwd: opts.repoRoot,
       detached: true,
       stdio: ["ignore", logFd, logFd],
@@ -1356,9 +1361,8 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   const logsDir = join(opts.runDir, "logs");
   mkdirSync(logsDir, { recursive: true });
   const planLogPath = join(logsDir, "plan.log");
-  const cliEntryPath = fileURLToPath(import.meta.url);
 
-  const plannerArgs: string[] = [cliEntryPath, "_plan", opts.runId];
+  const plannerArgs: string[] = ["_plan", opts.runId];
   if (opts.cliOverrides.autoApprove !== undefined) {
     plannerArgs.push(opts.cliOverrides.autoApprove ? "--auto-approve" : "--no-auto-approve");
   }
@@ -1371,6 +1375,9 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   if (opts.cliOverrides.thinking !== undefined) {
     plannerArgs.push("--thinking", opts.cliOverrides.thinking);
   }
+  const [cmd, ...cmdArgs] = getSelfSpawnCommand(plannerArgs, {
+    entryScriptPath: fileURLToPath(import.meta.url),
+  });
 
   const logFd = openSync(planLogPath, "a");
   try {
@@ -1388,7 +1395,7 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
     } else {
       delete childEnv.PATO_GATES_CONFIG;
     }
-    const child = spawn(process.execPath, plannerArgs, {
+    const child = spawn(cmd!, cmdArgs, {
       cwd: opts.repoRoot,
       detached: true,
       stdio: ["ignore", logFd, logFd],
@@ -5140,7 +5147,19 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
 
   const [command, ...restArgs] = parsed.positionals;
 
+  const printVersion = (): number => {
+    deps.stdout(
+      parsed.flags.get("--json") === true
+        ? `${JSON.stringify(getBuildInfo(), null, 2)}\n`
+        : `${formatVersionString()}\n`,
+    );
+    return 0;
+  };
+
   if (!command) {
+    if (parsed.flags.get("--version") === true || parsed.flags.get("-v") === true) {
+      return printVersion();
+    }
     deps.stdout(getUsageText());
     return 0;
   }
@@ -5218,6 +5237,11 @@ export async function runCli(argv: string[], overrides: CliDependencies = {}): P
           stdinIsTTY: overrides.stdinIsTTY ?? (!captured && Boolean(process.stdin.isTTY)),
         });
       }
+      case "version":
+        if (restArgs.length > 0) {
+          throw new Error(`Unexpected argument "${restArgs[0]}". Usage: pato version [--json]`);
+        }
+        return printVersion();
       case "_plan":
         return await handlePlanWorker(restArgs, parsed.cliOverrides, deps);
       case "_daemon":
