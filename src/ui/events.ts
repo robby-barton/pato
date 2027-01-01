@@ -2,6 +2,7 @@
  * Server-Sent Events for `pato ui`: watches the runs directory and tails `.jsonl` logs.
  * Only directories are watched, so atomic write-and-rename updates keep being reported.
  * The same watching drives the push notifications sent on run state transitions.
+ * Streams also forward the discussion events emitted on an in-memory hub.
  */
 import {
   closeSync,
@@ -27,11 +28,59 @@ import {
   type UiRunSummary,
 } from "./runs.ts";
 
+export type DiscussionSseEventName =
+  | "discussion.updated"
+  | "discussion.delta"
+  | "discussion.tool"
+  | "discussion.done"
+  | "discussion.error";
+
+export interface DiscussionSsePayload {
+  discussionId: string;
+  /** Set for run-scoped discussions, so that `?runId=` streams receive them. */
+  runId?: string;
+  [key: string]: unknown;
+}
+
+type DiscussionListener = (event: DiscussionSseEventName, data: DiscussionSsePayload) => void;
+
+export interface UiEventHub {
+  emit: DiscussionListener;
+  /** Returns a function that removes the listener. */
+  subscribe(listener: DiscussionListener): () => void;
+}
+
+/** Fans discussion events out to the connected streams; nothing is buffered or replayed. */
+export function createUiEventHub(): UiEventHub {
+  const listeners = new Set<DiscussionListener>();
+  return {
+    emit(event, data) {
+      for (const listener of listeners) {
+        try {
+          listener(event, data);
+        } catch {
+          // A closing stream must not keep the other clients from receiving the event.
+        }
+      }
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 export interface UiEventsOptions {
   heartbeatMs?: number;
   debounceMs?: number;
   /** Aborting ends the stream (used on server shutdown). */
   signal?: AbortSignal;
+  /** Source of discussion events. */
+  hub?: UiEventHub;
+  /** Limits the forwarded discussion events to this discussion. */
+  discussionId?: string;
 }
 
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -156,15 +205,17 @@ function resolveTarget(runsRoot: string, rawRunId: string): { runId: string; dir
 
 /**
  * Streams run updates. Without `rawRunId` every run's state is reported; with it, only that
- * run's state plus the entries appended to its `.jsonl` logs.
+ * run's state plus the entries appended to its `.jsonl` logs. Discussion events are limited to
+ * `options.discussionId` when set, else to the followed run's, else all are forwarded.
  */
 export function createUiEventsResponse(
   runsRoot: string,
   rawRunId: string | undefined,
   options: UiEventsOptions = {},
 ): Response {
-  const { heartbeatMs = 15_000, debounceMs = 50, signal } = options;
+  const { heartbeatMs = 15_000, debounceMs = 50, signal, hub, discussionId } = options;
   const target = rawRunId === undefined ? null : resolveTarget(runsRoot, rawRunId);
+  if (discussionId !== undefined) assertSafeId(discussionId, "discussion ID");
 
   const watchers = createDirWatchers(debounceMs, () => sync(false));
   /** Run directory name → last seen `state.json` content (`""` when unreadable). */
@@ -174,10 +225,18 @@ export function createUiEventsResponse(
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array>;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let unsubscribe: (() => void) | undefined;
 
   const write = (frame: string): void => controller.enqueue(encoder.encode(frame));
   const send = (event: string, data: unknown): void =>
     write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+  const forward = (event: DiscussionSseEventName, data: DiscussionSsePayload): void => {
+    if (discussionId !== undefined) {
+      if (data.discussionId !== discussionId) return;
+    } else if (target && data.runId !== target.runId) return;
+    send(event, data);
+  };
 
   const syncState = (dirName: string, seeding: boolean): void => {
     const content = readState(runsRoot, dirName);
@@ -263,6 +322,7 @@ export function createUiEventsResponse(
 
   const teardown = (): void => {
     clearInterval(heartbeat);
+    unsubscribe?.();
     watchers.close();
     signal?.removeEventListener("abort", abort);
   };
@@ -278,6 +338,7 @@ export function createUiEventsResponse(
       signal?.addEventListener("abort", abort);
       sync(true);
       send("connected", { run_id: target?.runId ?? null, timestamp: new Date().toISOString() });
+      unsubscribe = hub?.subscribe(forward);
       heartbeat = setInterval(() => write(": ping\n\n"), heartbeatMs);
     },
     cancel: teardown,

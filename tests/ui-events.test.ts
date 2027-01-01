@@ -5,9 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { computeRunHash } from "../src/engine/run-id.ts";
 import { StateFileSchema } from "../src/schemas.ts";
-import { createUiEventsResponse } from "../src/ui/events.ts";
+import {
+  createUiEventHub,
+  createUiEventsResponse,
+  type DiscussionSseEventName,
+  type UiEventHub,
+  type UiEventsOptions,
+} from "../src/ui/events.ts";
 import { getUiTaskLogs, type UiLogEntry } from "../src/ui/logs.ts";
-import { listUiRuns, type UiRunSummary } from "../src/ui/runs.ts";
+import { listUiRuns, UiApiError, type UiRunSummary } from "../src/ui/runs.ts";
 import { startUiServer, type UiServerHandle } from "../src/ui/server.ts";
 
 const RUN_ID = "20260301-000000-events-run";
@@ -359,5 +365,145 @@ describe("createUiEventsResponse", () => {
     expect((await stream.next())?.event).toBe("ping");
     shutdown.abort();
     while (await stream.next()) {}
+  });
+});
+
+/** A hub that counts the listeners still subscribed. */
+function trackHub() {
+  const inner = createUiEventHub();
+  let active = 0;
+  const hub: UiEventHub = {
+    emit: inner.emit,
+    subscribe(listener) {
+      active++;
+      const unsubscribe = inner.subscribe(listener);
+      return () => {
+        active--;
+        unsubscribe();
+      };
+    },
+  };
+  return { hub, active: () => active };
+}
+
+describe("discussion events", () => {
+  const EVENTS: DiscussionSseEventName[] = [
+    "discussion.updated",
+    "discussion.delta",
+    "discussion.tool",
+    "discussion.done",
+    "discussion.error",
+  ];
+
+  function open(runsRoot: string, runId: string | undefined, options: UiEventsOptions) {
+    const shutdown = new AbortController();
+    clients.push(shutdown);
+    const res = createUiEventsResponse(runsRoot, runId, { ...options, signal: shutdown.signal });
+    return { res, shutdown, ...sseReader(res.body!) };
+  }
+
+  /** Ends the stream and returns everything it received after `connected`. */
+  async function drain(stream: ReturnType<typeof open>) {
+    stream.shutdown.abort();
+    while (await stream.next()) {}
+    return stream.seen.slice(1).map((e) => ({ event: e.event, data: e.data as unknown }));
+  }
+
+  test("delivers emitted events to connected clients as SSE frames", async () => {
+    const hub = createUiEventHub();
+    const runsRoot = tempDir();
+    const responses = [1, 2].map(() => createUiEventsResponse(runsRoot, undefined, { hub }));
+    const payload = { discussionId: "disc-a", delta: "line one\nline two" };
+
+    for (const res of responses) {
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      expect(decoder.decode((await reader.read()).value)).toStartWith("event: connected\n");
+      hub.emit("discussion.delta", payload);
+      expect(decoder.decode((await reader.read()).value)).toBe(
+        `event: discussion.delta\ndata: ${JSON.stringify(payload)}\n\n`,
+      );
+      await reader.cancel();
+    }
+  });
+
+  test("filters by discussionId, then by runId, and otherwise forwards everything", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot, RUN_ID);
+    const hub = createUiEventHub();
+    const shortId = computeRunHash(RUN_ID).slice(0, 7);
+
+    const all = open(runsRoot, undefined, { hub });
+    const byRun = open(runsRoot, shortId, { hub });
+    const byDiscussion = open(runsRoot, undefined, { hub, discussionId: "disc-b" });
+    // `discussionId` takes precedence over the run.
+    const byBoth = open(runsRoot, RUN_ID, { hub, discussionId: "disc-b" });
+
+    const payloads = [
+      { discussionId: "disc-a", runId: RUN_ID, seq: 1 },
+      { discussionId: "disc-b", runId: OTHER_ID, seq: 2 },
+      { discussionId: "disc-c", seq: 3 },
+    ];
+    const emitted = EVENTS.flatMap((event) => payloads.map((data) => ({ event, data })));
+    for (const { event, data } of emitted) hub.emit(event, data);
+
+    const only = (discussionId: string) =>
+      emitted.filter((e) => e.data.discussionId === discussionId);
+    expect(await drain(all)).toEqual(emitted);
+    expect(await drain(byRun)).toEqual(only("disc-a"));
+    expect(await drain(byDiscussion)).toEqual(only("disc-b"));
+    expect(await drain(byBoth)).toEqual(only("disc-b"));
+  });
+
+  test("rejects unsafe discussion IDs", () => {
+    const { hub, active } = trackHub();
+    for (const discussionId of ["", "..", "../x", "a/b", "a\\b", "-flag", "a\nb", "a\u0000b"]) {
+      let error: unknown;
+      try {
+        createUiEventsResponse(tempDir(), undefined, { hub, discussionId });
+      } catch (err) {
+        error = err;
+      }
+      expect(error).toBeInstanceOf(UiApiError);
+      expect(error).toMatchObject({ status: 400, code: "INVALID_ID" });
+    }
+    expect(active()).toBe(0);
+  });
+
+  test("unsubscribes on cancel and abort without disturbing other streams", async () => {
+    const runsRoot = tempDir();
+    const { hub, active } = trackHub();
+    const cancelled = createUiEventsResponse(runsRoot, undefined, { hub });
+    const aborted = open(runsRoot, undefined, { hub });
+    const remaining = open(runsRoot, undefined, { hub });
+    expect(active()).toBe(3);
+
+    await cancelled.body!.cancel();
+    expect(active()).toBe(2);
+    aborted.shutdown.abort();
+    expect(active()).toBe(1);
+
+    hub.emit("discussion.done", { discussionId: "disc-a" });
+    expect(await drain(aborted)).toEqual([]);
+    expect(await drain(remaining)).toEqual([
+      { event: "discussion.done", data: { discussionId: "disc-a" } },
+    ]);
+    expect(active()).toBe(0);
+  });
+
+  test("keeps delivering when a listener throws, and allows emitting with none", () => {
+    const hub = createUiEventHub();
+    expect(() => hub.emit("discussion.updated", { discussionId: "nobody" })).not.toThrow();
+
+    const received: string[] = [];
+    const unsubscribeThrowing = hub.subscribe(() => {
+      throw new TypeError("Controller is already closed");
+    });
+    const unsubscribe = hub.subscribe((_event, data) => received.push(data.discussionId));
+    hub.emit("discussion.error", { discussionId: "first" });
+    unsubscribe();
+    unsubscribeThrowing();
+    hub.emit("discussion.error", { discussionId: "second" });
+    expect(received).toEqual(["first"]);
   });
 });
