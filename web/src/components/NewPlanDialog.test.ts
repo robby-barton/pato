@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import * as React from "react";
+import { type ComponentProps, createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { DiscoveredRepo } from "../lib/types.ts";
-import { NewPlanForm } from "./NewPlanDialog.tsx";
+import { NewPlanDialog, NewPlanForm } from "./NewPlanDialog.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
-import { Dialog } from "./ui/dialog.tsx";
+import { Dialog, DialogTrigger } from "./ui/dialog.tsx";
 
 const repo = (
   name: string,
@@ -132,5 +133,172 @@ describe("NewPlanForm repository selection", () => {
     expect(submitButton(html)).toBeDefined();
     expect(submitButton(html)).not.toContain('disabled=""');
     expect(html).not.toContain(hint);
+  });
+});
+
+type AnyProps = Record<string, unknown> & { children?: ReactNode };
+
+/** Depth-first search of an unrendered element tree. */
+function findElement(node: ReactNode, type: unknown): AnyProps | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, type);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (!isValidElement<AnyProps>(node)) return undefined;
+  return node.type === type ? node.props : findElement(node.props.children, type);
+}
+
+type DialogProps = ComponentProps<typeof NewPlanDialog>;
+
+/**
+ * Runs `NewPlanDialog`'s hooks without a DOM, which the static renderer cannot do: it skips
+ * effects and portal content. Each `render` returns the element tree and then runs due effects.
+ */
+function mountDialog() {
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const slots: unknown[] = [];
+  let index = 0;
+  let effects: Array<() => void> = [];
+  const slot = <T>(initial: () => T): [number, T] => {
+    const at = index++;
+    if (!(at in slots)) slots[at] = initial();
+    return [at, slots[at] as T];
+  };
+  const dispatcher = {
+    useState(initial: unknown) {
+      const [at, value] = slot(() => initial);
+      const set = (next: unknown) => {
+        slots[at] = typeof next === "function" ? next(slots[at]) : next;
+      };
+      return [value, set];
+    },
+    useRef: (initial: unknown) => slot(() => ({ current: initial }))[1],
+    useEffect(effect: () => void, deps: unknown[]) {
+      const [at, previous] = slot<unknown[] | null>(() => null);
+      if (!previous || deps.some((dep, i) => !Object.is(dep, previous[i]))) effects.push(effect);
+      slots[at] = deps;
+    },
+  };
+  return (props: DialogProps) => {
+    const outer = internals.H;
+    internals.H = dispatcher;
+    index = 0;
+    const tree = NewPlanDialog(props);
+    internals.H = outer;
+    for (const effect of effects) effect();
+    effects = [];
+    return tree;
+  };
+}
+
+describe("NewPlanDialog", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  /** Serves the dialog's requests, and collects the bodies of the plan requests. */
+  function serveApi() {
+    const planned: unknown[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/repos") {
+        return Response.json({ repos: [repo("api", "/work/fetched", "~/fetched", true)] });
+      }
+      if (path === "/api/config") return Response.json({ auto_approve: false });
+      planned.push(JSON.parse(String(init?.body)));
+      return Response.json({ ok: true, run_id: "run-1" });
+    }) as typeof fetch;
+    return planned;
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const shown = (tree: ReactNode) => ({
+    open: findElement(tree, Dialog)?.open,
+    trigger: findElement(tree, DialogTrigger) !== undefined,
+    repo: findElement(tree, NewPlanForm)?.repo,
+    prompt: findElement(tree, "textarea")?.value,
+  });
+  const submit = async (tree: ReactNode) => {
+    const onSubmit = findElement(tree, NewPlanForm)?.onSubmit as (event: unknown) => Promise<void>;
+    await onSubmit({ preventDefault: () => {} });
+  };
+
+  test("pre-fills a controlled handoff and submits its discussionId", async () => {
+    const planned = serveApi();
+    const onOpenChange = mock();
+    const onCreated = mock();
+    const render = mountDialog();
+    const props: DialogProps = {
+      recentRepos: ["/work/recent"],
+      onCreated,
+      onOpenChange,
+      open: false,
+      hideTrigger: true,
+    };
+    render(props);
+    const opened: DialogProps = {
+      ...props,
+      open: true,
+      initialPrompt: "Synthesized plan",
+      initialRepo: "/work/discussed",
+      discussionId: "disc-7",
+    };
+    render(opened);
+    await settle();
+    const tree = render(opened);
+
+    expect(shown(tree)).toEqual({
+      open: true,
+      trigger: false,
+      repo: "/work/discussed",
+      prompt: "Synthesized plan",
+    });
+
+    await submit(tree);
+    expect(planned).toEqual([
+      { prompt: "Synthesized plan", repo: "/work/discussed", discussionId: "disc-7" },
+    ]);
+    expect(onOpenChange.mock.calls).toEqual([[false]]);
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+
+  test("takes the fetched default repository without an initialRepo", async () => {
+    serveApi();
+    const render = mountDialog();
+    const props = { recentRepos: [], onCreated: () => {}, open: true, initialPrompt: "Follow up" };
+    render(props);
+    await settle();
+
+    expect(shown(render(props))).toMatchObject({ repo: "/work/fetched", prompt: "Follow up" });
+  });
+
+  test("opens from its own trigger when uncontrolled", async () => {
+    const planned = serveApi();
+    const render = mountDialog();
+    const props = { recentRepos: ["/work/recent"], onCreated: () => {} };
+    const closed = render(props);
+    expect(shown(closed)).toMatchObject({ open: false, trigger: true });
+
+    const dialog = findElement(closed, Dialog)!;
+    (dialog.onOpenChange as (open: boolean) => void)(true);
+    render(props);
+    await settle();
+    const opened = render(props);
+    expect(shown(opened)).toMatchObject({ open: true, repo: "/work/recent", prompt: "" });
+
+    const textarea = findElement(opened, "textarea")!;
+    (textarea.onChange as (event: unknown) => void)({ target: { value: "Add search" } });
+    await submit(render(props));
+
+    expect(planned).toEqual([{ prompt: "Add search", repo: "/work/recent" }]);
+    expect(shown(render(props)).open).toBe(false);
   });
 });

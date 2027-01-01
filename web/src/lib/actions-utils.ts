@@ -192,14 +192,17 @@ export function buildPlanRequest(input: {
   base: string;
   thinking: ThinkingLevel | "";
   autoApprove?: boolean;
+  discussionId?: string;
 }): PlanRunRequest {
   const base = input.base.trim();
+  const discussionId = input.discussionId?.trim();
   return {
     prompt: input.prompt.trim(),
     repo: input.repo.trim(),
     ...(base ? { base } : {}),
     ...(input.thinking ? { thinking: input.thinking } : {}),
     ...(input.autoApprove !== undefined ? { autoApprove: input.autoApprove } : {}),
+    ...(discussionId ? { discussionId } : {}),
   };
 }
 
