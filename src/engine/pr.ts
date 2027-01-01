@@ -1086,10 +1086,40 @@ export function formatRequiredChecksReason(
     : `pull request ${url} is not mergeable: ${problems.join("; ")}`;
 }
 
+const NO_CHECKS_REPORTED = /no (?:required )?checks reported/i;
+const GH_CHECK_BUCKETS: ReadonlySet<string> = new Set([
+  "pass",
+  "fail",
+  "pending",
+  "skipping",
+  "cancel",
+]);
+
+/**
+ * Parses the `<name>\t<bucket>\t...` rows `gh pr checks` prints without `--json`. Returns null
+ * when there are no rows or any row is not a check, so unreadable output never counts as passed.
+ */
+function parsePrChecksTabOutput(stdout: string): PrRequiredCheck[] | null {
+  const checks: PrRequiredCheck[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (line.trim() === "") {
+      continue;
+    }
+    const [rawName = "", bucket = ""] = line.split("\t");
+    const name = rawName.trim();
+    if (name === "" || !GH_CHECK_BUCKETS.has(bucket)) {
+      return null;
+    }
+    checks.push({ name, state: "", bucket: bucket as PrCheckBucket });
+  }
+  return checks.length > 0 ? checks : null;
+}
+
 /**
  * Reads and evaluates a PR's required checks; a string result describes why they could not be
- * verified. `gh pr checks` exits non-zero for failed or pending checks, so JSON output is
- * trusted whatever the exit code.
+ * verified. `gh pr checks` exits non-zero for failed or pending checks, so readable output is
+ * trusted whatever the exit code. Older `gh` releases lack `--json`, so their tab-separated
+ * output is read instead.
  */
 async function fetchRequiredPrChecks(
   runner: PrCommandRunner,
@@ -1110,10 +1140,26 @@ async function fetchRequiredPrChecks(
   if (res.exitCode === 0) {
     return `unexpected output: ${redactCredentials(res.stdout.trim())}`;
   }
-  if (/no (?:required )?checks reported/i.test(`${res.stderr}\n${res.stdout}`)) {
+  const output = `${res.stderr}\n${res.stdout}`;
+  if (NO_CHECKS_REPORTED.test(output)) {
     return evaluateRequiredPrChecks([]);
   }
-  return describeFailure(res);
+  if (!/unknown flag:\s*--json/i.test(output)) {
+    return describeFailure(res);
+  }
+
+  const fallback = await runner.runGh(args, cwd);
+  const checks = parsePrChecksTabOutput(fallback.stdout);
+  if (checks !== null) {
+    return evaluateRequiredPrChecks(checks);
+  }
+  if (NO_CHECKS_REPORTED.test(`${fallback.stderr}\n${fallback.stdout}`)) {
+    return evaluateRequiredPrChecks([]);
+  }
+  if (fallback.exitCode === 0) {
+    return `unexpected output: ${redactCredentials(fallback.stdout.trim()) || "(empty)"}`;
+  }
+  return describeFailure(fallback);
 }
 
 // ============================================================================
