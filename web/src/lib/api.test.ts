@@ -15,11 +15,15 @@ import {
   fetchRuns,
   fetchTaskLogs,
   fetchUiConfig,
+  getPushPublicKey,
   mergeRun,
   mergeRunPr,
   planRun,
   pruneRuns,
+  sendTestPush,
+  subscribePush,
   syncRunAction,
+  unsubscribePush,
 } from "./api.ts";
 import { formatBytes, formatRelativeTime, formatStatusLabel, formatTimestamp } from "./format.ts";
 
@@ -393,6 +397,59 @@ describe("api mutations", () => {
     expect(extractApiErrorMessage(409, { error: "Run is locked" })).toBe("Run is locked");
     for (const body of [null, undefined, "boom", {}, { error: 7 }, { error: "" }]) {
       expect(extractApiErrorMessage(500, body)).toBe("Request failed with status 500");
+    }
+  });
+});
+
+describe("api push", () => {
+  const endpoint = "https://push.example.com/send/device-1";
+
+  test("getPushPublicKey GETs the public key with the signal", async () => {
+    const body = { enabled: true, publicKey: "BPublicKey" };
+    stubFetch(() => Response.json(body));
+    const { signal } = new AbortController();
+
+    expect(await getPushPublicKey(signal)).toEqual(body);
+
+    expect(calls.map((call) => call.url)).toEqual(["/api/push/public-key"]);
+    expect(calls[0]?.init?.method).toBeUndefined();
+    expect(calls[0]?.init?.signal).toBe(signal);
+  });
+
+  test("POSTs JSON to the subscribe, unsubscribe, and test endpoints", async () => {
+    const { signal } = new AbortController();
+    const subscription = {
+      endpoint,
+      expirationTime: null,
+      keys: { p256dh: "client-public-key", auth: "client-auth-secret" },
+    };
+    const responses = [
+      { ok: true, subscribed: true },
+      { ok: true, removed: false },
+      { sent: 3, failed: 2, pruned: 1 },
+      { sent: 5, failed: 0, pruned: 0 },
+    ];
+    let next = 0;
+    stubFetch(() => Response.json(responses[next++]));
+
+    expect([
+      await subscribePush(subscription, signal),
+      await unsubscribePush(endpoint, signal),
+      await sendTestPush(endpoint, signal),
+      await sendTestPush(undefined, signal),
+    ]).toEqual(responses);
+
+    expect(
+      calls.map(({ url, init }) => [url, init?.method, JSON.parse(String(init?.body))]),
+    ).toEqual([
+      ["/api/push/subscribe", "POST", subscription],
+      ["/api/push/unsubscribe", "POST", { endpoint }],
+      ["/api/push/test", "POST", { endpoint }],
+      ["/api/push/test", "POST", {}],
+    ]);
+    for (const { init } of calls) {
+      expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
+      expect(init?.signal).toBe(signal);
     }
   });
 });

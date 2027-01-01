@@ -1,6 +1,7 @@
 /**
  * Server-Sent Events for `pato ui`: watches the runs directory and tails `.jsonl` logs.
  * Only directories are watched, so atomic write-and-rename updates keep being reported.
+ * The same watching drives the push notifications sent on run state transitions.
  */
 import {
   closeSync,
@@ -15,7 +16,16 @@ import {
 import { dirname, join } from "node:path";
 import { parseLogFilename } from "../engine/logs-discovery.ts";
 import { createUiJsonlParser } from "./logs.ts";
-import { assertSafeId, getUiRunSummary, resolveUiRun, UiApiError } from "./runs.ts";
+import type { PushNotificationPayload } from "./push.ts";
+import {
+  assertSafeId,
+  getUiRunSummary,
+  listUiRuns,
+  resolveUiRun,
+  UiApiError,
+  type UiDisplayStatus,
+  type UiRunSummary,
+} from "./runs.ts";
 
 export interface UiEventsOptions {
   heartbeatMs?: number;
@@ -75,6 +85,63 @@ function readBytes(path: string, start: number, end: number): Uint8Array {
   }
 }
 
+/** A run's `state.json` content; `""` when it is not written yet, unreadable, or gone. */
+function readState(runsRoot: string, dirName: string): string {
+  try {
+    return readFileSync(join(runsRoot, dirName, "state.json"), "utf-8");
+  } catch {
+    return "";
+  }
+}
+
+/** Directory watchers whose events are debounced into a single `onChange`. */
+function createDirWatchers(debounceMs: number, onChange: () => void) {
+  const watchers = new Map<string, FSWatcher>();
+  let debounce: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+
+  const schedule = (): void => {
+    if (closed || debounce !== undefined) return;
+    debounce = setTimeout(() => {
+      debounce = undefined;
+      onChange();
+    }, debounceMs);
+  };
+
+  return {
+    /** Watches `dir` if it exists, recording it in `active`. */
+    watchDir(active: Set<string>, dir: string, isRelevant: (filename: string) => boolean): void {
+      if (!isDirectory(dir)) return;
+      active.add(dir);
+      if (watchers.has(dir)) return;
+      try {
+        const watcher = watch(dir, (_event, filename) => {
+          if (!filename || isRelevant(filename)) schedule();
+        });
+        // The directory may be removed while watched; the parent's watcher reports that.
+        watcher.on("error", () => {});
+        watchers.set(dir, watcher);
+      } catch {
+        // Removed since the check above.
+      }
+    },
+    /** Closes the watchers of directories not in `active`. */
+    retain(active: Set<string>): void {
+      for (const [dir, watcher] of watchers) {
+        if (active.has(dir)) continue;
+        watcher.close();
+        watchers.delete(dir);
+      }
+    },
+    close(): void {
+      closed = true;
+      clearTimeout(debounce);
+      for (const watcher of watchers.values()) watcher.close();
+      watchers.clear();
+    },
+  };
+}
+
 /** The run a `?runId=` stream follows; a run that does not exist yet is awaited by name. */
 function resolveTarget(runsRoot: string, rawRunId: string): { runId: string; dirName: string } {
   assertSafeId(rawRunId, "run ID");
@@ -99,7 +166,7 @@ export function createUiEventsResponse(
   const { heartbeatMs = 15_000, debounceMs = 50, signal } = options;
   const target = rawRunId === undefined ? null : resolveTarget(runsRoot, rawRunId);
 
-  const watchers = new Map<string, FSWatcher>();
+  const watchers = createDirWatchers(debounceMs, () => sync(false));
   /** Run directory name → last seen `state.json` content (`""` when unreadable). */
   const states = new Map<string, string>();
   /** Log filename → cursor; only used when following a single run. */
@@ -107,49 +174,13 @@ export function createUiEventsResponse(
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array>;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let debounce: ReturnType<typeof setTimeout> | undefined;
-  let closed = false;
 
   const write = (frame: string): void => controller.enqueue(encoder.encode(frame));
   const send = (event: string, data: unknown): void =>
     write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-  const schedule = (): void => {
-    if (closed || debounce !== undefined) return;
-    debounce = setTimeout(() => {
-      debounce = undefined;
-      sync(false);
-    }, debounceMs);
-  };
-
-  /** Watches `dir` if it exists, recording it in `active`. */
-  const watchDir = (
-    active: Set<string>,
-    dir: string,
-    isRelevant: (filename: string) => boolean,
-  ): void => {
-    if (!isDirectory(dir)) return;
-    active.add(dir);
-    if (watchers.has(dir)) return;
-    try {
-      const watcher = watch(dir, (_event, filename) => {
-        if (!filename || isRelevant(filename)) schedule();
-      });
-      // The directory may be removed while watched; the parent's watcher reports that.
-      watcher.on("error", () => {});
-      watchers.set(dir, watcher);
-    } catch {
-      // Removed since the check above.
-    }
-  };
-
   const syncState = (dirName: string, seeding: boolean): void => {
-    let content = "";
-    try {
-      content = readFileSync(join(runsRoot, dirName, "state.json"), "utf-8");
-    } catch {
-      // Not written yet, or vanished.
-    }
+    const content = readState(runsRoot, dirName);
     if (states.get(dirName) === content) return;
     states.set(dirName, content);
     if (seeding) return;
@@ -206,18 +237,18 @@ export function createUiEventsResponse(
   const sync = (seeding: boolean): void => {
     const active = new Set<string>();
     // Until the runs directory exists, watch its parent for it to appear.
-    watchDir(active, isDirectory(runsRoot) ? runsRoot : dirname(runsRoot), () => true);
+    watchers.watchDir(active, isDirectory(runsRoot) ? runsRoot : dirname(runsRoot), () => true);
 
     const dirNames = (target ? [target.dirName] : listDir(runsRoot)).filter((name) =>
       isDirectory(join(runsRoot, name)),
     );
     for (const dirName of dirNames) {
       const runDir = join(runsRoot, dirName);
-      watchDir(active, runDir, (name) => name === "state.json" || name === "logs");
+      watchers.watchDir(active, runDir, (name) => name === "state.json" || name === "logs");
       syncState(dirName, seeding);
       if (!target) continue;
       const logsDir = join(runDir, "logs");
-      watchDir(active, logsDir, (name) => name.endsWith(".jsonl"));
+      watchers.watchDir(active, logsDir, (name) => name.endsWith(".jsonl"));
       for (const filename of listDir(logsDir)) tailLog(logsDir, filename, seeding);
     }
 
@@ -227,19 +258,12 @@ export function createUiEventsResponse(
       cursors.clear();
       if (!target) send("runs_changed", { run_id: dirName });
     }
-    for (const [dir, watcher] of watchers) {
-      if (active.has(dir)) continue;
-      watcher.close();
-      watchers.delete(dir);
-    }
+    watchers.retain(active);
   };
 
   const teardown = (): void => {
-    closed = true;
     clearInterval(heartbeat);
-    clearTimeout(debounce);
-    for (const watcher of watchers.values()) watcher.close();
-    watchers.clear();
+    watchers.close();
     signal?.removeEventListener("abort", abort);
   };
   const abort = (): void => {
@@ -265,4 +289,129 @@ export function createUiEventsResponse(
       "X-Accel-Buffering": "no",
     },
   });
+}
+
+export type PushAttentionStatus = "awaiting_approval" | "ready_to_merge" | "failed";
+
+const ATTENTION_TITLES: Record<PushAttentionStatus, string> = {
+  awaiting_approval: "Plan ready for review",
+  ready_to_merge: "Run ready to merge",
+  failed: "Run failed",
+};
+
+/** Keeps a long one-line spec from exceeding the push services' payload limit. */
+const MAX_GOAL_LENGTH = 140;
+
+/** The kind of attention a run in this status needs, or `null` when it needs none. */
+export function classifyAttentionStatus(
+  displayStatus: UiDisplayStatus,
+): PushAttentionStatus | null {
+  switch (displayStatus) {
+    case "awaiting_approval":
+      return "awaiting_approval";
+    // A merged run has the display status `merged`, so `completed` is still unmerged.
+    case "completed":
+      return "ready_to_merge";
+    case "planning_failed":
+    case "partial_failure":
+      return "failed";
+    default:
+      return null;
+  }
+}
+
+export function buildRunNotificationPayload(
+  run: UiRunSummary,
+  attention: PushAttentionStatus,
+): PushNotificationPayload {
+  let goal = run.goal && run.goal !== "-" ? run.goal : run.short_id || run.id;
+  if (goal.length > MAX_GOAL_LENGTH) goal = `${goal.slice(0, MAX_GOAL_LENGTH - 1)}…`;
+  return {
+    title: ATTENTION_TITLES[attention],
+    body: run.repo_label === "-" ? goal : `${run.repo_label}: ${goal}`,
+    tag: `pato-run-${run.id}-${attention}`,
+    url: `/#/runs/${encodeURIComponent(run.id)}`,
+  };
+}
+
+/** Remembers each run's status so that only transitions produce a notification. */
+export function createRunTransitionTracker() {
+  const statuses = new Map<string, UiDisplayStatus>();
+  return {
+    seed(runs: UiRunSummary[]): void {
+      for (const run of runs) statuses.set(run.id, run.display_status);
+    },
+    observe(run: UiRunSummary): PushNotificationPayload | null {
+      const previous = statuses.get(run.id);
+      statuses.set(run.id, run.display_status);
+      const attention = classifyAttentionStatus(run.display_status);
+      if (!attention || (previous && classifyAttentionStatus(previous) === attention)) return null;
+      return buildRunNotificationPayload(run, attention);
+    },
+    remove(runId: string): void {
+      statuses.delete(runId);
+    },
+  };
+}
+
+/**
+ * Calls `onNotify` when a run transitions into needing attention. Runs already on disk are
+ * recorded without notifying. Returns a function that stops watching.
+ */
+export function startUiRunNotificationWatcher(
+  runsRoot: string,
+  onNotify: (payload: PushNotificationPayload) => unknown,
+  options: { debounceMs?: number; signal?: AbortSignal } = {},
+): () => void {
+  const { debounceMs = 50, signal } = options;
+  if (signal?.aborted) return () => {};
+  const tracker = createRunTransitionTracker();
+  /** Run directory name → last seen `state.json` content. */
+  const states = new Map<string, string>();
+  const watchers = createDirWatchers(debounceMs, () => sync(false));
+
+  const syncState = (dirName: string, seeding: boolean): void => {
+    const content = readState(runsRoot, dirName);
+    if (states.get(dirName) === content) return;
+    states.set(dirName, content);
+    if (seeding) return;
+    try {
+      const payload = tracker.observe(getUiRunSummary(runsRoot, dirName));
+      if (!payload) return;
+      void Promise.resolve(payload)
+        .then(onNotify)
+        .catch((err) => console.error(`Run notification failed: ${err}`));
+    } catch {
+      // A missing or half-written state.json is observed once it parses.
+    }
+  };
+
+  const sync = (seeding: boolean): void => {
+    const active = new Set<string>();
+    watchers.watchDir(active, isDirectory(runsRoot) ? runsRoot : dirname(runsRoot), () => true);
+    const dirNames = listDir(runsRoot).filter((name) => isDirectory(join(runsRoot, name)));
+    for (const dirName of dirNames) {
+      watchers.watchDir(active, join(runsRoot, dirName), (name) => name === "state.json");
+      syncState(dirName, seeding);
+    }
+    for (const dirName of states.keys()) {
+      if (dirNames.includes(dirName)) continue;
+      states.delete(dirName);
+      tracker.remove(dirName);
+    }
+    watchers.retain(active);
+  };
+
+  const stop = (): void => {
+    signal?.removeEventListener("abort", stop);
+    watchers.close();
+  };
+  signal?.addEventListener("abort", stop);
+  sync(true);
+  try {
+    tracker.seed(listUiRuns(runsRoot));
+  } catch {
+    // An unreadable runs directory has nothing to seed.
+  }
+  return stop;
 }

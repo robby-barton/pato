@@ -31,7 +31,13 @@ function tempDir(): string {
 }
 
 function start(runsDir: string): UiServerHandle {
-  const handle = startUiServer({ port: 0, host: "127.0.0.1", runsDir });
+  // Keeps a developer's real push subscriptions from adding notification watchers.
+  const pushDir = tempDir();
+  const push = {
+    vapidPath: join(pushDir, "push-vapid.json"),
+    subscriptionsPath: join(pushDir, "push-subscriptions.json"),
+  };
+  const handle = startUiServer({ port: 0, host: "127.0.0.1", runsDir, push });
   handles.push(handle);
   return handle;
 }
