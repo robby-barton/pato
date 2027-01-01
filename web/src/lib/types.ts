@@ -85,9 +85,32 @@ export interface E2eGateResult {
   output: string;
 }
 
+export type E2eHealingPhase =
+  "building" | "verifying" | "reviewing" | "investigating" | "merging" | "healed" | "exhausted";
+
+export interface E2eHealingWorktree {
+  path: string;
+  branch: string;
+}
+
+export interface E2eHealingState {
+  phase: E2eHealingPhase;
+  attempts: number;
+  investigated: boolean;
+  skip_review?: boolean;
+  last_error?: string;
+  fix_commit?: string;
+  review_history?: ReviewAttemptRecord[];
+  worktree?: E2eHealingWorktree;
+}
+
 export interface RepoE2eGatesState {
   status: E2eGateStatus;
   results: E2eGateResult[];
+  verified_head?: string;
+  gate_fingerprint?: string;
+  last_log?: string;
+  healing?: E2eHealingState;
 }
 
 export interface E2eGatesState extends RepoE2eGatesState {
@@ -166,6 +189,9 @@ export interface UiLogSummary {
   mtime: string;
   actual_model: string | null;
   model_status: ModelStatus;
+  /** Set (with `repo_key`) only on final E2E gate and healing logs. */
+  scope?: "e2e";
+  repo_key?: string;
 }
 
 export interface UiLogEntry {
@@ -178,6 +204,18 @@ export interface UiLogEntry {
 export interface UiTaskLogDetail extends UiLogSummary {
   task: string;
   entries: UiLogEntry[];
+}
+
+export interface UiE2eLogDetail extends UiLogSummary {
+  task: null;
+  scope: "e2e";
+  repo_key: string;
+  entries: UiLogEntry[];
+}
+
+export interface E2eLogResponse {
+  run_id: string;
+  log: UiE2eLogDetail;
 }
 
 export interface HealthResponse {

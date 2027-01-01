@@ -17,12 +17,14 @@ import {
   type PrMergeAvailability,
   resolveRunPr,
 } from "@/lib/actions-utils";
-import { fetchRunDetail, fetchRunLogs, fetchRunPrChecks } from "@/lib/api";
+import { fetchE2eLog, fetchRunDetail, fetchRunLogs, fetchRunPrChecks } from "@/lib/api";
 import { formatStatusLabel, formatTimestamp } from "@/lib/format";
 import type {
   E2eGatesState,
+  RepoE2eGatesState,
   ReposMap,
   RunPrChecksResponse,
+  UiE2eLogDetail,
   UiLogSummary,
   UiRunDetail,
 } from "@/lib/types";
@@ -167,21 +169,40 @@ export function RunHeader({ detail, logs, onRefresh, prChecks, prChecksLoading }
   );
 }
 
-export function E2eGates({ gates }: { gates: E2eGatesState }) {
-  if (gates.status === "pending" && gates.results.length === 0) return null;
+/** Healing progress and gate results of one repo, laid out by the wrapping flex row. */
+function E2eRepoProgress({ repoKey, state }: { repoKey: string; state: RepoE2eGatesState }) {
+  const { healing, verified_head } = state;
+  const failed = state.status === "failed" || healing?.phase === "exhausted";
+  const commits = [
+    ["Fix", healing?.fix_commit],
+    ["Verified", verified_head],
+  ] as const;
+
   return (
-    <section aria-label="E2E gates" className="flex flex-wrap items-center gap-2">
-      <h2 className="text-xs font-semibold text-muted-foreground uppercase">E2E Gates</h2>
-      <StatusBadge status={gates.status} />
-      {gates.results.map((result) => (
+    <>
+      {healing && (
+        <Badge variant="secondary">
+          Healing: {formatStatusLabel(healing.phase)} · Attempts: {healing.attempts}
+        </Badge>
+      )}
+      {commits.map(
+        ([label, sha]) =>
+          sha && (
+            <span key={label} className="text-xs text-muted-foreground">
+              {label} <code title={sha}>{sha.slice(0, 8)}</code>
+            </span>
+          ),
+      )}
+      {state.results.map((result, index) => (
         <Badge
-          key={`${result.repo}:${result.command}`}
+          // biome-ignore lint/suspicious/noArrayIndexKey: commands may repeat; results never reorder.
+          key={`${repoKey}:${index}:${result.command}`}
           variant={result.exit_code === 0 ? "outline" : "destructive"}
           className="max-w-full font-mono sm:max-w-md"
           title={result.output}
         >
           <span className="truncate">
-            {result.repo && `${result.repo}: `}
+            {result.repo && result.repo !== repoKey && `${result.repo}: `}
             {result.command}
           </span>
           <span className={result.exit_code === 0 ? "text-emerald-300" : undefined}>
@@ -189,6 +210,115 @@ export function E2eGates({ gates }: { gates: E2eGatesState }) {
           </span>
         </Badge>
       ))}
+      {failed && healing?.last_error && (
+        <p
+          className="line-clamp-3 w-full text-xs whitespace-pre-wrap wrap-anywhere text-destructive"
+          title={healing.last_error}
+        >
+          {healing.last_error}
+        </p>
+      )}
+    </>
+  );
+}
+
+interface E2eLogViewerProps {
+  runId: string;
+  logs: UiLogSummary[];
+  /** Filenames recorded as a repo's `last_log`. */
+  latest: Set<string | undefined>;
+}
+
+/** Read-only selector for E2E logs; the selected one is fetched once, on selection. */
+function E2eLogViewer({ runId, logs, latest }: E2eLogViewerProps) {
+  const [selected, setSelected] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<UiE2eLogDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLoaded(null);
+    setError(null);
+    if (selected === null) return;
+    const controller = new AbortController();
+    fetchE2eLog(runId, selected, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setLoaded(res.log);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) setError(getErrorMessage(err));
+      });
+    return () => controller.abort();
+  }, [runId, selected]);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-1">
+        {logs.map(({ filename }) => (
+          <Button
+            key={filename}
+            variant={
+              filename === selected ? "default" : latest.has(filename) ? "secondary" : "outline"
+            }
+            size="xs"
+            className="max-w-full font-mono"
+            aria-pressed={filename === selected}
+            title={latest.has(filename) ? `Latest log: ${filename}` : filename}
+            onClick={() => setSelected(filename === selected ? null : filename)}
+          >
+            <span className="truncate">{filename}</span>
+            {latest.has(filename) && <span>· latest</span>}
+          </Button>
+        ))}
+      </div>
+      {selected !== null &&
+        (error !== null ? (
+          <p role="alert" className="text-xs text-destructive">
+            Failed to load log: {error}
+          </p>
+        ) : (
+          <pre className="max-h-80 overflow-auto rounded-md bg-black/40 p-2 text-xs whitespace-pre-wrap wrap-anywhere">
+            {loaded?.filename === selected
+              ? loaded.entries.map((entry) => entry.text).join("\n")
+              : "Loading log…"}
+          </pre>
+        ))}
+    </div>
+  );
+}
+
+interface E2eGatesProps {
+  gates: E2eGatesState;
+  runId?: string;
+  logs?: UiLogSummary[];
+}
+
+export function E2eGates({ gates, runId, logs = [] }: E2eGatesProps) {
+  const e2eLogs = logs.filter((log) => log.scope === "e2e");
+  if (gates.status === "pending" && gates.results.length === 0 && e2eLogs.length === 0) return null;
+  const repos = Object.entries(gates.repos ?? {});
+  const latest = new Set([gates.last_log, ...repos.map(([, repo]) => repo.last_log)]);
+
+  return (
+    <section aria-label="E2E gates" className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase">E2E Gates</h2>
+        <StatusBadge status={gates.status} />
+        {repos.length === 0 && <E2eRepoProgress repoKey="default" state={gates} />}
+      </div>
+      {repos.map(([alias, repo]) => (
+        <Card key={alias} size="sm">
+          <CardContent className="flex flex-wrap items-center gap-2">
+            <h3 data-mono className="min-w-0 text-xs font-semibold break-all">
+              {alias}
+            </h3>
+            <StatusBadge status={repo.status} />
+            <E2eRepoProgress repoKey={alias} state={repo} />
+          </CardContent>
+        </Card>
+      ))}
+      {runId !== undefined && e2eLogs.length > 0 && (
+        <E2eLogViewer runId={runId} logs={e2eLogs} latest={latest} />
+      )}
     </section>
   );
 }
@@ -347,7 +477,7 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
             prChecks={prChecks}
             prChecksLoading={checkedPrUrl !== null && prChecks === null}
           />
-          <E2eGates gates={data.detail.state.e2e_gates} />
+          <E2eGates gates={data.detail.state.e2e_gates} runId={data.detail.id} logs={data.logs} />
           <Tabs defaultValue="pipeline">
             <TabsList aria-label="Run view">
               <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
