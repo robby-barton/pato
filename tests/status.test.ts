@@ -766,6 +766,77 @@ describe("bare pato status: repo scoping", () => {
   });
 });
 
+describe("pato status: E2E healing summary", () => {
+  async function renderStatus(e2eGates: StateFileInput["e2e_gates"], ...flags: string[]) {
+    const runId = "20261229-090000-e2e-status";
+    writeStateAtomic(join(runsRoot, runId, "state.json"), {
+      run_id: runId,
+      status: "partial_failure",
+      pid: null,
+      started_at: "2026-12-29T09:00:00.000Z",
+      updated_at: "2026-12-29T09:00:00.000Z",
+      e2e_gates: e2eGates,
+      tasks: {},
+    });
+    let out = "";
+    const code = await runCli(["status", runId, ...flags], {
+      runsDir: runsRoot,
+      stdout: (text) => {
+        out += text;
+      },
+    });
+    expect(code).toBe(0);
+    return out;
+  }
+
+  test("summarizes single-repo healing below the E2E Gates line", async () => {
+    const out = await renderStatus({
+      status: "failed",
+      results: [],
+      last_log: "e2e.k1.builder.a4.jsonl",
+      healing: { phase: "exhausted", attempts: 4, investigated: true },
+    });
+
+    expect(out).toContain(
+      "E2E Gates: failed\n  failed, healing exhausted, attempts 4, last_log e2e.k1.builder.a4.jsonl\nDaemon:",
+    );
+  });
+
+  test("summarizes each repo of a multi-repo run, omitting repos without E2E activity", async () => {
+    const e2eGates = {
+      status: "failed" as const,
+      results: [],
+      repos: {
+        api: { status: "passed" as const, results: [], last_log: "e2e.k1.gate.a1.log" },
+        web: {
+          status: "failed" as const,
+          results: [],
+          last_log: "e2e.k2.reviewer.a2.jsonl",
+          healing: { phase: "reviewing" as const, attempts: 2, investigated: false },
+        },
+        docs: { status: "skipped" as const, results: [] },
+      },
+    };
+
+    const out = await renderStatus(e2eGates);
+
+    expect(out).toContain(
+      "E2E Gates: failed\n" +
+        "  api: passed, last_log e2e.k1.gate.a1.log\n" +
+        "  web: failed, healing reviewing, attempts 2, last_log e2e.k2.reviewer.a2.jsonl\n" +
+        "Daemon:",
+    );
+    expect(out).not.toContain("docs:");
+    expect(JSON.parse(await renderStatus(e2eGates, "--json")).e2e_gates).toEqual(e2eGates);
+  });
+
+  test("adds no lines for state without E2E healing metadata", async () => {
+    const out = await renderStatus({ status: "failed", results: [] });
+
+    expect(out).toContain("E2E Gates: failed\nDaemon:");
+  });
+});
+
 describe("status help", () => {
   async function statusHelp(): Promise<string> {
     const result = await cli(["help", "status"], createTempDir("pato-status-help-"));

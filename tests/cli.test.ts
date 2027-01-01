@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -55,6 +55,7 @@ import {
   type TasksFile,
   type ThinkingLevel,
 } from "../src/schemas.ts";
+import * as selfSpawn from "../src/utils/self-spawn.ts";
 import { formatVersionString } from "../src/version.ts";
 
 const tempDirs: string[] = [];
@@ -3012,5 +3013,307 @@ describe("computeShortIdForRun", () => {
     expect(computeShortIdForRun(runsRoot, runId)).toBe(computeRunHash(runId).slice(0, 7));
     expect(() => resolveRunIdInDir(runsRoot, "dangling-link")).toThrow();
     expect(resolveRunIdInDir(runsRoot, runId)).toBe(runId);
+  });
+});
+
+describe("E2E auto-heal flags", () => {
+  /** Seeds a run approvable, resumable, or retryable depending on `state`. */
+  async function seedRun(state: Partial<StateFileInput>) {
+    const repoRoot = await createTempGitRepo();
+    const runId = "20261229-080000-e2e-flags";
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: `feat/${runId}`,
+      repo_root: repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Only task",
+          depends_on: [],
+          files: ["src/only.txt"],
+          instructions: "Write only.txt",
+          acceptance_criteria: [],
+        },
+      ],
+    };
+    writeFileSync(join(runDir, "tasks.json"), JSON.stringify(tasksFile), "utf-8");
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repo_root: repoRoot,
+      status: "awaiting_approval",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      tasks: {
+        t1: {
+          status: "merged",
+          attempts: 1,
+          investigated: false,
+          worktree: null,
+          commit_sha: null,
+          last_error: null,
+        },
+      },
+      ...state,
+    });
+    return { repoRoot, runId };
+  }
+
+  test("parseCliArgs maps the flags and rejects both together with a nonzero exit", async () => {
+    expect(parseCliArgs(["resume", "x", "--e2e-auto-heal"]).cliOverrides.e2eAutoHeal).toBe(true);
+    expect(parseCliArgs(["resume", "x", "--no-e2e-auto-heal"]).cliOverrides.e2eAutoHeal).toBe(
+      false,
+    );
+    expect(parseCliArgs(["resume", "x"]).cliOverrides.e2eAutoHeal).toBeUndefined();
+
+    const io = createIoCapture();
+    const code = await runCli(["resume", "x", "--e2e-auto-heal", "--no-e2e-auto-heal"], io);
+    expect(code).toBe(1);
+    expect(io.getErr()).toContain("--e2e-auto-heal and --no-e2e-auto-heal are mutually exclusive");
+  });
+
+  const detachedScenarios: Array<{
+    command: string;
+    flag: string;
+    extra: string[];
+    state: Partial<StateFileInput>;
+    expected: string[];
+  }> = [
+    {
+      command: "approve",
+      flag: "--no-e2e-auto-heal",
+      extra: [],
+      state: {},
+      expected: ["--no-e2e-auto-heal"],
+    },
+    {
+      command: "resume",
+      flag: "--e2e-auto-heal",
+      extra: [],
+      state: { status: "partial_failure" },
+      expected: ["--e2e-auto-heal"],
+    },
+    {
+      command: "retry",
+      flag: "--no-e2e-auto-heal",
+      extra: ["--skip-review"],
+      state: {
+        status: "partial_failure",
+        e2e_gates: { status: "failed", results: [] },
+      },
+      expected: ["--no-e2e-auto-heal", "--retry-e2e", "--skip-review"],
+    },
+    {
+      command: "plan",
+      flag: "--no-e2e-auto-heal",
+      extra: ["--auto-approve"],
+      state: {},
+      expected: ["--auto-approve", "--no-e2e-auto-heal"],
+    },
+  ];
+
+  test.each(detachedScenarios)(
+    "detached $command passes $flag to its worker process",
+    async (scenario) => {
+      const { repoRoot, runId } = await seedRun(scenario.state);
+      let workerArgs: string[] = [];
+      // Exercise the real default spawners, swapping only the command they launch.
+      const spy = spyOn(selfSpawn, "getSelfSpawnCommand").mockImplementation((args) => {
+        workerArgs = args;
+        return [process.execPath, "-e", ""];
+      });
+      try {
+        const io = createIoCapture();
+        const target = scenario.command === "plan" ? "Add a thing" : runId;
+        const code = await runCli([scenario.command, target, scenario.flag, ...scenario.extra], {
+          cwd: repoRoot,
+          stdout: io.stdout,
+          stderr: io.stderr,
+        });
+        expect(io.getErr()).toBe("");
+        expect(code).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(workerArgs[0]).toBe(scenario.command === "plan" ? "_plan" : "_daemon");
+      expect(workerArgs.slice(2)).toEqual(scenario.expected);
+    },
+  );
+
+  test("_plan --auto-approve hands the explicit value to the daemon it starts", async () => {
+    const { repoRoot } = await seedRun({});
+    const adapters = createMockPlannerAdapter(() => ({
+      rawOutput: JSON.stringify({
+        run_id: "ignored",
+        base_branch: "main",
+        feature_branch: "feat/ignored",
+        tasks: [],
+      }),
+      exitCode: 0,
+      timedOut: false,
+    }));
+    const planIo = createIoCapture();
+    await runCli(["plan", "Auto approved", "--auto-approve"], {
+      cwd: repoRoot,
+      stdout: planIo.stdout,
+      stderr: planIo.stderr,
+      spawnPlanner: () => process.pid,
+    });
+    const runId = extractPlanRunId(planIo.getOut());
+    let spawned: SpawnDaemonOptions | undefined;
+
+    const io = createIoCapture();
+    const code = await runCli(["_plan", runId, "--auto-approve", "--no-e2e-auto-heal"], {
+      cwd: repoRoot,
+      adapters,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      spawnDaemon: (opts) => {
+        spawned = opts;
+        return 424242;
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(spawned?.cliOverrides.e2eAutoHeal).toBe(false);
+  });
+
+  test.each([
+    { command: "approve", flag: "--no-e2e-auto-heal", configured: true, builderCalls: 0 },
+    { command: "approve", flag: "--e2e-auto-heal", configured: false, builderCalls: 1 },
+    { command: "resume", flag: "--no-e2e-auto-heal", configured: true, builderCalls: 0 },
+  ])(
+    "foreground $command $flag overrides engine.e2e_auto_heal",
+    async ({ command, flag, configured, builderCalls }) => {
+      const { repoRoot, runId } = await seedRun(
+        command === "resume" ? { status: "partial_failure" } : {},
+      );
+      const globalConfigPath = join(createTempDir("pato-cli-cfg-e2e-"), "config.yaml");
+      writeFileSync(
+        globalConfigPath,
+        JSON.stringify({
+          engine: {
+            worktree_root: createTempDir("pato-cli-wt-e2e-"),
+            e2e_auto_heal: configured,
+          },
+          roles: { builder: { max_retries: 0 }, investigator: { max_steered_attempts: 0 } },
+        }),
+        "utf-8",
+      );
+      const gatesConfigPath = join(createTempDir("pato-cli-gates-e2e-"), "gates.yaml");
+      writeFileSync(gatesConfigPath, JSON.stringify({ e2e_gates: ["false"] }), "utf-8");
+      let builders = 0;
+      const adapters = createMockPlannerAdapter((opts) => {
+        if (opts.logPath.includes(".builder.")) {
+          builders++;
+        }
+        return {
+          rawOutput: JSON.stringify({ action: "block", root_cause: "stuck", guidance: "" }),
+          exitCode: 0,
+          timedOut: false,
+        };
+      });
+
+      const io = createIoCapture();
+      const code = await runCli([command, runId, "--foreground", flag], {
+        cwd: repoRoot,
+        globalConfigPath,
+        gatesConfigPath,
+        adapters,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+
+      expect(code).toBe(0);
+      expect(io.getOut()).toContain("partial_failure");
+      expect(builders).toBe(builderCalls);
+    },
+  );
+});
+
+describe("abort E2E healing cleanup", () => {
+  test.each([
+    { name: "single-repo", aliases: ["default"] },
+    { name: "multi-repo", aliases: ["api", "web"] },
+  ])("removes recorded $name heal worktrees and heal refs", async ({ aliases }) => {
+    const runId = "20261229-070000-abort-e2e";
+    const runDir = join(runsDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const worktreeRoot = createTempDir("pato-cli-wt-abort-e2e-");
+
+    const heals = await Promise.all(
+      aliases.map(async (alias) => {
+        const repoRoot = await createTempGitRepo();
+        const branch = `pato/${runId}/e2e-heal-${alias}-1`;
+        const path = join(worktreeRoot, alias);
+        await runGit(["worktree", "add", "-b", branch, path, "main"], repoRoot);
+        // A detached worktree is only reachable through its recorded path.
+        await runGit(["checkout", "--detach"], path);
+        await runGit(["update-ref", `refs/pato/${runId}/e2e-review-${alias}-1`, "main"], repoRoot);
+        const e2e = {
+          status: "running" as const,
+          results: [],
+          healing: {
+            phase: "building" as const,
+            attempts: 1,
+            investigated: false,
+            worktree: { path, branch },
+          },
+        };
+        return { alias, repoRoot, path, e2e };
+      }),
+    );
+    const isMultiRepo = heals.length > 1;
+    const repos = Object.fromEntries(
+      heals.map(({ alias, repoRoot }) => [
+        alias,
+        { path: repoRoot, base_branch: "main", feature_branch: `feat/${runId}` },
+      ]),
+    );
+    writeStateAtomic(join(runDir, "state.json"), {
+      run_id: runId,
+      repos,
+      status: "running",
+      stage: "e2e_gates",
+      pid: null,
+      started_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      e2e_gates: isMultiRepo
+        ? {
+            status: "running",
+            results: [],
+            repos: Object.fromEntries(heals.map(({ alias, e2e }) => [alias, e2e])),
+          }
+        : heals[0]!.e2e,
+      tasks: {},
+    });
+
+    const io = createIoCapture();
+    const code = await runCli(["abort", runId], {
+      cwd: createTempDir("pato-cli-abort-e2e-cwd-"),
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+
+    expect(io.getErr()).toBe("");
+    expect(code).toBe(0);
+    expect(io.getOut()).toContain(`cleaned up ${aliases.length} active worktree(s)`);
+    for (const { repoRoot, path } of heals) {
+      expect(existsSync(path)).toBe(false);
+      const refs = await runGit(
+        ["for-each-ref", `refs/pato/${runId}`, `refs/heads/pato/${runId}`],
+        repoRoot,
+      );
+      expect(refs.stdout).toBe("");
+    }
+    const { e2e_gates: e2eGates } = readStateFile(join(runDir, "state.json"));
+    const records = isMultiRepo ? Object.values(e2eGates.repos ?? {}) : [e2eGates];
+    expect(records).toHaveLength(aliases.length);
+    for (const record of records) {
+      expect(record.healing?.worktree).toBeUndefined();
+    }
   });
 });
