@@ -21,6 +21,7 @@ import {
   checkRunPrs,
   defaultPrCommandRunner,
   evaluateRequiredPrChecks,
+  executeAutoPr,
   executePr,
   executePrMerge,
   extractPrNumberFromUrl,
@@ -2549,6 +2550,151 @@ describe("credentials in remote URLs and command output are never echoed", () =>
     expect(outcome.status).toBe("failed");
     expect(outcome.error).toContain("https://***@github.com/acme/api.git");
     expect(outcome.error).not.toContain(secret);
+  });
+});
+
+// ============================================================================
+// executeAutoPr
+// ============================================================================
+
+describe("executeAutoPr", () => {
+  /** Overrides `git remote get-url` for the repo in directory `alias`. */
+  const remoteFor =
+    (alias: string, result: CommandResult): Handler =>
+    (args, cwd) =>
+      args[0] === "remote" && basename(cwd) === alias ? result : undefined;
+
+  function autoPr(aliases: string[], mock: ReturnType<typeof createMockRunner>) {
+    const root = createTempDir("pato-pr-auto-");
+    const state = makeState();
+    const statePath = setupStatePath(root, state);
+    const before = readFileSync(statePath, "utf-8");
+    const promise = executeAutoPr({
+      runId: "run-1",
+      state,
+      statePath,
+      targets: makeTargets(root, aliases),
+      runner: mock.runner,
+    });
+    return { statePath, before, promise };
+  }
+
+  test("opens, reuses, cross-links, and persists PRs for every eligible repo", async () => {
+    const root = createTempDir("pato-pr-auto-all-");
+    const apiUrl = "https://github.com/acme/api/pull/1";
+    const webUrl = "https://github.com/acme/web/pull/70";
+    const state = makeState({ pr_urls: { web: webUrl } });
+    const statePath = setupStatePath(root, state);
+    const mock = createMockRunner();
+
+    const { skipped, result } = await executeAutoPr({
+      runId: "run-1",
+      state,
+      statePath,
+      targets: makeTargets(root, ["api", "web"]),
+      specContent: "# Ship auto PRs",
+      tasksFile: { tasks: [makeTask("t1", "API endpoint", "api")] },
+      runner: mock.runner,
+      now: () => "2030-02-03T04:05:06.000Z",
+    });
+
+    expect(skipped).toEqual([]);
+    expect(result!.outcomes).toMatchObject([
+      { alias: "api", status: "created", url: apiUrl, crossLinked: true },
+      { alias: "web", status: "reused", url: webUrl, crossLinked: true },
+    ]);
+    expect(mock.pushes().map((c) => c.args)).toEqual([
+      ["push", "-u", "origin", "feat/x"],
+      ["push", "-u", "origin", "feat/x"],
+    ]);
+    const create = mock.ghCalls("create")[0]!.args;
+    expect(argValue(create, "--title")).toBe("Ship auto PRs");
+    expect(argValue(create, "--body")).toContain("API endpoint");
+    expect(mock.ghCalls("edit").map((c) => c.args[2])).toEqual([apiUrl, webUrl]);
+    expect(argValue(mock.ghCalls("edit")[0]!.args, "--body")).toContain(webUrl);
+    const saved = readStateFile(statePath);
+    expect(saved.pr_url).toBe(apiUrl);
+    expect(saved.pr_urls).toEqual({ api: apiUrl, web: webUrl });
+    expect(saved.pr_created_at).toBe("2030-02-03T04:05:06.000Z");
+    expect(saved.pr).toEqual({ url: apiUrl, number: 1, state: "open" });
+    expect(saved.prs).toEqual({
+      api: { url: apiUrl, number: 1, state: "open" },
+      web: { url: webUrl, number: 70, state: "open" },
+    });
+  });
+
+  const secret = "ghp_AutoPrSecret456";
+  const notGitHub = 'git remote "origin" is not a GitHub remote';
+
+  test.each([
+    ["no origin remote", fail("No such remote", 2), 'git remote "origin" is not configured'],
+    ["a local path remote", ok("/srv/git/api.git\n"), notGitHub],
+    ["a file:// remote", ok("file:///srv/git/api.git\n"), notGitHub],
+    ["a non-GitHub URL", ok(`https://user:${secret}@git.example.com/acme\n`), notGitHub],
+  ])("skips a repo with %s without calling gh or writing state", async (_label, url, reason) => {
+    const mock = createMockRunner({ git: remoteFor("api", url) });
+    const run = autoPr(["api"], mock);
+
+    expect(await run.promise).toEqual({ skipped: [{ alias: "api", reason }], result: null });
+    expect(mock.calls.filter((c) => c.tool === "gh")).toEqual([]);
+    expect(mock.pushes()).toEqual([]);
+    expect(readFileSync(run.statePath, "utf-8")).toBe(run.before);
+  });
+
+  test("judges the push URL, not the fetch URL", async () => {
+    const mock = createMockRunner({
+      git: (args) => (args.includes("--push") ? ok("/srv/git/mirror.git\n") : undefined),
+    });
+
+    expect(await autoPr(["api"], mock).promise).toEqual({
+      skipped: [{ alias: "api", reason: notGitHub }],
+      result: null,
+    });
+  });
+
+  test("skips a repo without a local feature branch and one with a local remote", async () => {
+    const mock = createMockRunner({
+      git: (args, cwd) => {
+        if (args[0] === "show-ref" && basename(cwd) === "api") {
+          return fail("", 1);
+        }
+        return remoteFor("web", ok("../web.git\n"))(args, cwd);
+      },
+    });
+
+    expect(await autoPr(["api", "web"], mock).promise).toEqual({
+      skipped: [
+        { alias: "api", reason: 'feature branch "feat/x" does not exist locally' },
+        { alias: "web", reason: notGitHub },
+      ],
+      result: null,
+    });
+    expect(mock.calls.filter((c) => c.tool === "gh")).toEqual([]);
+  });
+
+  test("opens and persists the PR for the valid repo in a mixed run", async () => {
+    const mock = createMockRunner({ git: remoteFor("api", ok("/srv/git/api.git\n")) });
+    const run = autoPr(["api", "web"], mock);
+    const { skipped, result } = await run.promise;
+
+    const webUrl = "https://github.com/acme/web/pull/1";
+    expect(skipped).toEqual([{ alias: "api", reason: notGitHub }]);
+    expect(result!.outcomes).toMatchObject([{ alias: "web", status: "created", url: webUrl }]);
+    expect(mock.pushes().map((c) => basename(c.cwd))).toEqual(["web"]);
+    expect(readStateFile(run.statePath).pr_urls).toEqual({ web: webUrl });
+  });
+
+  test("surfaces a gh auth failure without pushing or writing state", async () => {
+    const mock = createMockRunner({
+      gh: (args) => (args[0] === "auth" ? fail("You are not logged in") : undefined),
+    });
+    const run = autoPr(["api"], mock);
+    const error = await captureRejection(run.promise);
+
+    expect(error).toBeInstanceOf(PrPreflightError);
+    expect(error.message).toContain("not installed or not authenticated");
+    expect(mock.pushes()).toEqual([]);
+    expect(readFileSync(run.statePath, "utf-8")).toBe(run.before);
   });
 });
 

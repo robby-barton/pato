@@ -972,6 +972,72 @@ export async function executePr(options: ExecutePrOptions): Promise<ExecutePrRes
 }
 
 // ============================================================================
+// Auto-PR
+// ============================================================================
+
+export interface SkippedAutoPrRepo {
+  alias: string;
+  reason: string;
+}
+
+export type ExecuteAutoPrOptions = Omit<ExecutePrOptions, "draft" | "dryRun" | "titleOverride">;
+
+export interface ExecuteAutoPrResult {
+  skipped: SkippedAutoPrRepo[];
+  /** Null when no target was eligible, so {@link executePr} never ran. */
+  result: ExecutePrResult | null;
+}
+
+/** Why a repo cannot get an automatic PR, or null when it can. Never includes remote URLs. */
+async function autoPrSkipReason(
+  runner: PrCommandRunner,
+  remote: string,
+  repo: RepoTarget,
+): Promise<string | null> {
+  const branchRes = await runner.runGit(
+    ["show-ref", "--verify", "--quiet", `refs/heads/${repo.feature_branch}`],
+    repo.path,
+  );
+  if (branchRes.exitCode !== 0) {
+    return `feature branch "${repo.feature_branch}" does not exist locally`;
+  }
+  const remoteRes = await runner.runGit(["remote", "get-url", remote], repo.path);
+  if (remoteRes.exitCode !== 0) {
+    return `git remote "${remote}" is not configured`;
+  }
+  const pushUrl = await resolvePushUrl(runner, remote, repo.path);
+  if (pushUrl === null || parseGitHubRepoSlug(pushUrl) === null) {
+    return `git remote "${remote}" is not a GitHub remote`;
+  }
+  return null;
+}
+
+/**
+ * Runs {@link executePr} for only the targets that have a local feature branch and a GitHub
+ * push remote, reporting the rest as skipped. Failures of eligible targets (such as `gh` not
+ * being logged in) are reported the same way {@link executePr} reports them.
+ */
+export async function executeAutoPr(options: ExecuteAutoPrOptions): Promise<ExecuteAutoPrResult> {
+  const { targets, remote = "origin", runner = defaultPrCommandRunner } = options;
+  const eligible: PrTarget[] = [];
+  const skipped: SkippedAutoPrRepo[] = [];
+  for (const target of targets) {
+    const reason = await autoPrSkipReason(runner, remote, target.repo);
+    if (reason === null) {
+      eligible.push(target);
+    } else {
+      skipped.push({ alias: target.alias, reason });
+    }
+  }
+
+  if (eligible.length === 0) {
+    return { skipped, result: null };
+  }
+  const result = await executePr({ ...options, targets: eligible, remote, runner });
+  return { skipped, result };
+}
+
+// ============================================================================
 // Required checks
 // ============================================================================
 
