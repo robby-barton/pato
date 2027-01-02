@@ -259,6 +259,7 @@ async function handleDiscussionRequest(
   segments: string[],
   url: URL,
   req: Request,
+  shutdown: AbortSignal,
 ): Promise<Response> {
   const [, , id, sub] = segments;
   const query = (name: string) => url.searchParams.get(name) ?? undefined;
@@ -280,7 +281,13 @@ async function handleDiscussionRequest(
     else if (req.method === "PATCH") result = discussions.patch(id, body);
     else if (sub === "messages") result = discussions.sendMessage(id, body);
     else if (sub === "abort") result = await discussions.abort(id);
-    else result = await discussions.synthesize(id, body);
+    else {
+      const signal = AbortSignal.any([req.signal, shutdown]);
+      if (req.headers.get("accept")?.toLowerCase().includes("text/event-stream")) {
+        return discussions.synthesizeStream(id, body, { signal });
+      }
+      result = await discussions.synthesize(id, body, { signal });
+    }
   }
   return Response.json(result.body, { status: result.status });
 }
@@ -523,7 +530,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
       if (discussionMethods) {
         // Synthesis and aborting a turn can outlast Bun's 10s idle timeout.
         if (req.method !== "GET") server.timeout(req, 0);
-        return await handleDiscussionRequest(discussions, segments, url, req);
+        return await handleDiscussionRequest(discussions, segments, url, req, streams.signal);
       }
       if (req.method === "GET") {
         // PR checks and capabilities call GitHub, which can outlast Bun's 10s idle timeout.
