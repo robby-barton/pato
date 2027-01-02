@@ -28,23 +28,36 @@ The detailed engine and file-format specification lives in [`SPEC.md`](./SPEC.md
 
 ## Requirements
 
+Prebuilt standalone binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`) do not need
+Bun at runtime.
+
 | Requirement | Needed for |
 | --- | --- |
-| [Bun](https://bun.sh) | Running the CLI and the test suite |
+| [Bun](https://bun.sh) | Running from source, building binaries, and running the test suite |
 | `git` | Every run (worktrees, branches, merges) |
 | The `pi` agent CLI on `PATH` | The default agent harness (`defaults.harness: "pi"`) |
-| [`gh`](https://cli.github.com) (GitHub CLI), authenticated | `pato pr` only (see [Pull requests](#pull-requests-pato-pr)) |
+| [`gh`](https://cli.github.com) (GitHub CLI), authenticated | `pato pr` and `pato pr merge` only (see [Pull requests](#pull-requests-pato-pr)) |
 
 ## Installation
 
+Install a prebuilt binary from [GitHub Releases](https://github.com/robby-barton/pato/releases):
+
 ```bash
-git clone https://github.com/usepato/pato.git
-cd pato
-bun install
-bun link          # makes the `pato` command available on your PATH
+curl -fsSL https://raw.githubusercontent.com/robby-barton/pato/master/install.sh | sh
 ```
 
-Without linking, run the CLI directly with `bun /path/to/pato/src/cli.ts <command>`.
+Each release ships a standalone binary with the web UI embedded. The installer verifies its SHA-256
+checksum and installs the latest stable release to `~/.local/bin/pato`. Pass options after `sh -s --`:
+
+| Option | Effect |
+| --- | --- |
+| `--unstable` | Install the rolling unstable prerelease (cannot be combined with `--version`). |
+| `--version <tag>` | Install a specific release tag, e.g. `v0.1.0`. |
+| `--install-dir <dir>` | Install into `<dir>` instead of `~/.local/bin`. |
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robby-barton/pato/master/install.sh | sh -s -- --unstable
+```
 
 Verify the install:
 
@@ -53,18 +66,48 @@ pato --help          # grouped overview of all commands
 pato help plan       # detailed help for one command
 ```
 
+### From source
+
+Running from source requires Bun.
+
+```bash
+git clone https://github.com/robby-barton/pato.git
+cd pato
+bun install
+bun run ui:build  # web UI for `pato ui`
+bun link          # makes the `pato` command available on your PATH
+```
+
+Without linking, run the CLI directly with `bun /path/to/pato/src/cli.ts <command>`. Alternatively,
+`bun run install:local` builds a standalone binary from the checkout, installs it to `~/.local/bin`,
+and restarts a running `pato ui` server.
+
 ## Configuration and file locations
 
 | What | Default location | Override |
 | --- | --- | --- |
-| Global config (roles, harness, models, concurrency) | `~/.config/pato/config.yaml` | `PATO_GLOBAL_CONFIG=<path>` |
+| Global config (roles, harness, models, concurrency) | `${XDG_CONFIG_HOME:-~/.config}/pato/config.yaml` | `PATO_GLOBAL_CONFIG=<path>` |
 | Repo-local gates config | `<repo>/.pato/gates.yaml` | `PATO_GATES_CONFIG=<path>` |
+| State directory (holds `runs/`, `pato ui` files, and `discussions/`) | `${XDG_STATE_HOME:-~/.local/state}/pato` | `PATO_STATE_DIR=<dir>` (does not move `runs/`) |
 | Runs directory (all run state and logs) | `${XDG_STATE_HOME:-~/.local/state}/pato/runs` | `PATO_RUNS_DIR=<dir>`, or `engine.runs_dir` in the global config |
+| `pato ui` server metadata and log | `ui.json` and `ui.log` in the state directory | `PATO_STATE_DIR=<dir>` |
+| Discussions | `discussions/` in the state directory | `PATO_DISCUSSIONS_DIR=<dir>` |
+| Web Push keys and subscriptions | `push-vapid.json` and `push-subscriptions.json` in `${XDG_CONFIG_HOME:-~/.config}/pato`, alongside the default `config.yaml` | `XDG_CONFIG_HOME` (not `PATO_GLOBAL_CONFIG`) |
 | Task worktrees | `/tmp/pato-worktrees` | `engine.worktree_root` in the global config |
 
 The runs directory is resolved in this order: `PATO_RUNS_DIR`, then `engine.runs_dir` from the
 global config (a relative path is relative to the config file's directory), then the XDG default.
 Runs are shared across repositories; each run records its own `repo_root`.
+
+Other override environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `PATO_UI_STATIC_DIR` | Directory `pato ui` serves the web UI from, instead of the embedded or `dist/ui` build. |
+| `PATO_INSTALL_DIR` | Install directory for `install.sh` and `bun run install:local`. |
+| `PATO_REPO` | GitHub repository used by `install.sh` and `pato upgrade` (default: `robby-barton/pato`). |
+| `PATO_RELEASE_BASE_URL` | Release download base URL for `install.sh` and `pato upgrade`. |
+| `PATO_GITHUB_API_URL` | GitHub API base URL for `pato upgrade`. |
 
 Minimal global config (all keys are optional; these are the defaults):
 
@@ -87,11 +130,35 @@ roles:
   planner:
     model: "openrouter/anthropic/claude-sonnet-4"
     tools: ["read", "grep", "find"]
+    max_turns: 20
+    # thinking: "high"    # off|minimal|low|medium|high|xhigh|max; unset by default
+    # mcp_tools: []       # MCP tools to allow; when empty, MCP is disabled
   builder:
     model: "openrouter/openai/gpt-4.1-mini"
     tools: ["read", "write", "edit", "bash"]
     max_retries: 2
+  investigator:
+    model: "openrouter/anthropic/claude-sonnet-4"
+    tools: ["read", "grep", "find"]
+    max_turns: 15
+    max_steered_attempts: 1
+  reviewer:
+    model: "openrouter/anthropic/claude-sonnet-4"
+    tools: ["read", "grep"]
+    max_turns: 10
+
+# Named sets of repositories for `pato plan --workspace <name>` (alias: path).
+# workspaces:
+#   shop:
+#     api: "~/code/shop-api"
+#     web: "~/code/shop-web"
+
+# Directories whose immediate subdirectories `pato ui` scans for git repositories.
+# repo_roots: ["~/code"]
 ```
+
+Every role accepts `thinking` and `mcp_tools`. Relative paths in `workspaces` and `repo_roots` are
+relative to the config file's directory.
 
 Repo-local gates (`<repo>/.pato/gates.yaml`) define the setup and path-scoped verification
 commands that run against each builder's changes, plus the final `e2e_gates`
