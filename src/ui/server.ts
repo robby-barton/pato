@@ -17,6 +17,7 @@ import type { AgentAdapter } from "../engine/adapters/types.ts";
 import {
   createUiActionDispatcher,
   parseBody,
+  reconcileStaleSyncs,
   type UiActionDispatcher,
   type UiActionHandlers,
   type UiActionResponse,
@@ -434,6 +435,7 @@ export function startUiServer(options: StartUiServerOptions = {}): UiServerHandl
   const streams = new AbortController();
   const discussionsDir = resolveDiscussionsDir({ discussionsDir: options.discussionsDir });
   reconcileStaleDiscussions(discussionsDir);
+  reconcileStaleSyncs(runsRoot);
   const eventHub = createUiEventHub();
   const dispatcher = createUiActionDispatcher({
     runsRoot,

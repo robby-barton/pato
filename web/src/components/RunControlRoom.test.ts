@@ -6,6 +6,7 @@ import type {
   E2eGatesState,
   PrChecksStatus,
   RunPrChecksResponse,
+  SyncState,
   UiLogSummary,
   UiRunDetail,
   UiTaskItem,
@@ -172,6 +173,41 @@ describe("RunHeader originating chat link", () => {
   test("adds no link to a run without a chat", () => {
     expect(render()).not.toContain("<a ");
     expect(render()).not.toContain("Chat");
+  });
+});
+
+describe("RunHeader sync state", () => {
+  const badge = /<span data-slot="badge"[^>]*text-sky-300[^>]*>Syncing<\/span>/;
+
+  function render(status?: SyncState["status"]): string {
+    const sync: SyncState | undefined = status && {
+      status,
+      strategy: "rebase",
+      started_at: "2026-12-29T20:00:00Z",
+      finished_at: status === "running" ? null : "2026-12-29T20:05:00Z",
+      ok: status === "running" ? null : status === "completed",
+      repos: [],
+    };
+    const props = {
+      detail: { ...detail, display_status: "completed" as const, state: { ...detail.state, sync } },
+      logs: [],
+      onRefresh: () => {},
+    };
+    return renderToStaticMarkup(createElement(RunHeader, props));
+  }
+
+  test("shows the badge, banner and disabled actions while a sync runs", () => {
+    const html = render("running");
+    expect(html).toMatch(badge);
+    const buttons = html.match(/<button[^>]*>.*?<\/button>/g) ?? [];
+    expect(buttons.map(textOf)).toEqual(["Syncing…", "Merge", "Create PR"]);
+    for (const button of buttons) expect(button).toContain('disabled=""');
+    expect(html).toContain('role="status"');
+    expect(textOf(html)).toContain("Sync in progress (rebase)");
+  });
+
+  test.each([undefined, "completed", "failed"] as const)("has no badge for a %s sync", (status) => {
+    expect(render(status)).not.toMatch(badge);
   });
 });
 

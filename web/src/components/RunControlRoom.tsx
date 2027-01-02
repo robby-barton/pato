@@ -15,6 +15,7 @@ import {
   getAvailableRunActions,
   getErrorMessage,
   getPrMergeAvailability,
+  isRunSyncing,
   type PrMergeAvailability,
   resolveRunPr,
 } from "@/lib/actions-utils";
@@ -115,6 +116,11 @@ export function RunHeader({ detail, logs, onRefresh, prChecks, prChecksLoading }
             {detail.id}
           </span>
           <StatusBadge status={detail.display_status} />
+          {isRunSyncing(detail) && (
+            <Badge variant="outline" className="border-sky-500/30 bg-sky-500/10 text-sky-300">
+              Syncing
+            </Badge>
+          )}
           <Badge variant="secondary" title="Stage">
             {formatStatusLabel(state.stage)}
           </Badge>

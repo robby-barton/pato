@@ -21,6 +21,7 @@ import {
   RunStateSchema,
   RunStatusSchema,
   StateFileSchema,
+  SyncStateSchema,
   TaskSchema,
   TaskStateSchema,
   type TasksFile,
@@ -836,4 +837,88 @@ describe("per-plan state preserved by the planner", () => {
       }
     },
   );
+});
+
+describe("StateFileSchema sync state", () => {
+  const syncRepo = {
+    alias: "api",
+    status: "synced" as const,
+    base_branch: "main",
+    feature_branch: "feat/run-1",
+  };
+  const sync = { status: "running", strategy: "rebase", started_at: "2026-01-02T00:00:00.000Z" };
+
+  test("leaves sync absent on legacy state and accepts null", () => {
+    expect("sync" in StateFileSchema.parse(baseState)).toBe(false);
+    expect(StateFileSchema.parse({ ...baseState, sync: null }).sync).toBeNull();
+  });
+
+  test.each(["running", "completed", "failed"])("defaults the fields of a %s sync", (status) => {
+    const parsed = StateFileSchema.parse({
+      ...baseState,
+      sync: { ...sync, status, repos: [syncRepo] },
+    });
+
+    expect(parsed.sync).toEqual({
+      status,
+      strategy: "rebase",
+      started_at: "2026-01-02T00:00:00.000Z",
+      finished_at: null,
+      ok: null,
+      repos: [
+        {
+          ...syncRepo,
+          previous_sha: null,
+          new_sha: null,
+          conflicted_files: [],
+          resolved_files: [],
+        },
+      ],
+    });
+    expect(SyncStateSchema.parse(sync).repos).toEqual([]);
+  });
+
+  test("preserves every populated field", () => {
+    const full = {
+      status: "failed",
+      strategy: "merge",
+      started_at: "2026-01-02T00:00:00.000Z",
+      finished_at: "2026-01-02T00:05:00.000Z",
+      ok: false,
+      repos: [
+        {
+          ...syncRepo,
+          status: "conflict",
+          previous_sha: "aaaaaaa",
+          new_sha: "bbbbbbb",
+          conflicted_files: ["conflicted.ts"],
+          resolved_files: ["resolved.ts"],
+          error: "repo failed",
+        },
+      ],
+      sync_log: "/tmp/sync.log",
+      error: "sync failed",
+      pid: 4242,
+    };
+
+    expect<unknown>(StateFileSchema.parse({ ...baseState, sync: full }).sync).toEqual(full);
+    const nulls = { ...sync, sync_log: null, error: null, pid: null };
+    expect(SyncStateSchema.parse(nulls)).toMatchObject(nulls);
+  });
+
+  test.each<[string, Record<string, unknown>]>([
+    ["status", { status: "pending" }],
+    ["strategy", { strategy: "squash" }],
+    ["zero pid", { pid: 0 }],
+    ["negative pid", { pid: -1 }],
+    ["fractional pid", { pid: 1.5 }],
+    ["repo status", { repos: [{ ...syncRepo, status: "running" }] }],
+    ["repo alias", { repos: [{ ...syncRepo, alias: "" }] }],
+    ["repo base_branch", { repos: [{ ...syncRepo, base_branch: "" }] }],
+    ["repo feature_branch", { repos: [{ ...syncRepo, feature_branch: "" }] }],
+    ["missing repo fields", { repos: [{ alias: "api" }] }],
+  ])("rejects an invalid %s", (_name, invalid) => {
+    const result = StateFileSchema.safeParse({ ...baseState, sync: { ...sync, ...invalid } });
+    expect(result.success).toBe(false);
+  });
 });

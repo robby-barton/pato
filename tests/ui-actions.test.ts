@@ -19,9 +19,11 @@ import type { RunPlannerOptions } from "../src/engine/planner.ts";
 import type { ExecutePrResult } from "../src/engine/pr.ts";
 import { formatShortIds } from "../src/engine/run-id.ts";
 import { readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
+import type { SyncRunResult } from "../src/engine/sync.ts";
 import { type StateFileInput, StateFileSchema, type TasksFile } from "../src/schemas.ts";
 import {
   createUiActionDispatcher,
+  reconcileStaleSyncs,
   type UiActionDispatcher,
   type UiActionHandlers,
 } from "../src/ui/actions.ts";
@@ -372,6 +374,210 @@ describe("locking", () => {
     expect(first).rejects.toThrow("disk error");
     await first.catch(() => {});
     expect(dispatcher.locks.pruneActive).toBe(false);
+  });
+});
+
+describe("sync state", () => {
+  const statePath = (runsRoot: string, runId = RUN_ID) => join(runsRoot, runId, "state.json");
+  const storedSync = (runsRoot: string, runId = RUN_ID) =>
+    readStateFile(statePath(runsRoot, runId)).sync;
+
+  function syncResult(status: "synced" | "conflict"): SyncRunResult {
+    return {
+      runId: RUN_ID,
+      strategy: "merge",
+      dryRun: false,
+      ok: status === "synced",
+      syncLogPath: "/logs/sync.log",
+      repos: [
+        {
+          alias: "api",
+          path: "/repos/api",
+          strategy: "merge",
+          dryRun: false,
+          baseBranch: "trunk",
+          featureBranch: "feat/api",
+          status,
+          previousSha: "1111111",
+          newSha: "2222222",
+          conflictedFiles: ["conflicted.ts"],
+          resolvedFiles: ["resolved.ts"],
+          gates: { ran: false, skipped: true, passed: true, commands: [] },
+          logPaths: [],
+          ...(status === "conflict" ? { error: "conflict in conflicted.ts" } : {}),
+        },
+      ],
+    };
+  }
+
+  const previousSync = {
+    status: "completed" as const,
+    strategy: "merge" as const,
+    started_at: "2026-03-01T01:00:00.000Z",
+    finished_at: "2026-03-01T01:05:00.000Z",
+    ok: true,
+    repos: [],
+  };
+  const runningSync = (pid: number | null) => ({
+    status: "running" as const,
+    strategy: "merge" as const,
+    started_at: "2026-03-01T02:00:00.000Z",
+    pid,
+  });
+
+  async function deadPid(): Promise<number> {
+    const child = Bun.spawn(["true"]);
+    await child.exited;
+    return child.pid;
+  }
+
+  test.each([
+    ["synced", "completed", true],
+    ["conflict", "failed", false],
+  ] as const)("records running, then a %s result as %s", async (repoStatus, status, ok) => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot, { sync: previousSync });
+    const engine = Promise.withResolvers<SyncRunResult>();
+    const response = dispatch(runsRoot, { sync: () => engine.promise }).sync(
+      RUN_ID,
+      '{"strategy":"merge"}',
+    );
+
+    const running = storedSync(runsRoot)!;
+    expect(running).toMatchObject({
+      status: "running",
+      strategy: "merge",
+      finished_at: null,
+      ok: null,
+      repos: [],
+      pid: process.pid,
+    });
+    expect(running.started_at).not.toBe(previousSync.started_at);
+
+    engine.resolve(syncResult(repoStatus));
+    expect((await response).status).toBe(200);
+    const finished = storedSync(runsRoot)!;
+    expect(finished).toEqual({
+      status,
+      strategy: "merge",
+      started_at: running.started_at,
+      finished_at: expect.any(String),
+      ok,
+      repos: [
+        {
+          alias: "api",
+          status: repoStatus,
+          base_branch: "trunk",
+          feature_branch: "feat/api",
+          previous_sha: "1111111",
+          new_sha: "2222222",
+          conflicted_files: ["conflicted.ts"],
+          resolved_files: ["resolved.ts"],
+          ...(repoStatus === "conflict" ? { error: "conflict in conflicted.ts" } : {}),
+        },
+      ],
+      sync_log: "/logs/sync.log",
+      error: null,
+      pid: null,
+    });
+  });
+
+  test("derives ok from the repo statuses when the result omits it", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const { ok: _, ...result } = syncResult("conflict");
+
+    await dispatch(runsRoot, { sync: async () => result as SyncRunResult }).sync(RUN_ID, "{}");
+
+    expect(storedSync(runsRoot)).toMatchObject({ status: "failed", ok: false });
+  });
+
+  test("records an engine error and still rejects with 409", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot);
+    const sync = async (): Promise<never> => {
+      throw new Error("working tree is dirty");
+    };
+
+    const err = await apiError(dispatch(runsRoot, { sync }).sync(RUN_ID, "{}"));
+
+    expect(err.status).toBe(409);
+    expect(storedSync(runsRoot)).toMatchObject({
+      status: "failed",
+      strategy: "rebase",
+      finished_at: expect.any(String),
+      ok: false,
+      repos: [],
+      error: "working tree is dirty",
+      pid: null,
+    });
+  });
+
+  test.each(["resolves", "rejects"])("a dry run that %s leaves state.json alone", async (mode) => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot, { sync: previousSync });
+    const before = readFileSync(statePath(runsRoot), "utf-8");
+    const sync = async () => {
+      expect(readFileSync(statePath(runsRoot), "utf-8")).toBe(before);
+      if (mode === "rejects") throw new Error("dry run failed");
+      return syncResult("conflict");
+    };
+
+    await dispatch(runsRoot, { sync })
+      .sync(RUN_ID, '{"dryRun":true}')
+      .catch(() => {});
+
+    expect(readFileSync(statePath(runsRoot), "utf-8")).toBe(before);
+  });
+
+  test("rejects a sync that another live process is running", async () => {
+    const runsRoot = tempDir();
+    writeRun(runsRoot, { sync: runningSync(process.ppid) });
+    const calls: string[] = [];
+
+    const err = await apiError(dispatch(runsRoot, forbiddenHandlers(calls)).sync(RUN_ID, "{}"));
+
+    expect(err.code).toBe("INVALID_STATE");
+    expect(err.message).toContain("a sync is already running");
+    expect(calls).toEqual([]);
+    expect(storedSync(runsRoot)).toMatchObject({ status: "running", pid: process.ppid });
+  });
+
+  test("reconciliation fails only the running syncs that no live process owns", async () => {
+    const runsRoot = tempDir();
+    const stale = { "no-pid": null, "own-pid": process.pid, "dead-pid": await deadPid() };
+    for (const [name, pid] of Object.entries(stale)) {
+      writeRun(runsRoot, { run_id: name, sync: runningSync(pid) }, name);
+    }
+    writeRun(runsRoot, { run_id: "live", sync: runningSync(process.ppid) }, "live");
+    writeRun(runsRoot, { run_id: "done", sync: previousSync }, "done");
+    writeRun(
+      runsRoot,
+      { run_id: "broke", sync: { ...previousSync, status: "failed", ok: false } },
+      "broke",
+    );
+    writeFileSync(join(runsRoot, "stray-file"), "not a run");
+    mkdirSync(join(runsRoot, "corrupt"));
+    writeFileSync(statePath(runsRoot, "corrupt"), "{nope");
+    const untouched = ["live", "done", "broke", "corrupt"];
+    const read = (name: string) => readFileSync(statePath(runsRoot, name), "utf-8");
+    const before = untouched.map(read);
+
+    expect(reconcileStaleSyncs(runsRoot)).toBe(3);
+
+    for (const name of Object.keys(stale)) {
+      expect(storedSync(runsRoot, name)).toMatchObject({
+        status: "failed",
+        strategy: "merge",
+        started_at: "2026-03-01T02:00:00.000Z",
+        finished_at: expect.any(String),
+        ok: false,
+        pid: null,
+        error: "Sync was interrupted by a server restart",
+      });
+    }
+    expect(untouched.map(read)).toEqual(before);
+    expect(reconcileStaleSyncs(join(runsRoot, "missing"))).toBe(0);
   });
 });
 

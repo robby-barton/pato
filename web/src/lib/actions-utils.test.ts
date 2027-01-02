@@ -5,18 +5,24 @@ import {
   buildPlanRequest,
   buildPruneRequest,
   extractRecentRepoPaths,
+  formatSyncStateFeedback,
   getAvailableRunActions,
   getErrorMessage,
   getPrMergeAvailability,
+  getSyncStateKey,
   hasAvailableRunActions,
+  isRunSyncing,
+  type LocalActionFeedback,
   PR_MERGE_METHODS,
   type RunAvailableActions,
+  resolveActionBarFeedback,
   resolveRunPr,
   THINKING_LEVELS,
   validatePlanPrompt,
   validatePlanRepo,
 } from "./actions-utils.ts";
 import { ApiError } from "./api.ts";
+import { formatTimestamp } from "./format.ts";
 import type {
   PrMergeMethod,
   PrMetadata,
@@ -24,6 +30,9 @@ import type {
   RepoPrChecksResult,
   RepoTarget,
   RunPrChecksResponse,
+  StateFile,
+  SyncRepoState,
+  SyncState,
   ThinkingLevel,
   UiDisplayStatus,
 } from "./types.ts";
@@ -387,5 +396,183 @@ describe("getPrMergeAvailability", () => {
     for (const status of ["passed", "merged"] as const) {
       expect(getPrMergeAvailability(response({ status })).mergeable).toBe(false);
     }
+  });
+});
+
+describe("sync feedback", () => {
+  const STARTED = "2026-01-02T03:04:05Z";
+  const FINISHED = "2026-01-02T06:07:08Z";
+
+  const syncRepo = (overrides: Partial<SyncRepoState>): SyncRepoState => ({
+    alias: "default",
+    status: "synced",
+    base_branch: "main",
+    feature_branch: "feat/x",
+    previous_sha: null,
+    new_sha: null,
+    conflicted_files: [],
+    resolved_files: [],
+    ...overrides,
+  });
+  const syncState = (overrides: Partial<SyncState> = {}): SyncState => ({
+    status: "completed",
+    strategy: "rebase",
+    started_at: STARTED,
+    finished_at: FINISHED,
+    ok: true,
+    repos: [],
+    ...overrides,
+  });
+  const running = syncState({ status: "running", finished_at: null, ok: null });
+
+  const detail = (
+    sync: SyncState | null | undefined,
+    display_status: UiDisplayStatus = "completed",
+  ) => ({ display_status, state: { sync } as StateFile });
+
+  const resolve = (overrides: Partial<Parameters<typeof resolveActionBarFeedback>[0]>) =>
+    resolveActionBarFeedback({
+      detail: detail(null),
+      inFlightAction: null,
+      localFeedback: null,
+      dismissedSyncKey: null,
+      ...overrides,
+    });
+
+  const localError: LocalActionFeedback = { variant: "error", message: "Request timed out" };
+
+  test("isRunSyncing is true only for a running sync", () => {
+    expect(isRunSyncing(detail(running))).toBe(true);
+    for (const sync of [undefined, null, syncState(), syncState({ status: "failed", ok: false })]) {
+      expect(isRunSyncing(detail(sync))).toBe(false);
+    }
+  });
+
+  test("getSyncStateKey joins the status and both timestamps", () => {
+    expect(getSyncStateKey(running)).toBe(`running:${STARTED}:`);
+    expect(getSyncStateKey(syncState())).toBe(`completed:${STARTED}:${FINISHED}`);
+    expect(getSyncStateKey(null)).toBeNull();
+    expect(getSyncStateKey(undefined)).toBeNull();
+  });
+
+  test("formats a running sync as a non-dismissible info banner", () => {
+    expect(formatSyncStateFeedback({ ...running, strategy: "merge" })).toEqual({
+      variant: "info",
+      message: `Sync in progress (merge) — started ${formatTimestamp(STARTED)}`,
+      dismissible: false,
+    });
+  });
+
+  test("formats a completed sync as success with one line per repo", () => {
+    const repos = [
+      syncRepo({ alias: "web", status: "up_to_date" }),
+      syncRepo({ alias: "api", status: "resolved" }),
+    ];
+    expect(formatSyncStateFeedback(syncState({ repos }))).toEqual({
+      variant: "success",
+      message: `Sync finished · ${formatTimestamp(FINISHED)}\nweb: up_to_date\napi: resolved`,
+      dismissible: true,
+    });
+    expect(formatSyncStateFeedback(syncState({ finished_at: null })).message).toBe("Sync finished");
+  });
+
+  test("formats a failed sync with repo errors, conflicted files and the sync error", () => {
+    const repos = [
+      syncRepo({ alias: "web", status: "conflict", conflicted_files: ["a.ts", "b.ts"] }),
+      syncRepo({
+        alias: "api",
+        status: "failed",
+        error: "gates failed",
+        conflicted_files: ["c.ts"],
+      }),
+    ];
+    const sync = syncState({ status: "failed", ok: false, repos, error: "2 repos need work" });
+    expect(formatSyncStateFeedback(sync)).toEqual({
+      variant: "error",
+      message: [
+        `Sync finished with conflicts or failures · ${formatTimestamp(FINISHED)}`,
+        "web: conflict (a.ts, b.ts)",
+        "api: failed (gates failed — c.ts)",
+        "2 repos need work",
+      ].join("\n"),
+      dismissible: true,
+    });
+  });
+
+  test("titles a failed sync without repo results as failed", () => {
+    const sync = syncState({
+      status: "failed",
+      ok: false,
+      finished_at: null,
+      error: "Run is locked",
+    });
+    expect(formatSyncStateFeedback(sync).message).toBe("Sync failed\nRun is locked");
+  });
+
+  test("a persisted running sync wins over local feedback and a dismissal", () => {
+    expect(
+      resolve({
+        detail: detail(running),
+        inFlightAction: "sync",
+        localFeedback: localError,
+        dismissedSyncKey: getSyncStateKey(running),
+      }),
+    ).toEqual(formatSyncStateFeedback(running));
+  });
+
+  test("shows progress for an in-flight sync before the state reports it", () => {
+    expect(
+      resolve({
+        detail: detail(syncState()),
+        inFlightAction: "sync",
+        localFeedback: localError,
+      }),
+    ).toEqual({ variant: "info", message: "Sync in progress…", dismissible: false });
+    expect(resolve({ inFlightAction: "merge" })).toBeNull();
+  });
+
+  test("shows local feedback over an older finished sync", () => {
+    const shown = { variant: "error", message: "Request timed out", dismissible: true } as const;
+    expect(resolve({ detail: detail(syncState()), localFeedback: localError })).toEqual(shown);
+    for (const sync of [null, syncState()]) {
+      const localFeedback = { ...localError, syncKeyAtSubmit: getSyncStateKey(sync) };
+      expect(resolve({ detail: detail(sync), localFeedback })).toEqual(shown);
+    }
+  });
+
+  test("drops local sync feedback once the persisted sync advances", () => {
+    const finished = syncState({ status: "failed", ok: false, error: "push rejected" });
+    for (const syncKeyAtSubmit of [null, getSyncStateKey(running)]) {
+      const localFeedback = { ...localError, syncKeyAtSubmit };
+      expect(resolve({ detail: detail(finished), localFeedback })).toEqual(
+        formatSyncStateFeedback(finished),
+      );
+    }
+  });
+
+  test("keeps a dismissed sync banner hidden until a new sync finishes", () => {
+    const dismissedSyncKey = getSyncStateKey(syncState());
+    expect(resolve({ detail: detail(syncState()), dismissedSyncKey })).toBeNull();
+    const next = syncState({
+      started_at: "2026-01-03T00:00:00Z",
+      finished_at: "2026-01-03T00:01:00Z",
+    });
+    expect(resolve({ detail: detail(next), dismissedSyncKey })).toEqual(
+      formatSyncStateFeedback(next),
+    );
+  });
+
+  test("hides a finished sync on a merged run", () => {
+    for (const sync of [syncState(), syncState({ status: "failed", ok: false })]) {
+      expect(resolve({ detail: detail(sync, "merged") })).toBeNull();
+      expect(resolve({ detail: detail(sync, "partial_failure") })).toEqual(
+        formatSyncStateFeedback(sync),
+      );
+    }
+  });
+
+  test("returns null without a sync or local feedback", () => {
+    expect(resolve({ detail: detail(undefined) })).toBeNull();
+    expect(resolve({ detail: detail(null) })).toBeNull();
   });
 });

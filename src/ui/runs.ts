@@ -18,6 +18,7 @@ import {
   type RunStage,
   type RunStatus,
   type StateFile,
+  type SyncStatus,
   type Task,
   type TaskState,
   type TaskStatus,
@@ -57,6 +58,7 @@ export interface UiRunSummary {
   updated_at: string;
   merged_at: string | null;
   pr: PrMetadata | null;
+  sync_status?: SyncStatus;
 }
 
 export interface UiTasksFile extends Omit<TasksFile, "tasks"> {
@@ -223,6 +225,7 @@ function summarizeRun(
     updated_at: state.updated_at,
     merged_at: state.merged_at,
     pr: storedPr(state),
+    ...(state.sync ? { sync_status: state.sync.status } : {}),
   };
 }
 

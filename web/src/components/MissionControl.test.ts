@@ -117,6 +117,35 @@ describe("pull request badges", () => {
   });
 });
 
+describe("sync badge", () => {
+  const badge = /<span data-slot="badge"[^>]*text-sky-300[^>]*>Syncing<\/span>/g;
+
+  function render(sync_status?: UiRunSummary["sync_status"]) {
+    // A completed run, so that no status or stage badge is sky-colored itself.
+    const run: UiRunSummary = { ...RUN, status: "completed", display_status: "completed" };
+    const runs = [{ ...run, sync_status }];
+    return {
+      card: renderToStaticMarkup(createElement(RunCard, { run: runs[0]! })),
+      list: renderToStaticMarkup(
+        createElement(RunsList, { runs, onPruned: () => {}, onPlanCreated: () => {} }),
+      ),
+    };
+  }
+
+  test("marks the card and the table row of a syncing run", () => {
+    const { card, list } = render("running");
+    expect(card.match(badge)).toHaveLength(1);
+    // The list holds both the card and the table row.
+    expect(list.match(badge)).toHaveLength(2);
+  });
+
+  test.each([undefined, "completed", "failed"] as const)("is absent for a %s sync", (status) => {
+    const { card, list } = render(status);
+    expect(card).not.toContain("Syncing");
+    expect(list).not.toContain("Syncing");
+  });
+});
+
 describe("responsive runs layout", () => {
   test("shows a single-column card list below lg", () => {
     expectElement(listHtml, ["flex", "flex-col", "gap-2.5", "lg:hidden"]);
