@@ -1,13 +1,33 @@
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MarkdownContent } from "./MarkdownContent.tsx";
+import { CopyButton, type CopyButtonProps } from "./CopyButton.tsx";
+import { CodeBlock, MarkdownContent } from "./MarkdownContent.tsx";
 
-/** Markup inside the root wrapper, with class attributes removed to keep assertions structural. */
+/**
+ * Markup inside the root wrapper, with class attributes removed and copy buttons collapsed to
+ * `<button/>` to keep assertions structural.
+ */
 function render(content: string): string {
   return renderToStaticMarkup(createElement(MarkdownContent, { content }))
     .replace(/ class="[^"]*"/g, "")
+    .replace(/<button[\s\S]*?<\/button>/g, "<button/>")
     .replace(/^<div>|<\/div>$/g, "");
+}
+
+/** Props of every `<CopyButton>` in the element tree. Both components walked here are hook-free. */
+function copyButtons(node: ReactNode): CopyButtonProps[] {
+  if (Array.isArray(node)) return node.flatMap(copyButtons);
+  if (!isValidElement<{ children?: ReactNode }>(node)) return [];
+  if (node.type === CopyButton) return [node.props as unknown as CopyButtonProps];
+  if (node.type === CodeBlock) {
+    return copyButtons(CodeBlock(node.props as unknown as Parameters<typeof CodeBlock>[0]));
+  }
+  return copyButtons(node.props.children);
+}
+
+function copiedTexts(content: string): string[] {
+  return copyButtons(MarkdownContent({ content })).map((button) => button.text);
 }
 
 describe("MarkdownContent blocks", () => {
@@ -29,7 +49,7 @@ describe("MarkdownContent blocks", () => {
       render("1. outer\n   - inner\n\n   ```sh\n   ls\n     -la\n   ```\n\n2. next\n\nafter"),
     ).toBe(
       '<ol start="1"><li><p>outer</p><ul><li><p>inner</p></li></ul>' +
-        "<div><div>sh</div><pre><code>ls\n  -la</code></pre></div></li>" +
+        "<div><div><span>sh</span><button/></div><pre><code>ls\n  -la</code></pre></div></li>" +
         "<li><p>next</p></li></ol><p>after</p>",
     );
   });
@@ -53,22 +73,70 @@ describe("MarkdownContent blocks", () => {
 describe("MarkdownContent code fences", () => {
   test("keeps fenced code verbatim with its language header", () => {
     expect(render("```ts\n# not a heading\n\n**raw** [x](https://x.dev) <b>\n```\ndone")).toBe(
-      "<div><div>ts</div><pre><code># not a heading\n\n**raw** [x](https://x.dev) &lt;b&gt;" +
+      "<div><div><span>ts</span><button/></div><pre><code># not a heading\n\n**raw** [x](https://x.dev) &lt;b&gt;" +
         "</code></pre></div><p>done</p>",
     );
   });
 
   test("only a fence at least as long as the opener closes the block", () => {
     expect(render("````md\n```\ninner\n```\n````")).toBe(
-      "<div><div>md</div><pre><code>```\ninner\n```</code></pre></div>",
+      "<div><div><span>md</span><button/></div><pre><code>```\ninner\n```</code></pre></div>",
     );
   });
 
   test("renders an unclosed fence from a streaming reply as code", () => {
     expect(render("Running:\n```bash\nbun test\n- not a list")).toBe(
-      "<p>Running:</p><div><div>bash</div><pre><code>bun test\n- not a list</code></pre></div>",
+      "<p>Running:</p><div><div><span>bash</span><button/></div>" +
+        "<pre><code>bun test\n- not a list</code></pre></div>",
     );
-    expect(render("```")).toBe("<div><pre><code></code></pre></div>");
+    expect(render("```")).toBe("<div><div><button/></div><pre><code></code></pre></div>");
+  });
+});
+
+describe("MarkdownContent code copy buttons", () => {
+  test("labels the button and keeps it in the header, outside the code", () => {
+    const html = renderToStaticMarkup(createElement(MarkdownContent, { content: "```\nls\n```" }));
+    expect(html).toMatch(/<button[^>]*aria-label="Copy code"[\s\S]*<\/button><\/div><pre/);
+    expect(html).toContain('<span aria-live="polite">Copy code</span>');
+    expect(html).toContain("ml-auto");
+    expect(html).not.toContain('disabled=""');
+  });
+
+  test.each([
+    [
+      "with a language tag",
+      "```ts\nconst a = 1;\n\n  **b** <c>\n```",
+      "const a = 1;\n\n  **b** <c>",
+    ],
+    [
+      "without a language tag",
+      "before\n```\n  indented\ntrailing  \n```\nafter",
+      "  indented\ntrailing  ",
+    ],
+    [
+      "nested under list items",
+      "- a\n  1. b\n\n     ```sh\n     cd x\n       ls\n     ```",
+      "cd x\n  ls",
+    ],
+    ["in a longer fence", "````md\n```js\nrun()\n```\n````", "```js\nrun()\n```"],
+    ["still streaming", "```bash\nbun test\n- not a list", "bun test\n- not a list"],
+  ])("copies the verbatim code of a block %s", (_name, content, code) => {
+    expect(copiedTexts(content)).toEqual([code]);
+  });
+
+  test("gives each block its own code", () => {
+    expect(copiedTexts("```sh\nfirst\n```\n> ```\n> second\n> ```\n```\nthird\n```")).toEqual([
+      "first",
+      "second",
+      "third",
+    ]);
+  });
+
+  test.each(["```", "```ts\n"])("disables copying for the empty streaming fence %j", (content) => {
+    expect(copiedTexts(content)).toEqual([""]);
+    expect(renderToStaticMarkup(createElement(MarkdownContent, { content }))).toContain(
+      'disabled=""',
+    );
   });
 });
 

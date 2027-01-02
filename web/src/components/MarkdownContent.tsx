@@ -1,5 +1,6 @@
 import { cn } from "cn";
 import type { ReactNode } from "react";
+import { CopyButton } from "@/components/CopyButton";
 
 // Inline spans: code, link, bold, italic. Emphasis skips over code spans, so globs inside them are safe.
 const INLINE =
@@ -75,6 +76,21 @@ function startsBlock(line: string, next: string | undefined): boolean {
   );
 }
 
+/** A fenced code block. The copy button sits in a header bar so it never covers code. */
+export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+  return (
+    <div className="rounded-lg border border-border bg-black/40">
+      <div className="flex items-center gap-2 border-b border-border py-1 pr-1 pl-3 text-xs text-muted-foreground">
+        {lang && <span className="min-w-0 truncate">{lang}</span>}
+        <CopyButton text={code} label="Copy code" showLabel size="sm" className="ml-auto" />
+      </div>
+      <pre className="overflow-x-auto p-3 text-xs">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
 function renderBlocks(lines: string[]): ReactNode[] {
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -96,18 +112,7 @@ function renderBlocks(lines: string[]): ReactNode[] {
         code.push(lines[i]!.slice(Math.min(indentOf(lines[i]!), indent.length)));
       }
       i++;
-      blocks.push(
-        <div key={key} className="rounded-lg border border-border bg-black/40">
-          {lang && (
-            <div className="border-b border-border px-3 py-1 text-xs text-muted-foreground">
-              {lang}
-            </div>
-          )}
-          <pre className="overflow-x-auto p-3 text-xs">
-            <code>{code.join("\n")}</code>
-          </pre>
-        </div>,
-      );
+      blocks.push(<CodeBlock key={key} lang={lang} code={code.join("\n")} />);
     } else if (heading) {
       const level = heading[1]!.length;
       const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4";

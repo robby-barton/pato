@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { copyToClipboard } from "@/lib/clipboard";
 import { buildReplanCliCommand } from "@/lib/discussions-utils";
 import type { SynthesisPhase } from "@/lib/types";
 import type { DiscussionSynthesisState } from "@/lib/use-discussion-synthesis";
@@ -147,14 +148,10 @@ function RevisePlanReview({
     setCopyState(null);
   }, [synthesis?.text]);
 
-  // `navigator.clipboard` is missing on insecure origins, which also lands in the `catch`.
+  // `copyToClipboard` never throws, and falls back on insecure origins.
   async function copy(target: CopyTarget, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopyState({ target, ok: true });
-    } catch {
-      setCopyState({ target, ok: false });
-    }
+    const ok = await copyToClipboard(text);
+    setCopyState({ target, ok });
   }
 
   return (
