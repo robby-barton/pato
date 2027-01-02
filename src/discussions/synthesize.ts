@@ -89,7 +89,7 @@ export async function synthesizeFromDiscussion(
 
   const context = await buildDiscussionContext(discussion, options);
   const { planner } = loadConfig({
-    repoRoot: discussion.repoPath,
+    repoRoot: discussion.repoPath ?? null,
     globalConfigPath: options.globalConfigPath,
     warn: () => {},
   }).roles;
@@ -97,9 +97,16 @@ export async function synthesizeFromDiscussion(
     discussion.messages,
     options.maxTranscriptChars ?? DEFAULT_MAX_TRANSCRIPT_CHARS,
   );
-  const prompt = `Synthesize the discussion below. Verify file paths and claims against the code where useful.
+  // Without a repository there is no code to verify against or files to list.
+  const verify = discussion.repoPath
+    ? " Verify file paths and claims against the code where useful."
+    : "";
+  const instructions = discussion.repoPath
+    ? TARGET_INSTRUCTIONS[target]
+    : TARGET_INSTRUCTIONS[target].replace("## Files to Inspect\n", "");
+  const prompt = `Synthesize the discussion below.${verify}
 
-${TARGET_INSTRUCTIONS[target]}
+${instructions}
 
 Reply with the Markdown document only: no preamble, commentary, or surrounding code fence.
 
@@ -113,7 +120,7 @@ ${transcript}`;
       cwd: context.cwd,
       model: planner.model,
       thinking: planner.thinking,
-      tools: [...READ_ONLY_TOOLS],
+      tools: discussion.repoPath ? [...READ_ONLY_TOOLS] : [],
       mcpTools: [],
       systemPrompt: context.systemPrompt,
       prompt,

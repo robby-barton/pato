@@ -32,10 +32,13 @@ export interface DiscussionPiArgsOptions {
   model: string;
   thinking?: ThinkingLevel;
   systemPromptPath: string;
+  /** Defaults to `READ_ONLY_DISCUSSION_TOOLS`; an empty list disables all tools. */
+  tools?: readonly string[];
 }
 
 /** The user message is not an argument: it is delivered over `stdin`. */
 export function buildDiscussionPiArgs(opts: DiscussionPiArgsOptions): string[] {
+  const tools = opts.tools ?? READ_ONLY_DISCUSSION_TOOLS;
   return [
     "-p",
     "--mode",
@@ -49,8 +52,7 @@ export function buildDiscussionPiArgs(opts: DiscussionPiArgsOptions): string[] {
     "--model",
     opts.model,
     ...(opts.thinking ? ["--thinking", opts.thinking] : []),
-    "--tools",
-    READ_ONLY_DISCUSSION_TOOLS.join(","),
+    ...(tools.length > 0 ? ["--tools", tools.join(",")] : ["--no-tools"]),
     "--system-prompt",
     opts.systemPromptPath,
   ];
@@ -312,10 +314,10 @@ export function createDiscussionRunner(options: DiscussionRunnerOptions) {
     return discussion;
   }
 
-  function loadSettings(repoRoot: string) {
+  function loadSettings(repoRoot?: string) {
     const { planner } = loadConfig({
       globalConfigPath: options.globalConfigPath,
-      repoRoot,
+      repoRoot: repoRoot ?? null,
       warn: () => {},
     }).roles;
     return {
@@ -341,6 +343,7 @@ export function createDiscussionRunner(options: DiscussionRunnerOptions) {
         ...settings,
         piSessionPath: discussion.piSessionPath,
         systemPromptPath,
+        tools: discussion.repoPath ? READ_ONLY_DISCUSSION_TOOLS : [],
       });
       // An abort while the context was being built means Pi is never started.
       if (!turn.aborted) {

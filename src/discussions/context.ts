@@ -1,10 +1,11 @@
 /**
- * Builds the working directory and system prompt for a read-only discussion turn, either for a
- * repository (pre-plan) or for an existing run. Run context is size-bounded and points at log
- * files by path instead of inlining them.
+ * Builds the working directory and system prompt for a read-only discussion turn: general (no
+ * repository), for a repository (pre-plan), or for an existing run. Run context is size-bounded
+ * and points at log files by path instead of inlining them.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { getCurrentBranch, listGitWorktrees } from "../engine/git.ts";
 import { discoverRunLogs } from "../engine/logs-discovery.ts";
 import { resolveStoredPrMetadata } from "../engine/pr.ts";
@@ -33,6 +34,12 @@ const INSTRUCTIONS = `You are a read-only architecture and scoping partner.
 - Explore the code before answering, and cite the files you relied on.
 - Discuss tradeoffs and recommend an approach.
 - You are strictly read-only: never attempt to edit, create, or delete files, and never run commands that mutate the repository or system.`;
+
+const GENERAL_INSTRUCTIONS = `You are an architecture and brainstorming partner.
+
+- This discussion is not attached to a repository: you have no codebase or file access.
+- Brainstorm, discuss tradeoffs, and recommend an approach.
+- Never fabricate file paths or claim to have inspected local code.`;
 
 const ACTIVE_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
@@ -235,6 +242,12 @@ export async function buildDiscussionContext(
   options: BuildDiscussionContextOptions,
 ): Promise<DiscussionExecutionContext> {
   const { repoPath } = discussion;
+  // Only general discussions have no repository.
+  if (repoPath === undefined) {
+    const sessionDir = dirname(discussion.piSessionPath);
+    const cwd = existsSync(sessionDir) ? sessionDir : tmpdir();
+    return { cwd, usedWorktree: false, systemPrompt: GENERAL_INSTRUCTIONS };
+  }
   const repository = await repoSection(repoPath);
   const run = discussion.scope === "run" ? findRun(options.runsRoot, discussion.runId!) : null;
   if (!run) {

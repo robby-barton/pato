@@ -109,6 +109,30 @@ describe("CRUD", () => {
     expect(DiscussionSchema.safeParse({ ...run, runId: undefined }).success).toBe(false);
   });
 
+  test("creates a general discussion without a repository or run", () => {
+    const created = createDiscussion(dir, { scope: "general", initialMessage: "Name ideas?" });
+
+    expect(created.title).toBe("Name ideas?");
+    expect(Object.keys(created)).not.toContain("repoPath");
+    expect(Object.keys(created)).not.toContain("runId");
+    expect(getDiscussion(dir, created.id)).toEqual(created);
+    expect(JSON.parse(readFileSync(join(dir, `${created.id}.json`), "utf-8"))).toEqual(created);
+  });
+
+  test("enforces which of repoPath and runId each scope takes", () => {
+    const base = createDiscussion(dir, { scope: "general" });
+    const valid = (fields: object) => DiscussionSchema.safeParse({ ...base, ...fields }).success;
+
+    expect(valid({})).toBe(true);
+    expect(valid({ repoPath: "/work/app" })).toBe(false);
+    expect(valid({ runId: "run-3" })).toBe(false);
+    expect(valid({ scope: "repo" })).toBe(false);
+    expect(valid({ scope: "repo", repoPath: "/work/app" })).toBe(true);
+    expect(valid({ scope: "run", repoPath: "/work/app" })).toBe(false);
+    expect(valid({ scope: "run", runId: "run-3" })).toBe(false);
+    expect(valid({ scope: "run", repoPath: "/work/app", runId: "run-3" })).toBe(true);
+  });
+
   test("updates fields, appends messages, and derives a missing title", () => {
     at("2030-01-01T00:00:00.000Z");
     const { id } = createDiscussion(dir, { scope: "repo", repoPath: makeRepo("repo") });
@@ -191,11 +215,15 @@ describe("listDiscussions", () => {
     const third = createDiscussion(dir, { scope: "run", repoPath: beta, runId: "run-2" });
     at("2030-01-04T00:00:00.000Z");
     updateDiscussion(dir, first.id, { title: "Bumped" });
+    at("2029-12-31T00:00:00.000Z");
+    const general = createDiscussion(dir, { scope: "general" });
 
     const ids = (filter?: Parameters<typeof listDiscussions>[1]) =>
       listDiscussions(dir, filter).map((d) => d.id);
     expect(first.repoPath).toBe(alpha);
-    expect(ids()).toEqual([first.id, third.id, second.id]);
+    expect(ids()).toEqual([first.id, third.id, second.id, general.id]);
+    expect(ids({ scope: "general" })).toEqual([general.id]);
+    expect(ids({ scope: "repo" })).toEqual([first.id]);
     expect(ids({ repoPath: link })).toEqual([first.id, second.id]);
     expect(ids({ repoPath: beta })).toEqual([third.id]);
     expect(ids({ runId: "run-1" })).toEqual([second.id]);

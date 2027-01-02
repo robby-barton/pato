@@ -31,8 +31,11 @@ export interface CliConfigOverrides {
 export interface LoadConfigOptions {
   /** Override path to global config YAML (defaults to ~/.config/pato/config.yaml) */
   globalConfigPath?: string;
-  /** Repository root directory used to locate .pato/gates.yaml (defaults to process.cwd()) */
-  repoRoot?: string;
+  /**
+   * Repository root directory used to locate .pato/gates.yaml (defaults to process.cwd()).
+   * `null` means there is no repository, so no repo-local config is loaded.
+   */
+  repoRoot?: string | null;
   /** Override path to repo-local gates YAML (defaults to <repoRoot>/.pato/gates.yaml) */
   gatesConfigPath?: string;
   /** CLI flag overrides (--max-agents, --max-gates) */
@@ -476,13 +479,16 @@ function loadRepoGatesFile(filePath: string, warn: (message: string) => void): R
  * Resolves per-role `harness`, `max_turns`, and `idle_timeout_sec` fallbacks from `defaults`.
  */
 export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
-  const repoRoot = options.repoRoot ?? process.cwd();
+  const repoRoot = options.repoRoot === undefined ? process.cwd() : options.repoRoot;
   const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
-  const gatesConfigPath = options.gatesConfigPath ?? getDefaultGatesConfigPath(repoRoot);
+  const gatesConfigPath =
+    options.gatesConfigPath ??
+    (repoRoot === null ? undefined : getDefaultGatesConfigPath(repoRoot));
   const warn = options.warn ?? ((msg: string) => console.warn(msg));
 
   const globalInput = loadGlobalConfigFile(globalConfigPath);
-  const repoInput = loadRepoGatesFile(gatesConfigPath, warn);
+  const repoInput: RepoGatesConfig =
+    gatesConfigPath === undefined ? {} : loadRepoGatesFile(gatesConfigPath, warn);
 
   // Merge engine: defaults -> global -> repo-local -> CLI flags
   let engine = deepMerge(

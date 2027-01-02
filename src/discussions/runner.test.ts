@@ -182,6 +182,17 @@ describe("buildDiscussionPiArgs", () => {
     expect([...READ_ONLY_DISCUSSION_TOOLS]).toEqual(["read", "grep", "find", "ls"]);
   });
 
+  test("disables tools when given an empty list", () => {
+    const args = buildDiscussionPiArgs({
+      piSessionPath: "s",
+      model: "m",
+      systemPromptPath: "p",
+      tools: [],
+    });
+    expect(args).toContain("--no-tools");
+    expect(args).not.toContain("--tools");
+  });
+
   test("passes the thinking level when set", () => {
     const args = buildDiscussionPiArgs({
       piSessionPath: "s",
@@ -219,6 +230,50 @@ describe("createDiscussionRunner", () => {
     expect(promptPath).toBe(join(dir, `${id}.system.md`));
     expect(readFileSync(promptPath, "utf-8")).toContain(`- Path: ${repo}`);
     expect(pi.options.cwd).toBe(repo);
+  });
+
+  test("runs a general discussion without tools, using only the global config", async () => {
+    mkdirSync(join(repo, ".pato"));
+    writeFileSync(
+      join(repo, ".pato", "gates.yaml"),
+      "roles:\n  planner:\n    model: test/cwd-model\n",
+    );
+    const { id } = createDiscussion(dir, { scope: "general" });
+    const originalCwd = process.cwd();
+    process.chdir(repo);
+    try {
+      const { runner, nextPi } = setup();
+      const spawning = nextPi();
+      const turn = runner.startTurn(id, "Brainstorm");
+      const pi = await spawning;
+      pi.print(delta("An idea."));
+      await pi.exit();
+
+      expect(await turn.done).toMatchObject({
+        status: "idle",
+        messages: [{ content: "Brainstorm" }, { content: "An idea." }],
+      });
+      expect(pi.args).toContain("--no-tools");
+      expect(pi.args).not.toContain("--tools");
+      expect(pi.args[pi.args.indexOf("--model") + 1]).toBe("test/planner-model");
+      expect(pi.options.cwd).toBe(dir);
+      expect(readFileSync(join(dir, `${id}.system.md`), "utf-8")).toContain(
+        "not attached to a repository",
+      );
+      expect(eventNames()).toContain("discussion.delta");
+
+      const failing = nextPi();
+      const failed = runner.startTurn(id, "Again");
+      const second = await failing;
+      second.stderr.write("no credits");
+      await second.exit(1);
+      expect(await failed.done).toMatchObject({
+        status: "error",
+        lastError: "Pi exited with code 1: no credits",
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
   });
 
   test("prefers the option overrides over the planner config", async () => {
