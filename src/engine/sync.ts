@@ -15,6 +15,7 @@ import {
 import { formatGateFailures, matchGates, runCommands } from "./gates.ts";
 import {
   branchExists,
+  ensureBranchUpToDateWithRemote,
   getGitCommonDir,
   getHeadSha,
   listGitWorktrees,
@@ -70,6 +71,11 @@ export interface SyncRunOptions {
   resolveConflicts?: boolean;
   runGates?: boolean;
   dryRun?: boolean;
+  /**
+   * Fast-forward each base branch from its remote before syncing. Defaults to true;
+   * ignored in a dry run, which never fetches or moves refs.
+   */
+  syncRemote?: boolean;
   maxConflictAttempts?: number;
   baseConfig: PatoConfig;
   gatesConfigPath?: string;
@@ -518,6 +524,10 @@ async function performSync(options: SyncRepoOptions, result: RepoSyncResult): Pr
   }
   const previousSha = head.stdout.trim();
   result.previousSha = previousSha;
+
+  if (!dryRun && options.syncRemote !== false) {
+    await ensureBranchUpToDateWithRemote(repo.path, baseBranch);
+  }
 
   if (await isBranchUpToDate(repo.path, baseBranch, featureBranch)) {
     result.status = "up_to_date";

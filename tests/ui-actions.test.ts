@@ -169,6 +169,24 @@ async function initMergeableRun(): Promise<{ runsRoot: string; repo: string }> {
   return { runsRoot, repo };
 }
 
+/** Gives `repo` an `origin` whose `main` is one commit ahead; returns that commit. */
+async function advanceOrigin(repo: string): Promise<string> {
+  const bare = tempDir();
+  await git(bare, "init", "--bare", "-b", "main");
+  await git(repo, "remote", "add", "origin", bare);
+  await git(repo, "push", "origin", "main");
+  const publisher = tempDir();
+  await git(publisher, "clone", bare, ".");
+  await git(publisher, "config", "user.name", "Pato Publisher");
+  await git(publisher, "config", "user.email", "publisher@example.com");
+  await git(publisher, "config", "commit.gpgsign", "false");
+  writeFileSync(join(publisher, "remote.txt"), "from origin\n");
+  await git(publisher, "add", "-A");
+  await git(publisher, "commit", "-m", "remote change");
+  await git(publisher, "push", "origin", "main");
+  return git(publisher, "rev-parse", "HEAD");
+}
+
 describe("run ID and status validation", () => {
   test.each(Object.entries(RUN_ACTIONS))("%s rejects invalid and missing IDs", async (_, run) => {
     const runsRoot = tempDir();
@@ -477,6 +495,54 @@ describe("real engine", () => {
       dry_run: true,
       repos: [{ alias: "default", path: repo, status: "up_to_date" }],
     });
+  });
+
+  test("sync fast-forwards main from origin before syncing the feature branch", async () => {
+    const { runsRoot, repo } = await initMergeableRun();
+    const remoteSha = await advanceOrigin(repo);
+
+    const response = await dispatch(runsRoot).sync(RUN_ID, "{}");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      ok: true,
+      repos: [{ alias: "default", status: "synced" }],
+    });
+    expect(await git(repo, "rev-parse", "main")).toBe(remoteSha);
+    expect(await git(repo, "rev-parse", "feat/action^")).toBe(remoteSha);
+  });
+
+  test("sync reports a diverged base branch and leaves the feature branch alone", async () => {
+    const { runsRoot, repo } = await initMergeableRun();
+    await advanceOrigin(repo);
+    writeFileSync(join(repo, "local.txt"), "local only\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-m", "local change");
+    const main = await git(repo, "rev-parse", "main");
+    const feature = await git(repo, "rev-parse", "feat/action");
+
+    const response = await dispatch(runsRoot).sync(RUN_ID, "{}");
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      ok: false,
+      repos: [
+        { status: "failed", error: expect.stringContaining('has diverged from "origin/main"') },
+      ],
+    });
+    expect(await git(repo, "rev-parse", "main")).toBe(main);
+    expect(await git(repo, "rev-parse", "feat/action")).toBe(feature);
+  });
+
+  test("sync dry run does not update main from origin", async () => {
+    const { runsRoot, repo } = await initMergeableRun();
+    await advanceOrigin(repo);
+    const refs = await git(repo, "for-each-ref");
+
+    const response = await dispatch(runsRoot).sync(RUN_ID, '{"dryRun":true}');
+
+    expect(response.body).toMatchObject({ ok: true, dry_run: true });
+    expect(await git(repo, "for-each-ref")).toBe(refs);
   });
 
   test("abort never signals the server's own process", async () => {
