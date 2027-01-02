@@ -106,6 +106,7 @@ function makeTestConfig(
       max_concurrent_gates: overrides?.maxGates ?? 2,
       worktree_root: worktreeRoot,
       auto_approve: false,
+      auto_pr: false,
       e2e_auto_heal: overrides?.e2eAutoHeal ?? true,
     },
     defaults: {

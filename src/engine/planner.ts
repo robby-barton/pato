@@ -38,6 +38,8 @@ export interface CreateInitialPlanningStateOptions {
   plan_log?: string;
   discussionId?: string;
   discussion_id?: string;
+  autoPr?: boolean;
+  auto_pr?: boolean;
   runDir?: string;
   startedAt?: string;
   started_at?: string;
@@ -69,6 +71,7 @@ export function createInitialPlanningState(options: CreateInitialPlanningStateOp
     null;
 
   const discussionId = options.discussion_id ?? options.discussionId;
+  const autoPr = options.auto_pr ?? options.autoPr;
 
   const now = new Date().toISOString();
   const startedAt = options.started_at ?? options.startedAt ?? now;
@@ -83,6 +86,7 @@ export function createInitialPlanningState(options: CreateInitialPlanningStateOp
     planning_error: null,
     plan_log: planLog,
     ...(discussionId !== undefined ? { discussion_id: discussionId } : {}),
+    ...(autoPr !== undefined ? { auto_pr: autoPr } : {}),
     e2e_gates: {
       status: "pending",
       results: [],
@@ -318,6 +322,7 @@ export async function runPlanner(options: RunPlannerOptions): Promise<TasksFile>
       ...(planningState.discussion_id !== undefined
         ? { discussion_id: planningState.discussion_id }
         : {}),
+      ...(planningState.auto_pr !== undefined ? { auto_pr: planningState.auto_pr } : {}),
       pid: null,
     };
     const currentState = readStateIfPossible(statePath);
