@@ -302,9 +302,9 @@ export function createDiscussionRunner(options: DiscussionRunnerOptions) {
 
     if (onNotify && !turn.aborted) {
       const payload: PushNotificationPayload = {
-        title: error ? "Discussion failed" : "Discussion reply ready",
+        title: error ? "Chat failed" : "Chat reply ready",
         body: discussion.title,
-        url: `/#/discussions/${id}`,
+        url: `/#/chats/${id}`,
         tag: `pato-discussion-${id}`,
       };
       void Promise.resolve(payload)

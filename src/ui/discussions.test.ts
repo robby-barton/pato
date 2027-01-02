@@ -159,7 +159,7 @@ describe("create", () => {
     expect(plain.status).toBe(201);
     expect(plain.body).toMatchObject({
       scope: "general",
-      title: "New discussion",
+      title: "New chat",
       status: "idle",
       messages: [],
     });

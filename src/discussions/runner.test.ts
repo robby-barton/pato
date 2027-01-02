@@ -340,9 +340,9 @@ describe("createDiscussionRunner", () => {
     expect(events.every((entry) => entry.data.discussionId === id)).toBe(true);
     expect(notifications).toEqual([
       {
-        title: "Discussion reply ready",
+        title: "Chat reply ready",
         body: "Gadgets",
-        url: `/#/discussions/${id}`,
+        url: `/#/chats/${id}`,
         tag: `pato-discussion-${id}`,
       },
     ]);
@@ -451,7 +451,9 @@ describe("createDiscussionRunner", () => {
     expect(result?.messages[1]?.content).toBe("Partial");
     expect(eventNames().slice(-2)).toEqual(["discussion.error", "discussion.updated"]);
     expect(events.at(-2)?.data.error).toBe(error);
-    expect(notifications.map((payload) => payload.title)).toEqual(["Discussion failed"]);
+    expect(notifications.map(({ title, url }) => ({ title, url }))).toEqual([
+      { title: "Chat failed", url: `/#/chats/${id}` },
+    ]);
   });
 
   test("reports a Pi executable that cannot be started", async () => {
