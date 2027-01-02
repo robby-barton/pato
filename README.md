@@ -214,18 +214,22 @@ clear error listing candidate runs.
 | `pato status [<run-id>] [--all] [--json]` | Show run and task statuses (bare form: the active run in this repo) |
 | `pato show <run-id>` | Print the generated `plan.md` |
 | `pato logs [<run-id>] [options]` | Inspect agent and daemon logs (see below) |
+| `pato ui [status\|stop\|logs] [--port <number>] [--host <addr>] [-f, --foreground]` | Start and manage the local web UI and API server (see [below](#web-ui-and-discussions-pato-ui)) |
 | `pato resume <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Reset stale tasks and restart the daemon |
 | `pato retry <run-id> <task-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Retry a blocked task |
 | `pato retry <run-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Re-run only the failed final E2E gates |
 | `pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up (`--resolve` handles conflicts) |
 | `pato sync <run-id> [options]` | Update feature branches with their base branches (see below) |
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
+| `pato pr merge <run-id> [--squash\|--merge\|--rebase] [--delete-branch\|--no-delete-branch] [--admin] [--remote <name>]` | Merge the run's pull requests on GitHub and mark the run merged (see [below](#pull-requests-pato-pr)) |
 | `pato abort <run-id>` | Stop the daemon and clean up worktrees |
 | `pato prune [options]` | Remove finished runs, their logs, worktrees, and `pato/*` branches (see below) |
+| `pato upgrade [--stable \| --unstable \| --version <tag>] [--check] [--force]` | Update the pato binary from GitHub Releases (see [below](#upgrading-pato-upgrade)) |
+| `pato version [--json]` | Print the pato version, release channel, and build commit |
 | `pato help [<command>]` | Show the command overview, or detailed help for one command |
 
 Global options: `--max-agents <n>`, `--max-gates <n>`, `--thinking <off|minimal|low|medium|high|xhigh|max>`,
-and `-h, --help`.
+`-h, --help`, and `-v, --version`.
 
 `pato plan --auto-approve` starts execution as soon as planning succeeds, without `pato approve`: in
 this terminal with `--foreground`, otherwise in the background daemon. Set `engine.auto_approve: true`
@@ -355,17 +359,37 @@ be `completed`, each feature branch must exist locally, and each repository's re
 GitHub remote. Use `--dry-run` to print the planned pushes and PR titles without pushing; a dry run
 does not call `gh` and does not require a login.
 
+`pato pr merge <run-id>` merges the pull requests of a `completed` run on GitHub. Every pull request
+is found and checked before any is merged: each open one needs all of its required checks to have
+completed and passed, and a pull request closed without merging stops the command. Pull requests
+already merged on GitHub are reconciled instead of merged again, so rerunning after a partial
+failure is safe. Pato then fetches the result, cleans up the run's worktrees, and marks the run
+`merged`. Your local base branch is not updated.
+
+| Flag | Effect |
+| --- | --- |
+| `--squash`, `--merge`, `--rebase` | Merge strategy; pick at most one (default: `--squash`). |
+| `--delete-branch` / `--no-delete-branch` | Delete (default) or keep the feature branches. For a pull request already merged on GitHub, only the local branch is deleted. |
+| `--admin` | Pass `--admin` to `gh pr merge` to bypass review rulesets. Required checks must still pass. |
+| `--remote <name>` | GitHub git remote (default: `origin`). |
+
+```bash
+pato pr <run-id>                                          # push and open pull requests
+pato pr merge <run-id>                                    # squash-merge once required checks pass
+pato pr merge <run-id> --rebase --no-delete-branch
+```
+
 ### Pruning finished runs (`pato prune`)
 
 `pato prune` removes finished runs: their task worktrees, their local `pato/<run-id>/*` branches and
 `refs/pato/<run-id>/*` refs, and their state and log directory. The runs directory is shared, so it
 covers runs from **every repository**, not just the current one. Preview with `--dry-run` first.
 
-**Default scope.** Only `merged` runs (completed and merged with `pato merge`) and `aborted` runs.
-`failed` runs (`planning_failed`, `partial_failure`) need `--failed` or `--all`. Runs that are
-`planning`, `awaiting_approval`, or `running`, `completed` runs not yet merged (including ones whose
-pull requests were merged on GitHub), and any run with a live agent or daemon process are never
-pruned.
+**Default scope.** Only `merged` runs (completed and merged with `pato merge` or `pato pr merge`) and
+`aborted` runs. `failed` runs (`planning_failed`, `partial_failure`) need `--failed` or `--all`. Runs
+that are `planning`, `awaiting_approval`, or `running`, `completed` runs not yet merged, and any run
+with a live agent or daemon process are never pruned. A run whose pull requests were merged on GitHub
+stays `completed` until `pato pr merge <run-id>` reconciles it to `merged`, which makes it prunable.
 
 | Flag | Effect |
 | --- | --- |
@@ -403,6 +427,55 @@ pato prune --failed --force          # include failed runs and their unmerged br
 pato prune --all --orphans -f        # full cleanup without a prompt
 pato prune --json -n | jq .summary   # scriptable preview
 ```
+
+### Web UI and Discussions (`pato ui`)
+
+`pato ui` starts a background server for the web UI and its HTTP API. It binds to `127.0.0.1:4242`
+by default and has **no authentication or TLS**: anyone who can reach it can read your runs and act
+on them, so only use `--host` to expose it on a network you trust.
+
+```bash
+pato ui                               # start in the background and print the URL
+pato ui --host 0.0.0.0 --port 8080    # choose the bind address and port
+pato ui --foreground                  # or -f: stay attached until Ctrl-C
+pato ui status                        # is it running, and where?
+pato ui logs -n 100                   # or --tail; shows the last 50 lines by default
+pato ui stop
+```
+
+The web UI shows a run dashboard that updates live over server-sent events, with each run's tasks,
+logs, and diffs. From it you can create a plan, approve, sync, merge, open and merge pull requests,
+abort, and prune. It can be installed as a PWA, and you can optionally enable Web Push notifications
+for plans awaiting review, runs ready to merge, failed runs, and chat replies. Browsers only allow
+push on HTTPS or `localhost`, and iOS requires adding the app to the Home Screen first.
+
+**Unified Discussions** (labelled **Chats** in the UI) are resumable, read-only `pi` chat sessions
+that use the `planner` role's model. Each has one of three scopes:
+
+- `general`: brainstorming with no repository or file access.
+- `repo`: explores a repository that an existing run uses or that is under `repo_roots`.
+- `run`: discusses one run from its **Chat** tab, with its spec, tasks, failures, and logs as context.
+
+Discussions are stored outside run directories, so `pato prune` preserves them. A one-shot synthesis
+turns a discussion into a `New Plan` prompt, or, for a run awaiting approval, into `Revise Plan`
+feedback that you copy and run with `pato replan`.
+
+### Upgrading (`pato upgrade`)
+
+`pato upgrade` downloads the release binary for your platform, verifies its SHA-256 checksum,
+replaces the running binary, and restarts a running background `pato ui` server. It targets the
+`stable` channel, or stays on `unstable` if you installed the rolling unstable prerelease. Use one of
+`--stable`, `--unstable`, or `--version <tag>` to choose explicitly.
+
+```bash
+pato upgrade                            # update on the current channel
+pato upgrade --check                    # only report whether an update is available
+pato upgrade --unstable                 # switch to the rolling unstable prerelease
+pato upgrade --version v0.1.0 --force   # install a tag, even if already up to date
+```
+
+Homebrew installs are not replaced; update them with `brew upgrade pato`. Source checkouts support
+only `--check`; update them with `git pull`, or install a binary with `bun run install:local`.
 
 ## `pato logs`
 
