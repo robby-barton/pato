@@ -101,6 +101,28 @@ describe("copyToClipboard", () => {
     }
   });
 
+  test("mounts the textarea inside the dialog holding focus, out of reach of its trap", async () => {
+    stubGlobal("navigator", {});
+    const dom = stubDocument();
+    const inDialog: unknown[] = [];
+    const dialog = {
+      appendChild: (node: unknown) => {
+        inDialog.push(node);
+        dom.attached.push(node);
+      },
+    };
+    Object.assign(document, {
+      activeElement: {
+        closest: (selector: string) => (selector === '[role="dialog"]' ? dialog : null),
+      },
+    });
+
+    expect(await copyToClipboard(TEXT)).toBe(true);
+    expect(inDialog).toHaveLength(1);
+    expect(dom.copies).toEqual([FALLBACK_COPY]);
+    expect(dom.attached).toEqual([]);
+  });
+
   test("falls back when writeText rejects", async () => {
     const written = stubClipboard(new Error("NotAllowedError"));
     const dom = stubDocument();

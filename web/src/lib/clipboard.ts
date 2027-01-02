@@ -10,7 +10,9 @@ function copyWithExecCommand(text: string): boolean {
     textarea.readOnly = true;
     textarea.style.position = "fixed";
     textarea.style.left = "-9999px";
-    document.body.appendChild(textarea);
+    // A modal dialog's focus trap steals focus from anything mounted outside of it.
+    const host = document.activeElement?.closest('[role="dialog"]') ?? document.body;
+    host.appendChild(textarea);
     textarea.select();
     textarea.setSelectionRange?.(0, textarea.value.length);
     return document.execCommand("copy");
