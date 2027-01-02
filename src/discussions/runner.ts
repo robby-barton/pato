@@ -5,7 +5,7 @@
 import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import { loadConfig } from "../config.ts";
+import { loadConfig, resolveChatConfig } from "../config.ts";
 import { extractAssistantTextFromPiJsonl } from "../engine/adapters/pi.ts";
 import type { ThinkingLevel } from "../schemas.ts";
 import type { DiscussionSseEventName, UiEventHub } from "../ui/events.ts";
@@ -68,7 +68,7 @@ export interface DiscussionRunnerOptions {
   /** Called when a turn completes or fails, but not when it is aborted. */
   onNotify?: (payload: PushNotificationPayload) => unknown;
   spawnPi?: SpawnPi;
-  /** These three override the planner role config. */
+  /** These three override the chat config (`chats`, falling back to the planner role). */
   model?: string;
   thinking?: ThinkingLevel;
   idleTimeoutSec?: number;
@@ -315,15 +315,17 @@ export function createDiscussionRunner(options: DiscussionRunnerOptions) {
   }
 
   function loadSettings(repoRoot?: string) {
-    const { planner } = loadConfig({
-      globalConfigPath: options.globalConfigPath,
-      repoRoot: repoRoot ?? null,
-      warn: () => {},
-    }).roles;
+    const chat = resolveChatConfig(
+      loadConfig({
+        globalConfigPath: options.globalConfigPath,
+        repoRoot: repoRoot ?? null,
+        warn: () => {},
+      }),
+    );
     return {
-      model: options.model ?? planner.model,
-      thinking: options.thinking ?? planner.thinking,
-      idleTimeoutSec: options.idleTimeoutSec ?? planner.idle_timeout_sec,
+      model: options.model ?? chat.model,
+      thinking: options.thinking ?? chat.thinking,
+      idleTimeoutSec: options.idleTimeoutSec ?? chat.idleTimeoutSec,
     };
   }
 

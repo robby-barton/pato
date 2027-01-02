@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -285,6 +286,34 @@ describe("createDiscussionRunner", () => {
     await turn.done;
     expect(pi.args[pi.args.indexOf("--model") + 1]).toBe("test/override");
     expect(pi.args[pi.args.indexOf("--thinking") + 1]).toBe("minimal");
+  });
+
+  test("uses the merged chats config over the planner, but not chats.promote", async () => {
+    appendFileSync(
+      configPath,
+      "chats:\n  model: test/chat-model\n  idle_timeout_sec: 90\n  promote:\n    model: test/promote-model\n",
+    );
+    mkdirSync(join(repo, ".pato"));
+    writeFileSync(join(repo, ".pato", "gates.yaml"), 'chats:\n  thinking: "off"\n');
+    const { runner, nextPi } = setup();
+    const spawning = nextPi();
+    const turn = runner.startTurn(newDiscussion().id, "Hi");
+    const pi = await spawning;
+    await pi.exit();
+    await turn.done;
+    expect(pi.args[pi.args.indexOf("--model") + 1]).toBe("test/chat-model");
+    expect(pi.args[pi.args.indexOf("--thinking") + 1]).toBe("off");
+  });
+
+  test("applies chats.idle_timeout_sec, unless overridden by the option", async () => {
+    appendFileSync(configPath, "chats:\n  idle_timeout_sec: 1\n");
+    const configured = setup();
+    const result = await configured.runner.startTurn(newDiscussion().id, "Hang").done;
+    expect(result?.lastError).toBe("Pi was idle for more than 1s");
+
+    const overridden = setup({ idleTimeoutSec: 0.05 });
+    const second = await overridden.runner.startTurn(newDiscussion().id, "Hang").done;
+    expect(second?.lastError).toBe("Pi was idle for more than 0.05s");
   });
 
   test("streams deltas and tool summaries, then persists the reply", async () => {
