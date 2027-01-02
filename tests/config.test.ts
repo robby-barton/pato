@@ -12,9 +12,11 @@ import {
   loadConfig,
   loadWorkspaces,
   resolveAutoApprove,
+  resolveAutoPr,
   resolveChatConfig,
   resolveChatPromoteConfig,
   resolveGlobalAutoApprove,
+  resolveGlobalAutoPr,
   resolveGlobalRepoRoots,
   resolveRepoConfig,
   resolveRunsDir,
@@ -1622,6 +1624,115 @@ describe("engine.auto_approve", () => {
 
     writeFileSync(globalConfigPath, "engine: [unclosed\n", "utf-8");
     expect(resolveGlobalAutoApprove({ globalConfigPath })).toBe(false);
+  });
+});
+
+describe("engine.auto_pr", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+  let repoRoot: string;
+  let gatesPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "pato-auto-pr-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+    repoRoot = join(tempDir, "repo");
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+    gatesPath = join(repoRoot, ".pato", "gates.yaml");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeGlobal(value: string) {
+    writeFileSync(globalConfigPath, `engine:\n  auto_pr: ${value}\n`, "utf-8");
+  }
+
+  function writeGates(value: string) {
+    writeFileSync(gatesPath, `engine:\n  auto_pr: ${value}\n`, "utf-8");
+  }
+
+  const load = (autoPr?: boolean) =>
+    loadConfig({ globalConfigPath, repoRoot, cliOverrides: { autoPr }, warn: () => {} }).engine
+      .auto_pr;
+
+  const resolveSingle = (autoPr?: boolean) =>
+    resolveAutoPr({ globalConfigPath, repoRoot, cliOverrides: { autoPr } });
+
+  test("defaults to false when neither config file sets it", () => {
+    expect(load()).toBe(false);
+    expect(resolveSingle()).toBe(false);
+    expect(resolveGlobalAutoPr({ globalConfigPath })).toBe(false);
+  });
+
+  test("applies global, then repo-local, then CLI override", () => {
+    writeGlobal("true");
+    expect(load()).toBe(true);
+    expect(resolveSingle()).toBe(true);
+
+    writeGates("false");
+    expect(load()).toBe(false);
+    expect(resolveSingle()).toBe(false);
+    expect(load(true)).toBe(true);
+    expect(resolveSingle(true)).toBe(true);
+
+    writeGlobal("false");
+    writeGates("true");
+    expect(load()).toBe(true);
+    expect(resolveSingle()).toBe(true);
+    expect(load(false)).toBe(false);
+    expect(resolveSingle(false)).toBe(false);
+  });
+
+  test("repo-local engine block without auto_pr keeps the global value", () => {
+    writeGlobal("true");
+    writeFileSync(gatesPath, "engine:\n  auto_approve: false\n", "utf-8");
+    expect(load()).toBe(true);
+    expect(resolveSingle()).toBe(true);
+  });
+
+  test("resolveRepoConfig layers repo-local and CLI values over the base config", () => {
+    writeGlobal("true");
+    const baseConfig = loadConfig({ globalConfigPath, repoRoot, warn: () => {} });
+    const resolveRepo = (autoPr?: boolean) =>
+      resolveRepoConfig(baseConfig, repoRoot, { cliOverrides: { autoPr }, warn: () => {} }).engine
+        .auto_pr;
+
+    // No gates file: base value is kept, CLI still wins.
+    expect(resolveRepo()).toBe(true);
+    expect(resolveRepo(false)).toBe(false);
+
+    writeGates("false");
+    expect(resolveRepo()).toBe(false);
+    expect(resolveRepo(true)).toBe(true);
+  });
+
+  test("resolveAutoPr ignores repo-local config for multi-repo runs", () => {
+    writeGlobal("true");
+    writeGates("false");
+    expect(resolveAutoPr({ globalConfigPath, repoRoot, isMultiRepo: true })).toBe(true);
+
+    writeGlobal("false");
+    writeGates("true");
+    expect(resolveAutoPr({ globalConfigPath, repoRoot, isMultiRepo: true })).toBe(false);
+  });
+
+  test("resolveGlobalAutoPr ignores unrelated invalid fields", () => {
+    writeFileSync(
+      globalConfigPath,
+      "engine:\n  auto_pr: true\n  max_concurrent_agents: -1\n",
+      "utf-8",
+    );
+    expect(resolveGlobalAutoPr({ globalConfigPath })).toBe(true);
+  });
+
+  test("resolveGlobalAutoPr returns false for invalid values and unparsable YAML", () => {
+    writeGlobal('"yes"');
+    expect(resolveGlobalAutoPr({ globalConfigPath })).toBe(false);
+
+    writeFileSync(globalConfigPath, "engine: [unclosed\n", "utf-8");
+    expect(resolveGlobalAutoPr({ globalConfigPath })).toBe(false);
   });
 });
 

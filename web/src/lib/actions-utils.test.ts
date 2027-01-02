@@ -250,6 +250,24 @@ describe("actions-utils", () => {
     }
   });
 
+  test("buildPlanRequest omits an undefined autoPr and keeps explicit values", () => {
+    const input = { prompt: "Add search", repo: "/work/app", base: "", thinking: "" } as const;
+
+    expect(buildPlanRequest({ ...input, autoPr: undefined })).toStrictEqual({
+      prompt: "Add search",
+      repo: "/work/app",
+    });
+    for (const autoPr of [true, false]) {
+      // The opposite autoApprove catches one flag being mapped onto the other.
+      expect(buildPlanRequest({ ...input, autoApprove: !autoPr, autoPr })).toStrictEqual({
+        prompt: "Add search",
+        repo: "/work/app",
+        autoApprove: !autoPr,
+        autoPr,
+      });
+    }
+  });
+
   test("buildPlanRequest includes a trimmed discussionId and omits a blank one", () => {
     const input = { prompt: "Add search", repo: "/work/app", base: "", thinking: "" } as const;
 

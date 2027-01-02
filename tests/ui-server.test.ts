@@ -368,10 +368,10 @@ describe("GET /api/config", () => {
     return start({ runsDir, globalConfigPath });
   }
 
-  test("reports auto_approve false by default", async () => {
+  test("reports auto_approve and auto_pr false by default", async () => {
     expect(await getJson(startWithConfig(), "/api/config")).toEqual({
       status: 200,
-      body: { auto_approve: false },
+      body: { auto_approve: false, auto_pr: false },
     });
   });
 
@@ -381,7 +381,15 @@ describe("GET /api/config", () => {
     );
     expect(await getJson(handle, "/api/config")).toEqual({
       status: 200,
-      body: { auto_approve: true },
+      body: { auto_approve: true, auto_pr: false },
+    });
+  });
+
+  test("reports the global auto_pr setting without other config", async () => {
+    const handle = startWithConfig("engine:\n  auto_pr: true\n  worktree_root: /tmp/private\n");
+    expect(await getJson(handle, "/api/config")).toEqual({
+      status: 200,
+      body: { auto_approve: false, auto_pr: true },
     });
   });
 

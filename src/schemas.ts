@@ -11,6 +11,7 @@ export const EngineConfigSchema = z.object({
   worktree_root: z.string().min(1),
   runs_dir: z.string().min(1).optional(),
   auto_approve: z.boolean().default(false),
+  auto_pr: z.boolean().default(false),
   e2e_auto_heal: z.boolean().default(true),
 });
 
@@ -35,6 +36,7 @@ export type WorkspacesConfig = z.infer<typeof WorkspacesConfigSchema>;
 // and do not clobber lower-precedence config layers.
 export const PartialEngineConfigSchema = EngineConfigSchema.partial().extend({
   auto_approve: z.boolean().optional(),
+  auto_pr: z.boolean().optional(),
   e2e_auto_heal: z.boolean().optional(),
 });
 
@@ -358,6 +360,8 @@ export const StateFileSchema = z.object({
   planning_error: z.string().nullable().optional(),
   plan_log: z.string().nullable().optional(),
   discussion_id: z.string().min(1).optional(),
+  /** Explicit per-plan override of engine.auto_pr; unset plans inherit config */
+  auto_pr: z.boolean().optional(),
   e2e_gates: E2eGatesStateSchema.default(() => ({
     status: "pending" as const,
     results: [],

@@ -755,6 +755,21 @@ describe("plan", () => {
     expect(calls).toEqual([]);
     expect(readdirSync(runsRoot)).toEqual([]);
   });
+
+  test.each(['"true"', "null", "1"])(
+    "rejects autoPr %s with 400 without reserving a run",
+    async (autoPr) => {
+      const runsRoot = tempDir();
+      const calls: string[] = [];
+      const dispatcher = dispatch(runsRoot, forbiddenHandlers(calls));
+
+      const err = await apiError(dispatcher.plan(`{"prompt":"x","repo":".","autoPr":${autoPr}}`));
+      expect([err.status, err.code]).toEqual([400, "INVALID_BODY"]);
+      expect(err.message).toContain("autoPr");
+      expect(calls).toEqual([]);
+      expect(readdirSync(runsRoot)).toEqual([]);
+    },
+  );
 });
 
 describe("plan auto-approve", () => {
@@ -762,6 +777,7 @@ describe("plan auto-approve", () => {
     globalAutoApprove?: boolean;
     repoAutoApprove?: boolean;
     autoApprove?: boolean;
+    autoPr?: boolean;
     /** Status the fake planner leaves the run in. */
     plannedStatus?: "awaiting_approval" | "aborted";
     plan?: () => Promise<never>;
@@ -783,6 +799,7 @@ describe("plan auto-approve", () => {
         `engine:\n  auto_approve: ${setup.repoAutoApprove}\n`,
       );
     }
+    const plans: RunPlannerOptions[] = [];
     const approvals: Parameters<UiActionHandlers["approve"]>[0][] = [];
     const dispatcher = createUiActionDispatcher({
       runsRoot,
@@ -791,8 +808,9 @@ describe("plan auto-approve", () => {
       actions: {
         plan:
           setup.plan ??
-          (async ({ runDir }) => {
-            const statePath = join(runDir, "state.json");
+          (async (options) => {
+            plans.push(options);
+            const statePath = join(options.runDir, "state.json");
             writeStateAtomic(statePath, {
               ...readStateFile(statePath),
               status: setup.plannedStatus ?? "awaiting_approval",
@@ -807,12 +825,17 @@ describe("plan auto-approve", () => {
       },
     });
     const response = await dispatcher.plan(
-      JSON.stringify({ prompt: "Add dark mode", repo, autoApprove: setup.autoApprove }),
+      JSON.stringify({
+        prompt: "Add dark mode",
+        repo,
+        autoApprove: setup.autoApprove,
+        autoPr: setup.autoPr,
+      }),
     );
     await Bun.sleep(0);
     const runId = response.body.run_id as string;
     const statePath = join(runsRoot, runId, "state.json");
-    return { dispatcher, approvals, runId, runsRoot, globalConfigPath, statePath };
+    return { dispatcher, plans, approvals, runId, runsRoot, globalConfigPath, statePath };
   }
 
   test("approves after planning and holds the run lock until approve finishes", async () => {
@@ -861,6 +884,25 @@ describe("plan auto-approve", () => {
 
     expect(approvals).toEqual([]);
     expect(dispatcher.locks.activeRuns.size).toBe(0);
+  });
+
+  test.each([true, false])(
+    "persists autoPr %p and forwards it to the planner and approve",
+    async (autoPr) => {
+      const { plans, approvals, statePath } = await planRun({ autoApprove: true, autoPr });
+
+      expect(readStateFile(statePath).auto_pr).toBe(autoPr);
+      expect(plans[0]!.cliOverrides?.autoPr).toBe(autoPr);
+      expect(approvals[0]!.cliOverrides?.autoPr).toBe(autoPr);
+    },
+  );
+
+  test("leaves auto_pr and the override unset when autoPr is omitted", async () => {
+    const { plans, approvals, statePath } = await planRun({ autoApprove: true });
+
+    expect(readStateFile(statePath)).not.toHaveProperty("auto_pr");
+    expect(plans[0]!.cliOverrides).not.toHaveProperty("autoPr");
+    expect(approvals[0]!.cliOverrides).not.toHaveProperty("autoPr");
   });
 
   test("records an approve failure and releases the lock", async () => {

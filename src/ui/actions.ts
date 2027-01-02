@@ -89,6 +89,7 @@ export const PlanBodySchema = z
     base: z.string().trim().min(1).optional(),
     thinking: ThinkingLevelSchema.optional(),
     autoApprove: z.boolean().optional(),
+    autoPr: z.boolean().optional(),
     discussionId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -590,6 +591,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
           planLogPath,
           pid: process.pid,
           discussionId,
+          autoPr: body.autoPr,
         }),
       );
       if (discussionId !== undefined) {
@@ -599,6 +601,7 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
 
       const cliOverrides: CliConfigOverrides = { thinking: body.thinking };
       if (body.autoApprove !== undefined) cliOverrides.autoApprove = body.autoApprove;
+      if (body.autoPr !== undefined) cliOverrides.autoPr = body.autoPr;
       const planThenApprove = async () => {
         const paths = configPaths();
         try {

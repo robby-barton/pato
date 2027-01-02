@@ -4,7 +4,7 @@ import { type ComponentProps, createElement, isValidElement, type ReactNode } fr
 import { renderToStaticMarkup } from "react-dom/server";
 import type { DiscoveredRepo } from "../lib/types.ts";
 import type { DiscussionSynthesisState } from "../lib/use-discussion-synthesis.ts";
-import { NewPlanDialog, NewPlanForm } from "./NewPlanDialog.tsx";
+import { AutoApproveField, AutoPrField, NewPlanDialog, NewPlanForm } from "./NewPlanDialog.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
 import { Button } from "./ui/button.tsx";
 import { Dialog, DialogTrigger } from "./ui/dialog.tsx";
@@ -207,14 +207,14 @@ describe("NewPlanDialog", () => {
   });
 
   /** Serves the dialog's requests, and collects the bodies of the plan requests. */
-  function serveApi() {
+  function serveApi(config = { auto_approve: false, auto_pr: false }) {
     const planned: unknown[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const path = String(input);
       if (path === "/api/repos") {
         return Response.json({ repos: [repo("api", "/work/fetched", "~/fetched", true)] });
       }
-      if (path === "/api/config") return Response.json({ auto_approve: false });
+      if (path === "/api/config") return Response.json(config);
       planned.push(JSON.parse(String(init?.body)));
       return Response.json({ ok: true, run_id: "run-1" });
     }) as typeof fetch;
@@ -446,5 +446,79 @@ describe("NewPlanDialog", () => {
     (dialog.onOpenChange as (open: boolean) => void)(false);
 
     expect(onOpenChange.mock.calls).toEqual([[false]]);
+  });
+
+  const checkbox = (tree: ReactNode, field: unknown = AutoPrField) => {
+    const props = findElement(tree, field)!;
+    return { checked: props.checked, enabledGlobally: props.enabledGlobally };
+  };
+  const toggle = (tree: ReactNode, checked: boolean) =>
+    (findElement(tree, AutoPrField)!.onChange as (checked: boolean) => void)(checked);
+  const handoff = {
+    recentRepos: ["/work/recent"],
+    onCreated: () => {},
+    initialPrompt: "Add search",
+    initialRepo: "/work/app",
+  };
+  const request = { prompt: "Add search", repo: "/work/app" };
+
+  test.each([true, false])(
+    "pre-fills Auto-create PRs from auto_pr %p and omits an untouched autoPr",
+    async (autoPr) => {
+      // The opposite auto_approve catches one setting being mapped onto the other.
+      const planned = serveApi({ auto_approve: !autoPr, auto_pr: autoPr });
+      const render = mountDialog();
+      const props = { ...handoff, open: true };
+      render(props);
+      await settle();
+      const tree = render(props);
+
+      expect(checkbox(tree)).toEqual({ checked: autoPr, enabledGlobally: autoPr });
+      expect(checkbox(tree, AutoApproveField)).toEqual({
+        checked: !autoPr,
+        enabledGlobally: !autoPr,
+      });
+
+      await submit(tree);
+      expect(planned).toStrictEqual([request]);
+    },
+  );
+
+  test.each([true, false])(
+    "submits a toggled autoPr over auto_pr %p, then resets the override",
+    async (global) => {
+      const planned = serveApi({ auto_approve: false, auto_pr: global });
+      const render = mountDialog();
+      const props = { ...handoff, open: true };
+      render(props);
+      await settle();
+
+      toggle(render(props), !global);
+      const toggled = render(props);
+      expect(checkbox(toggled)).toEqual({ checked: !global, enabledGlobally: global });
+      await submit(toggled);
+
+      expect(planned).toStrictEqual([{ ...request, autoPr: !global }]);
+      expect(checkbox(render(props)).checked).toBe(global);
+    },
+  );
+
+  test("resets an unsubmitted Auto-create PRs override on reopen", async () => {
+    const planned = serveApi({ auto_approve: false, auto_pr: true });
+    const render = mountDialog();
+    const props = { ...handoff, open: true };
+    render(props);
+    await settle();
+    toggle(render(props), false);
+    expect(checkbox(render(props)).checked).toBe(false);
+
+    render({ ...props, open: false });
+    render(props);
+    await settle();
+    const reopened = render(props);
+
+    expect(checkbox(reopened)).toEqual({ checked: true, enabledGlobally: true });
+    await submit(reopened);
+    expect(planned).toStrictEqual([request]);
   });
 });

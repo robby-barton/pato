@@ -25,6 +25,8 @@ export interface CliConfigOverrides {
   thinking?: ThinkingLevel;
   /** Approve the plan without waiting for manual approval */
   autoApprove?: boolean;
+  /** Create pull requests automatically for repos with a valid remote */
+  autoPr?: boolean;
   /** Attempt to heal failing E2E gates with agents */
   e2eAutoHeal?: boolean;
 }
@@ -50,6 +52,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   max_concurrent_gates: 4,
   worktree_root: "/tmp/pato-worktrees",
   auto_approve: false,
+  auto_pr: false,
   e2e_auto_heal: true,
 };
 
@@ -229,6 +232,32 @@ export function resolveGlobalAutoApprove(options: { globalConfigPath?: string } 
   try {
     const result = AutoApproveConfigSchema.safeParse(readYamlFile(globalConfigPath));
     return result.success && result.data.engine?.auto_approve === true;
+  } catch {
+    return false;
+  }
+}
+
+// Like RunsDirConfigSchema: validate only the auto_pr setting.
+const AutoPrConfigSchema = z
+  .object({
+    engine: z
+      .object({
+        auto_pr: z.boolean().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+/**
+ * Returns engine.auto_pr from the global config YAML, or false when the file
+ * is missing, unreadable, or the setting is invalid.
+ */
+export function resolveGlobalAutoPr(options: { globalConfigPath?: string } = {}): boolean {
+  const globalConfigPath = options.globalConfigPath ?? getDefaultGlobalConfigPath();
+  try {
+    const result = AutoPrConfigSchema.safeParse(readYamlFile(globalConfigPath));
+    return result.success && result.data.engine?.auto_pr === true;
   } catch {
     return false;
   }
@@ -595,13 +624,16 @@ export interface ResolveAutoApproveOptions {
   cliOverrides?: CliConfigOverrides;
 }
 
-/**
- * Resolves engine.auto_approve without loading the full config, with precedence:
- * built-in -> global -> repo-local (single-repo only) -> CLI override.
- */
-export function resolveAutoApprove(options: ResolveAutoApproveOptions): boolean {
-  if (options.cliOverrides?.autoApprove !== undefined) {
-    return options.cliOverrides.autoApprove;
+export type ResolveAutoPrOptions = ResolveAutoApproveOptions;
+
+// Layers one boolean engine setting: built-in -> global -> repo-local (single-repo only) -> CLI.
+function resolveEngineFlag(
+  key: "auto_approve" | "auto_pr",
+  cliValue: boolean | undefined,
+  options: ResolveAutoApproveOptions,
+): boolean {
+  if (cliValue !== undefined) {
+    return cliValue;
   }
 
   const globalInput = loadGlobalConfigFile(
@@ -615,11 +647,23 @@ export function resolveAutoApprove(options: ResolveAutoApproveOptions): boolean 
         )
       : {};
 
-  return (
-    repoInput.engine?.auto_approve ??
-    globalInput.engine?.auto_approve ??
-    DEFAULT_ENGINE_CONFIG.auto_approve
-  );
+  return repoInput.engine?.[key] ?? globalInput.engine?.[key] ?? DEFAULT_ENGINE_CONFIG[key];
+}
+
+/**
+ * Resolves engine.auto_approve without loading the full config, with precedence:
+ * built-in -> global -> repo-local (single-repo only) -> CLI override.
+ */
+export function resolveAutoApprove(options: ResolveAutoApproveOptions): boolean {
+  return resolveEngineFlag("auto_approve", options.cliOverrides?.autoApprove, options);
+}
+
+/**
+ * Resolves engine.auto_pr without loading the full config, with the same
+ * precedence as resolveAutoApprove.
+ */
+export function resolveAutoPr(options: ResolveAutoPrOptions): boolean {
+  return resolveEngineFlag("auto_pr", options.cliOverrides?.autoPr, options);
 }
 
 export interface ResolveRepoConfigOptions {
@@ -653,6 +697,9 @@ function applyCliEngineOverrides(
   }
   if (cliOverrides.autoApprove !== undefined) {
     next.auto_approve = cliOverrides.autoApprove;
+  }
+  if (cliOverrides.autoPr !== undefined) {
+    next.auto_pr = cliOverrides.autoPr;
   }
   if (cliOverrides.e2eAutoHeal !== undefined) {
     next.e2e_auto_heal = cliOverrides.e2eAutoHeal;

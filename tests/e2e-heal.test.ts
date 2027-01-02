@@ -110,6 +110,7 @@ function makeConfig(base: string, scenario: Scenario): PatoConfig {
       max_concurrent_gates: 1,
       worktree_root: join(base, "worktrees"),
       auto_approve: false,
+      auto_pr: false,
       e2e_auto_heal: true,
     },
     defaults: { harness: "mock", max_turns: 5, idle_timeout_sec: 30, context_files: [] },

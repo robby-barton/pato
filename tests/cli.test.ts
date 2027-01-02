@@ -3016,6 +3016,61 @@ describe("computeShortIdForRun", () => {
   });
 });
 
+describe("auto-PR flags", () => {
+  test("parseCliArgs maps --auto-pr and --no-auto-pr and rejects both together", () => {
+    expect(parseCliArgs(["plan", "x", "--auto-pr"]).cliOverrides.autoPr).toBe(true);
+    expect(parseCliArgs(["plan", "x", "--no-auto-pr"]).cliOverrides.autoPr).toBe(false);
+    expect(parseCliArgs(["plan", "x"]).cliOverrides.autoPr).toBeUndefined();
+    expect(() => parseCliArgs(["plan", "x", "--auto-pr", "--no-auto-pr"])).toThrow(
+      "--auto-pr and --no-auto-pr are mutually exclusive",
+    );
+  });
+
+  test.each([
+    { args: ["--auto-pr"], configured: false, expected: true },
+    { args: ["--no-auto-pr"], configured: true, expected: false },
+    { args: [], configured: true, expected: undefined },
+  ])(
+    "plan --foreground $args records auto_pr=$expected and replan preserves it",
+    async ({ args, configured, expected }) => {
+      const repoRoot = await createTempGitRepo();
+      writeFileSync(
+        process.env.PATO_GLOBAL_CONFIG!,
+        JSON.stringify({ engine: { auto_pr: configured } }),
+        "utf-8",
+      );
+      const adapters = createMockPlannerAdapter(() => ({
+        rawOutput: JSON.stringify({
+          run_id: "ignored",
+          base_branch: "main",
+          feature_branch: "feat/ignored",
+          tasks: [],
+        }),
+        exitCode: 0,
+        timedOut: false,
+      }));
+      const run = async (argv: string[]) => {
+        const io = createIoCapture();
+        const code = await runCli(argv, {
+          cwd: repoRoot,
+          adapters,
+          stdout: io.stdout,
+          stderr: io.stderr,
+        });
+        expect(code).toBe(0);
+        return io.getOut();
+      };
+
+      const runId = extractPlanRunId(await run(["plan", "PR choice", "--foreground", ...args]));
+      const statePath = join(runsDir, runId, "state.json");
+      expect(readStateFile(statePath).auto_pr).toBe(expected);
+
+      await run(["replan", runId, "Keep it simple"]);
+      expect(readStateFile(statePath).auto_pr).toBe(expected);
+    },
+  );
+});
+
 describe("E2E auto-heal flags", () => {
   /** Seeds a run approvable, resumable, or retryable depending on `state`. */
   async function seedRun(state: Partial<StateFileInput>) {
@@ -3112,6 +3167,34 @@ describe("E2E auto-heal flags", () => {
       extra: ["--auto-approve"],
       state: {},
       expected: ["--auto-approve", "--no-e2e-auto-heal"],
+    },
+    {
+      command: "approve",
+      flag: "--auto-pr",
+      extra: [],
+      state: {},
+      expected: ["--auto-pr"],
+    },
+    {
+      command: "resume",
+      flag: "--no-auto-pr",
+      extra: [],
+      state: { status: "partial_failure" },
+      expected: ["--no-auto-pr"],
+    },
+    {
+      command: "plan",
+      flag: "--auto-pr",
+      extra: [],
+      state: {},
+      expected: ["--auto-pr"],
+    },
+    {
+      command: "plan",
+      flag: "--no-auto-pr",
+      extra: [],
+      state: {},
+      expected: ["--no-auto-pr"],
     },
   ];
 

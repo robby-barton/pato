@@ -7,7 +7,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveConfigPath } from "../cli.ts";
-import { resolveGlobalAutoApprove } from "../config.ts";
+import { resolveGlobalAutoApprove, resolveGlobalAutoPr } from "../config.ts";
 import {
   createDiscussionRunner,
   type SpawnPi as DiscussionPiSpawner,
@@ -330,8 +330,10 @@ async function handleApiGet(
     return openEvents(query("runId"), query("discussionId"));
   }
   if (resource === "config" && id === undefined) {
-    const autoApprove = resolveGlobalAutoApprove({ globalConfigPath: configPath() });
-    return Response.json({ auto_approve: autoApprove });
+    const globalConfigPath = configPath();
+    const autoApprove = resolveGlobalAutoApprove({ globalConfigPath });
+    const autoPr = resolveGlobalAutoPr({ globalConfigPath });
+    return Response.json({ auto_approve: autoApprove, auto_pr: autoPr });
   }
   if (resource === "repos" && id === undefined) {
     const repos = discoverRepos

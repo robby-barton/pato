@@ -10,6 +10,7 @@ import {
   E2eGateResultSchema,
   E2eGatesStateSchema,
   E2eHealingStateSchema,
+  EngineConfigSchema,
   GlobalConfigInputSchema,
   PartialBaseRoleConfigSchema,
   type RepoE2eGatesState,
@@ -620,6 +621,37 @@ describe("engine.auto_approve schemas", () => {
   });
 });
 
+describe("engine.auto_pr schemas", () => {
+  test.each([
+    ["GlobalConfigInputSchema", GlobalConfigInputSchema],
+    ["RepoGatesConfigSchema", RepoGatesConfigSchema],
+  ])("%s accepts booleans, leaves omission undefined, and rejects non-booleans", (_, schema) => {
+    expect(schema.parse({ engine: { auto_pr: true } }).engine?.auto_pr).toBe(true);
+    expect(schema.parse({ engine: { auto_pr: false } }).engine?.auto_pr).toBe(false);
+    expect(schema.parse({ engine: {} }).engine?.auto_pr).toBeUndefined();
+    expect(schema.safeParse({ engine: { auto_pr: "true" } }).success).toBe(false);
+    expect(schema.safeParse({ engine: { auto_pr: 1 } }).success).toBe(false);
+  });
+
+  test("EngineConfigSchema and ResolvedConfigSchema default an omitted auto_pr to false", () => {
+    const engine = {
+      max_concurrent_agents: 2,
+      max_concurrent_gates: 1,
+      worktree_root: "/tmp/worktrees",
+    };
+    expect(EngineConfigSchema.parse(engine).auto_pr).toBe(false);
+    expect(ResolvedConfigSchema.shape.engine.parse(engine).auto_pr).toBe(false);
+    expect(EngineConfigSchema.safeParse({ ...engine, auto_pr: "yes" }).success).toBe(false);
+  });
+
+  test("StateFileSchema accepts an optional boolean auto_pr", () => {
+    expect(StateFileSchema.parse({ ...baseState, auto_pr: true }).auto_pr).toBe(true);
+    expect(StateFileSchema.parse({ ...baseState, auto_pr: false }).auto_pr).toBe(false);
+    expect("auto_pr" in StateFileSchema.parse(baseState)).toBe(false);
+    expect(StateFileSchema.safeParse({ ...baseState, auto_pr: "true" }).success).toBe(false);
+  });
+});
+
 describe("engine.e2e_auto_heal schemas", () => {
   test.each([
     ["GlobalConfigInputSchema", GlobalConfigInputSchema],
@@ -721,7 +753,7 @@ describe("E2E healing and verification state", () => {
   });
 });
 
-describe("discussion_id on run state", () => {
+describe("per-plan state preserved by the planner", () => {
   const repos = {
     default: { path: "/tmp/repo", base_branch: "main", feature_branch: "feat/run-1" },
   };
@@ -745,45 +777,63 @@ describe("discussion_id on run state", () => {
     expect("discussion_id" in createInitialPlanningState(options)).toBe(false);
   });
 
-  test.each([
-    ["awaiting_approval", 0],
-    ["planning_failed", 1],
-  ] as const)("runPlanner preserves discussion_id on %s", async (status, exitCode) => {
-    const dir = mkdtempSync(join(tmpdir(), "pato-discussion-id-"));
-    try {
-      const statePath = join(dir, "state.json");
-      const runRepos = { default: { ...repos.default, path: dir } };
-      writeStateAtomic(
-        statePath,
-        createInitialPlanningState({ runId: "run-1", repos: runRepos, discussionId: "disc-1" }),
-      );
-      const rawOutput = JSON.stringify({
-        run_id: "run-1",
-        base_branch: "main",
-        feature_branch: "feat/run-1",
-        tasks: [{ id: "t1", title: "Task 1", instructions: "Do the thing" }],
-      });
-      const planning = runPlanner({
-        runDir: dir,
-        runId: "run-1",
-        spec: "Do the thing",
-        repos: runRepos,
-        isSingleRepo: true,
-        globalConfigPath: join(dir, "config.yaml"),
-        gatesConfigPath: join(dir, "gates.yaml"),
-        adapters: new AdapterRegistry([
-          { name: "pi", run: async () => ({ exitCode, rawOutput, timedOut: false }) },
-        ]),
-      });
-
-      if (exitCode === 0) await planning;
-      else await expect(planning).rejects.toThrow("Planner failed");
-
-      const state = readStateFile(statePath);
-      expect(state.status).toBe(status);
-      expect(state.discussion_id).toBe("disc-1");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  test("createInitialPlanningState sets auto_pr only when provided", () => {
+    const options = { runId: "run-1", repos };
+    expect(createInitialPlanningState({ ...options, autoPr: true }).auto_pr).toBe(true);
+    expect(createInitialPlanningState({ ...options, auto_pr: false }).auto_pr).toBe(false);
+    expect("auto_pr" in createInitialPlanningState(options)).toBe(false);
   });
+
+  test.each([
+    ["awaiting_approval", 0, true],
+    ["awaiting_approval", 0, false],
+    ["awaiting_approval", 0, undefined],
+    ["planning_failed", 1, true],
+  ] as const)(
+    "runPlanner preserves per-plan fields on %s (exit %i, auto_pr %p)",
+    async (status, exitCode, autoPr) => {
+      const dir = mkdtempSync(join(tmpdir(), "pato-discussion-id-"));
+      try {
+        const statePath = join(dir, "state.json");
+        const runRepos = { default: { ...repos.default, path: dir } };
+        writeStateAtomic(
+          statePath,
+          createInitialPlanningState({
+            runId: "run-1",
+            repos: runRepos,
+            discussionId: "disc-1",
+            autoPr,
+          }),
+        );
+        const rawOutput = JSON.stringify({
+          run_id: "run-1",
+          base_branch: "main",
+          feature_branch: "feat/run-1",
+          tasks: [{ id: "t1", title: "Task 1", instructions: "Do the thing" }],
+        });
+        const planning = runPlanner({
+          runDir: dir,
+          runId: "run-1",
+          spec: "Do the thing",
+          repos: runRepos,
+          isSingleRepo: true,
+          globalConfigPath: join(dir, "config.yaml"),
+          gatesConfigPath: join(dir, "gates.yaml"),
+          adapters: new AdapterRegistry([
+            { name: "pi", run: async () => ({ exitCode, rawOutput, timedOut: false }) },
+          ]),
+        });
+
+        if (exitCode === 0) await planning;
+        else await expect(planning).rejects.toThrow("Planner failed");
+
+        const state = readStateFile(statePath);
+        expect(state.status).toBe(status);
+        expect(state.discussion_id).toBe("disc-1");
+        expect(state.auto_pr).toBe(autoPr);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
