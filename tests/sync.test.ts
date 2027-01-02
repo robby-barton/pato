@@ -101,6 +101,26 @@ async function initRepo(setup: RepoSetup = {}): Promise<string> {
   return repo;
 }
 
+/** Adds a bare `origin` seeded with `refspec`; returns a publisher of commits to its `main`. */
+async function addRemote(repo: string, refspec = "main:main") {
+  const bare = makeTempDir("pato-sync-remote-");
+  await git(bare, "init", "--bare", "-b", "main");
+  await git(repo, "remote", "add", "origin", bare);
+  await git(repo, "push", "origin", refspec);
+
+  return async (file: string): Promise<string> => {
+    const clone = makeTempDir("pato-sync-publisher-");
+    await git(clone, "clone", bare, ".");
+    await git(clone, "config", "user.name", "Pato Publisher");
+    await git(clone, "config", "user.email", "publisher@example.com");
+    await git(clone, "config", "commit.gpgsign", "false");
+    writeRepoFile(clone, file, `${file}\n`);
+    await commitAll(clone, `add ${file}`);
+    await git(clone, "push", "origin", "main");
+    return git(clone, "rev-parse", "HEAD");
+  };
+}
+
 function gatesYaml(commands: string[], extra = ""): string {
   return `gates:\n  "**/*":\n${commands.map((cmd) => `    - ${JSON.stringify(cmd)}\n`).join("")}${extra}`;
 }
@@ -709,4 +729,137 @@ describe("syncRun multi-repo rollback", () => {
     expect(result.repos.map((r) => r.status)).toEqual(["failed", "synced"]);
     expect(await isBranchUpToDate(web, "main", "feature")).toBe(true);
   });
+});
+
+describe("syncRun base branch remote updates", () => {
+  for (const strategy of STRATEGIES) {
+    for (const checkedOut of [true, false]) {
+      const where = checkedOut ? "checked-out" : "not checked-out";
+      test(`${strategy} fast-forwards a ${where} base branch before syncing`, async () => {
+        // Locally up to date, so only the remote commit gives the sync anything to do.
+        const repo = await initRepo({ upToDate: true });
+        const publish = await addRemote(repo);
+        const remoteSha = await publish("remote.txt");
+        if (!checkedOut) {
+          await git(repo, "checkout", "-b", "other");
+        }
+        const previous = await sha(repo);
+
+        const result = await syncRun(options([target(repo)], { strategy }));
+
+        expect(result.ok).toBe(true);
+        expect(result.repos[0]).toMatchObject({ status: "synced", previousSha: previous });
+        expect(await sha(repo, "main")).toBe(remoteSha);
+        expect(result.repos[0]?.newSha).toBe(await sha(repo));
+        expect(await isBranchUpToDate(repo, "main", "feature")).toBe(true);
+        expect(await git(repo, "show", "feature:remote.txt")).toBe("remote.txt");
+        expect(existsSync(join(repo, "remote.txt"))).toBe(checkedOut);
+        expect(await git(repo, "status", "--porcelain")).toBe("");
+      });
+    }
+  }
+
+  const localBase: Array<[string, (repo: string) => Promise<void>]> = [
+    ["there is no remote", async () => {}],
+    [
+      "the remote lacks the base branch",
+      async (repo) => {
+        await addRemote(repo, "feature:feature");
+      },
+    ],
+    [
+      "the local base branch is ahead",
+      async (repo) => {
+        await addRemote(repo, "main~1:refs/heads/main");
+      },
+    ],
+    [
+      "the remotes are ambiguous",
+      async (repo) => {
+        const publish = await addRemote(repo);
+        await publish("ignored.txt");
+        await git(repo, "remote", "rename", "origin", "first");
+        await git(repo, "remote", "add", "second", await git(repo, "remote", "get-url", "first"));
+      },
+    ],
+  ];
+  for (const [when, setupRemote] of localBase) {
+    test(`syncs against the local base branch when ${when}`, async () => {
+      const repo = await initRepo();
+      await setupRemote(repo);
+      const base = await sha(repo, "main");
+
+      const result = await syncRun(options([target(repo)]));
+
+      expect(result.ok).toBe(true);
+      expect(result.repos[0]?.status).toBe("synced");
+      expect(await sha(repo, "main")).toBe(base);
+      expect(await isBranchUpToDate(repo, "main", "feature")).toBe(true);
+      await expectPristine(repo);
+    });
+  }
+
+  const remoteFailures: Array<[string, (repo: string) => Promise<void>, string]> = [
+    [
+      "the base branch has diverged",
+      async (repo) => {
+        // The remote starts behind the local "main change" and gains its own commit.
+        const publish = await addRemote(repo, "main~1:refs/heads/main");
+        await publish("remote.txt");
+      },
+      'has diverged from "origin/main"',
+    ],
+    [
+      "the remote is unreachable",
+      async (repo) => {
+        await git(repo, "remote", "add", "origin", join(makeTempDir("pato-sync-gone-"), "no.git"));
+      },
+      'Failed to query remote "origin"',
+    ],
+  ];
+  for (const [when, setupRemote, error] of remoteFailures) {
+    test(`fails without touching the feature branch when ${when}`, async () => {
+      // Would invoke the resolver if the sync went ahead.
+      const repo = await initRepo({ conflict: true });
+      await setupRemote(repo);
+      const previous = await sha(repo);
+      const base = await sha(repo, "main");
+      const calls: AgentRunOptions[] = [];
+      const opts = options([target(repo)], { adapters: stubAdapters(resolveShared, calls) });
+
+      const result = await syncRun(opts);
+
+      expect(result.ok).toBe(false);
+      expect(result.repos[0]).toMatchObject({
+        status: "failed",
+        previousSha: previous,
+        newSha: null,
+      });
+      expect(result.repos[0]?.error).toContain(error);
+      expect(calls).toHaveLength(0);
+      expect(await sha(repo)).toBe(previous);
+      expect(await sha(repo, "main")).toBe(base);
+      expect(readdirSync(opts.baseConfig.engine.worktree_root)).toEqual([]);
+      await expectPristine(repo);
+    });
+  }
+
+  const disabled: Array<[string, Partial<SyncRunOptions>]> = [
+    ["dryRun: true", { dryRun: true }],
+    ["syncRemote: false", { syncRemote: false }],
+  ];
+  for (const [name, overrides] of disabled) {
+    test(`${name} neither fetches nor moves the base branch`, async () => {
+      const repo = await initRepo({ upToDate: true });
+      const publish = await addRemote(repo);
+      await publish("remote.txt");
+      const before = await git(repo, "show-ref");
+
+      const result = await syncRun(options([target(repo)], overrides));
+
+      expect(result.repos[0]?.status).toBe("up_to_date");
+      expect(await git(repo, "show-ref")).toBe(before);
+      await expectPristine(repo);
+    });
+  }
 });
