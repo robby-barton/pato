@@ -36,6 +36,7 @@ import type {
   SendDiscussionMessageResponse,
   SyncRunRequest,
   SyncRunResponse,
+  SynthesisPhase,
   SynthesisTarget,
   SynthesizeDiscussionResponse,
   TaskLogsResponse,
@@ -58,6 +59,12 @@ export class ApiError extends Error {
 export interface TaskLogsFilter {
   role?: FilterableLogRole;
   attempt?: number;
+}
+
+export interface StreamSynthesizeOptions {
+  signal?: AbortSignal;
+  onStatus?: (phase: SynthesisPhase) => void;
+  onDelta?: (delta: string) => void;
 }
 
 export interface DiscussionsFilter {
@@ -324,4 +331,55 @@ export function synthesizeDiscussion(
   signal?: AbortSignal,
 ): Promise<SynthesizeDiscussionResponse> {
   return postJson(`${discussionPath(id)}/synthesize`, { target }, signal);
+}
+
+function parseSseFrame(frame: string): { event: string; data: string } {
+  let event = "";
+  const data: string[] = [];
+  for (const line of frame.split(/\r?\n/)) {
+    if (line.startsWith("event:")) event = line.slice("event:".length).trim();
+    else if (line.startsWith("data:")) data.push(line.slice("data:".length).trimStart());
+  }
+  return { event, data: data.join("\n") };
+}
+
+/** `EventSource` cannot `POST`, so the server-sent events are read off the response body. */
+export async function streamSynthesizeDiscussion(
+  id: string,
+  target: SynthesisTarget,
+  options: StreamSynthesizeOptions = {},
+): Promise<SynthesizeDiscussionResponse> {
+  const res = await fetch(`${discussionPath(id)}/synthesize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ target }),
+    signal: options.signal,
+  });
+  if (!res.ok || res.headers.get("content-type")?.includes("application/json")) {
+    return readJson(res);
+  }
+  const reader = res.body?.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        const { event, data } = parseSseFrame(frame);
+        if (event === "status") options.onStatus?.(JSON.parse(data).phase);
+        else if (event === "delta") options.onDelta?.(JSON.parse(data).delta);
+        else if (event === "done") return JSON.parse(data) as SynthesizeDiscussionResponse;
+        else if (event === "error") {
+          throw new ApiError(500, extractApiErrorMessage(500, JSON.parse(data)));
+        }
+      }
+    }
+    throw new ApiError(500, "Synthesis stream ended before completing");
+  } finally {
+    reader?.releaseLock();
+  }
 }
