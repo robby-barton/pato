@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import * as React from "react";
 import {
   type ComponentProps,
   createElement,
@@ -16,6 +17,7 @@ import {
   DiscussionTranscript,
   isNearBottom,
   isSendKey,
+  jumpToLatest,
   MessageBubble,
   ToolCallsBadge,
   watchDiscussion,
@@ -81,9 +83,104 @@ function threadTree(props: ComponentProps<typeof DiscussionThread>): ReactElemen
   return tree!;
 }
 
+/**
+ * Runs the thread's hooks without a DOM, keeping state and refs between renders, which the static
+ * renderer cannot do. Each render returns the element tree and then runs the due effects.
+ */
+function mountThread(props: ComponentProps<typeof DiscussionThread>) {
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  type Effect = { deps?: unknown[]; cleanup?: unknown };
+  const slots: unknown[] = [];
+  const mounted: Effect[] = [];
+  let index = 0;
+  let effects: Array<() => void> = [];
+  const slot = <T>(initial: () => T): [number, T] => {
+    const at = index++;
+    if (!(at in slots)) slots[at] = initial();
+    return [at, slots[at] as T];
+  };
+  const recordEffect = (effect: () => unknown, deps: unknown[]) => {
+    const [, state] = slot<Effect>(() => {
+      const created: Effect = {};
+      mounted.push(created);
+      return created;
+    });
+    if (state.deps && deps.every((dep, i) => Object.is(dep, state.deps![i]))) return;
+    state.deps = deps;
+    effects.push(() => {
+      if (typeof state.cleanup === "function") state.cleanup();
+      state.cleanup = effect();
+    });
+  };
+  const dispatcher = {
+    useState(initial: unknown) {
+      const [at, value] = slot(() => initial);
+      const set = (next: unknown) => {
+        slots[at] = typeof next === "function" ? next(slots[at]) : next;
+      };
+      return [value, set];
+    },
+    useRef: (initial: unknown) => slot(() => ({ current: initial }))[1],
+    useEffect: recordEffect,
+    useLayoutEffect: recordEffect,
+  };
+  return {
+    render() {
+      const outer = internals.H;
+      internals.H = dispatcher;
+      index = 0;
+      const tree = DiscussionThread(props);
+      internals.H = outer;
+      for (const effect of effects) effect();
+      effects = [];
+      return tree;
+    },
+    unmount() {
+      for (const { cleanup } of mounted) if (typeof cleanup === "function") cleanup();
+    },
+  };
+}
+
 const realFetch = globalThis.fetch;
+const realRequestFrame = globalThis.requestAnimationFrame;
+const realCancelFrame = globalThis.cancelAnimationFrame;
 afterEach(() => {
   globalThis.fetch = realFetch;
+  globalThis.requestAnimationFrame = realRequestFrame;
+  globalThis.cancelAnimationFrame = realCancelFrame;
+});
+
+/** Animation frames that run only when `next` is called. */
+function stubFrames() {
+  const pending = new Map<number, FrameRequestCallback>();
+  let lastId = 0;
+  globalThis.requestAnimationFrame = (callback) => {
+    pending.set(++lastId, callback);
+    return lastId;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    pending.delete(id);
+  };
+  return {
+    pending,
+    next() {
+      const due = [...pending];
+      pending.clear();
+      for (const [, callback] of due) callback(0);
+    },
+  };
+}
+
+/** A scroller that has been scrolled up, away from the latest message. */
+const scrolledUp = () => ({
+  scrollHeight: 1000,
+  clientHeight: 300,
+  scrollTop: 120,
+  style: { overflowY: "scroll" },
 });
 
 function stubFetch(body: unknown): Array<[url: string, method: string, body: unknown]> {
@@ -302,5 +399,108 @@ describe("isNearBottom", () => {
     const at = (scrollTop: number) =>
       isNearBottom({ scrollHeight: 1000, clientHeight: 300, scrollTop });
     expect([at(700), at(636), at(635), at(0)]).toEqual([true, true, false, false]);
+  });
+});
+
+describe("jumpToLatest", () => {
+  test("keeps the scroller unscrollable for a painted frame, then restores and re-pins it", () => {
+    const frames = stubFrames();
+    const element = scrolledUp();
+    let settled = 0;
+    jumpToLatest(element, () => settled++);
+    expect([element.style.overflowY, element.scrollTop]).toEqual(["hidden", 1000]);
+
+    frames.next();
+    expect([element.style.overflowY, settled]).toEqual(["hidden", 0]);
+
+    element.scrollHeight = 1400;
+    element.scrollTop = 640;
+    frames.next();
+    expect([element.style.overflowY, element.scrollTop, settled]).toEqual(["scroll", 1400, 1]);
+    expect(frames.pending.size).toBe(0);
+  });
+
+  test.each([0, 1])("can be canceled after %i frames, more than once", (elapsed) => {
+    const frames = stubFrames();
+    const element = scrolledUp();
+    let settled = 0;
+    const cancel = jumpToLatest(element, () => settled++);
+    for (let frame = 0; frame < elapsed; frame++) frames.next();
+
+    cancel();
+    expect([element.style.overflowY, frames.pending.size]).toEqual(["scroll", 0]);
+    element.style.overflowY = "auto";
+    cancel();
+    expect([element.style.overflowY, settled]).toEqual(["auto", 0]);
+  });
+
+  test("settles at once without animation frames", () => {
+    globalThis.requestAnimationFrame = undefined as unknown as typeof requestAnimationFrame;
+    const element = scrolledUp();
+    let settled = 0;
+    const cancel = jumpToLatest(element, () => settled++);
+    expect([element.style.overflowY, element.scrollTop, settled]).toEqual(["scroll", 1000, 1]);
+    cancel();
+  });
+});
+
+describe("Jump to latest", () => {
+  /** A mounted thread that the user has scrolled up in. */
+  function scrolledThread() {
+    const thread = mountThread(chatProps());
+    const element = scrolledUp();
+    const scroller = () =>
+      findElements(thread.render(), "div").find((props) => props.onScroll !== undefined)!;
+    (scroller().ref as { current: unknown }).current = element;
+    const scrollTo = (scrollTop: number) => {
+      element.scrollTop = scrollTop;
+      (scroller().onScroll as (event: unknown) => void)({ currentTarget: element });
+    };
+    const jumpButton = () =>
+      findElements(thread.render(), Button).find((props) =>
+        renderToStaticMarkup(createElement("p", null, props.children)).includes("Jump to latest"),
+      );
+    const click = () => (jumpButton()!.onClick as () => void)();
+    scrollTo(120);
+    return { thread, element, scrollTo, jumpButton, click };
+  }
+
+  test("ignores stale scroll events until the momentum reset settles", () => {
+    const frames = stubFrames();
+    const { element, scrollTo, jumpButton, click } = scrolledThread();
+
+    click();
+    expect(jumpButton()).toBeUndefined();
+    expect([element.style.overflowY, element.scrollTop]).toEqual(["hidden", 1000]);
+
+    scrollTo(400);
+    expect(jumpButton()).toBeUndefined();
+    frames.next();
+    scrollTo(450);
+    expect(jumpButton()).toBeUndefined();
+    frames.next();
+    expect([element.style.overflowY, element.scrollTop]).toEqual(["scroll", 1000]);
+
+    scrollTo(500);
+    expect(jumpButton()).toBeDefined();
+  });
+
+  test("resumes unfollowing at once without animation frames", () => {
+    globalThis.requestAnimationFrame = undefined as unknown as typeof requestAnimationFrame;
+    const { scrollTo, jumpButton, click } = scrolledThread();
+
+    click();
+    expect(jumpButton()).toBeUndefined();
+    scrollTo(500);
+    expect(jumpButton()).toBeDefined();
+  });
+
+  test("cancels a pending jump on unmount", () => {
+    const frames = stubFrames();
+    const { thread, element, click } = scrolledThread();
+
+    click();
+    thread.unmount();
+    expect([element.style.overflowY, frames.pending.size]).toEqual(["scroll", 0]);
   });
 });

@@ -216,6 +216,47 @@ export function isNearBottom(
   return scrollHeight - scrollTop - clientHeight <= NEAR_BOTTOM_PX;
 }
 
+/**
+ * Scrolls to the end and stops any momentum still carrying the element upward: compositors only
+ * drop a fling after painting a frame in which the element cannot scroll. Returns a cancel.
+ */
+export function jumpToLatest(
+  element: Pick<HTMLElement, "scrollHeight" | "scrollTop"> & {
+    style: Pick<CSSStyleDeclaration, "overflowY">;
+  },
+  onSettled?: () => void,
+): () => void {
+  const pin = () => {
+    element.scrollTop = element.scrollHeight;
+  };
+  if (typeof requestAnimationFrame !== "function") {
+    pin();
+    onSettled?.();
+    return () => {};
+  }
+  const { overflowY } = element.style;
+  let pending = true;
+  const restore = () => {
+    pending = false;
+    element.style.overflowY = overflowY;
+  };
+  element.style.overflowY = "hidden";
+  pin();
+  // The first callback runs before the hidden frame is painted, the second one after.
+  let frame = requestAnimationFrame(() => {
+    frame = requestAnimationFrame(() => {
+      restore();
+      pin();
+      onSettled?.();
+    });
+  });
+  return () => {
+    if (!pending) return;
+    cancelAnimationFrame(frame);
+    restore();
+  };
+}
+
 /** Feeds SSE events to `onEvent`, re-fetching the discussion on (re)connect. Returns the cleanup. */
 export function watchDiscussion(
   id: string,
@@ -267,6 +308,8 @@ export function DiscussionThread({
   const [sending, setSending] = useState(false);
   const [following, setFollowing] = useState(true);
   const scroller = useRef<HTMLDivElement>(null);
+  const jumping = useRef(false);
+  const cancelJump = useRef<(() => void) | null>(null);
   const onChange = useRef(onDiscussionChange);
   onChange.current = onDiscussionChange;
 
@@ -298,6 +341,8 @@ export function DiscussionThread({
     if (following && element) element.scrollTop = element.scrollHeight;
   }, [following, state]);
 
+  useEffect(() => () => cancelJump.current?.(), []);
+
   const { discussion, streaming } = state;
   const running = discussion.status === "running";
   const error = failure?.message ?? discussion.lastError ?? streaming.error;
@@ -327,6 +372,21 @@ export function DiscussionThread({
     }
   };
 
+  const jump = () => {
+    cancelJump.current?.();
+    setFollowing(true);
+    const element = scroller.current;
+    if (!element) return;
+    // Scroll events queued before the jump must not stop following again.
+    jumping.current = true;
+    const cancel = jumpToLatest(element, () => {
+      jumping.current = false;
+      cancelJump.current = null;
+    });
+    // Without animation frames the jump has already settled.
+    if (jumping.current) cancelJump.current = cancel;
+  };
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col gap-2">
       {headerSlot}
@@ -334,7 +394,9 @@ export function DiscussionThread({
         <div
           ref={scroller}
           className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
-          onScroll={(event) => setFollowing(isNearBottom(event.currentTarget))}
+          onScroll={(event) => {
+            if (!jumping.current) setFollowing(isNearBottom(event.currentTarget));
+          }}
         >
           <DiscussionTranscript
             discussion={discussion}
@@ -347,7 +409,7 @@ export function DiscussionThread({
             variant="secondary"
             size="sm"
             className="absolute bottom-2 left-1/2 -translate-x-1/2 shadow-md"
-            onClick={() => setFollowing(true)}
+            onClick={jump}
           >
             <ArrowDown />
             Jump to latest
