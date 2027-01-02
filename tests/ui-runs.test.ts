@@ -339,6 +339,41 @@ describe("persisted PR metadata", () => {
   });
 });
 
+describe("persisted sync state", () => {
+  const sync = {
+    strategy: "merge" as const,
+    started_at: "2026-01-02T00:00:00.000Z",
+  };
+
+  test.each<[string, Partial<StateFileInput>]>([
+    ["absent", {}],
+    ["null", { sync: null }],
+  ])("omits sync_status when sync is %s", (_name, state) => {
+    const root = tempDir();
+    writeRun(root, "run-sync", { state });
+
+    expect(listUiRuns(root)[0]).not.toHaveProperty("sync_status");
+    expect(getUiRunSummary(root, "run-sync")).not.toHaveProperty("sync_status");
+  });
+
+  test.each(["running", "completed", "failed"] as const)("surfaces a %s sync", (status) => {
+    const root = tempDir();
+    writeRun(root, "run-sync", {
+      state: { status: "awaiting_approval", sync: { ...sync, status } },
+    });
+
+    expect(listUiRuns(root)[0]?.sync_status).toBe(status);
+    expect(getUiRunSummary(root, "run-sync").sync_status).toBe(status);
+    expect(getUiRunDetail(root, "run-sync").state.sync).toEqual({
+      ...sync,
+      status,
+      finished_at: null,
+      ok: null,
+      repos: [],
+    });
+  });
+});
+
 describe("getUiRunDiff", () => {
   test("diffs a legacy single-repo run from the merge base without touching the repo", async () => {
     const root = tempDir();

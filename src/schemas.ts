@@ -348,6 +348,43 @@ export const PrMetadataSchema = z.object({
   state: PrStateSchema,
 });
 
+export const SyncStatusSchema = z.enum(["running", "completed", "failed"]);
+
+export const SyncStrategySchema = z.enum(["rebase", "merge"]);
+
+export const SyncRepoStatusSchema = z.enum([
+  "up_to_date",
+  "synced",
+  "resolved",
+  "conflict",
+  "failed",
+]);
+
+export const SyncRepoStateSchema = z.object({
+  alias: z.string().min(1),
+  status: SyncRepoStatusSchema,
+  base_branch: z.string().min(1),
+  feature_branch: z.string().min(1),
+  previous_sha: z.string().nullable().default(null),
+  new_sha: z.string().nullable().default(null),
+  conflicted_files: z.array(z.string()).default([]),
+  resolved_files: z.array(z.string()).default([]),
+  error: z.string().optional(),
+});
+
+/** The latest `pato sync` of a run; earlier syncs are not kept. */
+export const SyncStateSchema = z.object({
+  status: SyncStatusSchema,
+  strategy: SyncStrategySchema,
+  started_at: z.string(),
+  finished_at: z.string().nullable().default(null),
+  ok: z.boolean().nullable().default(null),
+  repos: z.array(SyncRepoStateSchema).default([]),
+  sync_log: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+  pid: z.number().int().positive().nullable().optional(),
+});
+
 export const StateFileSchema = z.object({
   run_id: z.string().min(1),
   repo_root: OptionalAbsolutePathSchema,
@@ -375,6 +412,7 @@ export const StateFileSchema = z.object({
   pr_created_at: z.string().nullable().optional(),
   pr: PrMetadataSchema.nullable().optional(),
   prs: z.record(z.string().min(1), PrMetadataSchema).optional(),
+  sync: SyncStateSchema.nullable().optional(),
   tasks: z.record(z.string(), TaskStateSchema),
 });
 
@@ -394,6 +432,10 @@ export type PrState = z.infer<typeof PrStateSchema>;
 export type PrMetadata = z.infer<typeof PrMetadataSchema>;
 export type ReviewAttemptRecord = z.infer<typeof ReviewAttemptRecordSchema>;
 export type TaskState = z.infer<typeof TaskStateSchema>;
+export type SyncStatus = z.infer<typeof SyncStatusSchema>;
+export type SyncRepoStatus = z.infer<typeof SyncRepoStatusSchema>;
+export type SyncRepoState = z.infer<typeof SyncRepoStateSchema>;
+export type SyncState = z.infer<typeof SyncStateSchema>;
 export type StateFile = z.infer<typeof StateFileSchema>;
 export type StateFileInput = z.input<typeof StateFileSchema>;
 export type RunState = StateFile;
