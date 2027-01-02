@@ -240,6 +240,8 @@ const BOOLEAN_FLAGS = new Set([
   "--foreground",
   "--auto-approve",
   "--no-auto-approve",
+  "--auto-pr",
+  "--no-auto-pr",
   "--e2e-auto-heal",
   "--no-e2e-auto-heal",
   "--retry-e2e",
@@ -432,6 +434,15 @@ export function parseCliArgs(argv: string[]): ParsedGlobalArgs {
     cliOverrides.autoApprove = true;
   } else if (flags.has("--no-auto-approve")) {
     cliOverrides.autoApprove = false;
+  }
+
+  if (flags.has("--auto-pr") && flags.has("--no-auto-pr")) {
+    throw new Error("--auto-pr and --no-auto-pr are mutually exclusive");
+  }
+  if (flags.has("--auto-pr")) {
+    cliOverrides.autoPr = true;
+  } else if (flags.has("--no-auto-pr")) {
+    cliOverrides.autoPr = false;
   }
 
   if (flags.has("--e2e-auto-heal") && flags.has("--no-e2e-auto-heal")) {
@@ -1373,6 +1384,9 @@ function defaultSpawnDaemon(opts: SpawnDaemonOptions): number {
   if (opts.cliOverrides.e2eAutoHeal !== undefined) {
     daemonArgs.push(opts.cliOverrides.e2eAutoHeal ? "--e2e-auto-heal" : "--no-e2e-auto-heal");
   }
+  if (opts.cliOverrides.autoPr !== undefined) {
+    daemonArgs.push(opts.cliOverrides.autoPr ? "--auto-pr" : "--no-auto-pr");
+  }
   if (opts.retryE2e) {
     daemonArgs.push("--retry-e2e");
   }
@@ -1438,6 +1452,9 @@ function defaultSpawnPlanner(opts: SpawnPlannerOptions): number {
   }
   if (opts.cliOverrides.e2eAutoHeal !== undefined) {
     plannerArgs.push(opts.cliOverrides.e2eAutoHeal ? "--e2e-auto-heal" : "--no-e2e-auto-heal");
+  }
+  if (opts.cliOverrides.autoPr !== undefined) {
+    plannerArgs.push(opts.cliOverrides.autoPr ? "--auto-pr" : "--no-auto-pr");
   }
   const [cmd, ...cmdArgs] = getSelfSpawnCommand(plannerArgs, {
     entryScriptPath: fileURLToPath(import.meta.url),
@@ -1866,6 +1883,7 @@ async function handlePlan(
     repoRoot: primaryRepo.path,
     planLogPath,
     pid: foreground ? process.pid : null,
+    autoPr: cliOverrides.autoPr,
   });
   writeStateAtomic(statePath, initialState);
 
@@ -2098,7 +2116,10 @@ async function handleReplan(
   writeFileSync(paths.tasksPath, `${JSON.stringify(updatedTasksFile, null, 2)}\n`, "utf-8");
   writeFileSync(paths.planPath, planMd, "utf-8");
 
-  const updatedState = createInitialState(updatedTasksFile, "awaiting_approval", null);
+  const updatedState: StateFile = {
+    ...createInitialState(updatedTasksFile, "awaiting_approval", null),
+    ...(state.auto_pr !== undefined ? { auto_pr: state.auto_pr } : {}),
+  };
   writeStateAtomic(paths.statePath, updatedState);
 
   deps.stdout(planMd);

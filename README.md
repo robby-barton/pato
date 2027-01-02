@@ -116,6 +116,7 @@ engine:
   max_concurrent_agents: 10
   max_concurrent_gates: 4
   auto_approve: false   # true: execute plans without waiting for `pato approve`
+  auto_pr: false        # true: open PRs on completion for repos with valid GitHub remotes
   e2e_auto_heal: true   # false: report failing final E2E gates without agent healing
   worktree_root: "/tmp/pato-worktrees"
   # runs_dir: "~/.local/state/pato/runs"
@@ -207,17 +208,17 @@ clear error listing candidate runs.
 
 | Command | Purpose |
 | --- | --- |
-| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground] [--auto-approve \| --no-auto-approve] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
+| `pato plan ["<prompt>"] [--spec <file>] [--base <branch>] [--workspace <name>] [--repo <alias=path>...] [--foreground] [--auto-approve \| --no-auto-approve] [--e2e-auto-heal \| --no-e2e-auto-heal] [--auto-pr \| --no-auto-pr]` | Generate a task DAG and `plan.md` for review (needs a prompt, `--spec`, or both) |
 | `pato replan <run-id> "<feedback>"` | Revise an `awaiting_approval` plan with feedback |
-| `pato approve <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
+| `pato approve <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal] [--auto-pr \| --no-auto-pr]` | Approve the plan and start the daemon (`--foreground` blocks instead) |
 | `pato list [--here] [--json]` | List runs, newest first |
 | `pato status [<run-id>] [--all] [--json]` | Show run and task statuses (bare form: the active run in this repo) |
 | `pato show <run-id>` | Print the generated `plan.md` |
 | `pato logs [<run-id>] [options]` | Inspect agent and daemon logs (see below) |
 | `pato ui [status\|stop\|logs] [--port <number>] [--host <addr>] [-f, --foreground]` | Start and manage the local web UI and API server (see [below](#web-ui-and-discussions-pato-ui)) |
-| `pato resume <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Reset stale tasks and restart the daemon |
-| `pato retry <run-id> <task-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Retry a blocked task |
-| `pato retry <run-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal]` | Re-run only the failed final E2E gates |
+| `pato resume <run-id> [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal] [--auto-pr \| --no-auto-pr]` | Reset stale tasks and restart the daemon |
+| `pato retry <run-id> <task-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal] [--auto-pr \| --no-auto-pr]` | Retry a blocked task |
+| `pato retry <run-id> [--skip-review] [--foreground] [--e2e-auto-heal \| --no-e2e-auto-heal] [--auto-pr \| --no-auto-pr]` | Re-run only the failed final E2E gates |
 | `pato merge <run-id> [--squash] [--resolve] [--message <msg>] [--keep-branch]` | Merge the feature branch into the base branch and clean up (`--resolve` handles conflicts) |
 | `pato sync <run-id> [options]` | Update feature branches with their base branches (see below) |
 | `pato pr <run-id> [--draft] [--title <title>] [--remote <name>] [--dry-run]` | Push feature branches and open GitHub pull requests |
@@ -236,6 +237,11 @@ this terminal with `--foreground`, otherwise in the background daemon. Set `engi
 in the global config to make that the default for every plan (single-repo runs can override it in
 `.pato/gates.yaml`), and use `--no-auto-approve` to review one plan first. A failed or aborted
 planning run is never approved, and `pato replan` always waits for approval.
+
+With `engine.auto_pr: true`, a run that completes opens pull requests for the repositories it changed
+that have a valid GitHub remote, as [`pato pr`](#pull-requests-pato-pr) would. `pato plan --auto-pr`
+or `--no-auto-pr` records the choice with the plan, overriding the config even when it is approved
+later; the same flags on `approve`, `resume`, and `retry` apply to that invocation only.
 
 As with `git`, help comes in two levels, and it is the authoritative, up-to-date usage text:
 

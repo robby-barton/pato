@@ -20,6 +20,7 @@ const COMMANDS_BY_GROUP = {
 };
 
 const E2E_AUTO_HEAL_FLAGS = ["--e2e-auto-heal", "--no-e2e-auto-heal"];
+const AUTO_PR_FLAGS = ["--auto-pr", "--no-auto-pr"];
 
 /** The command-specific flags each handler in `src/cli.ts` reads. */
 const EXPECTED_FLAGS: Record<string, string[]> = {
@@ -32,11 +33,12 @@ const EXPECTED_FLAGS: Record<string, string[]> = {
     "--auto-approve",
     "--no-auto-approve",
     ...E2E_AUTO_HEAL_FLAGS,
+    ...AUTO_PR_FLAGS,
   ],
   replan: [],
-  approve: ["--foreground", ...E2E_AUTO_HEAL_FLAGS],
-  resume: ["--foreground", ...E2E_AUTO_HEAL_FLAGS],
-  retry: ["--skip-review", "--foreground", ...E2E_AUTO_HEAL_FLAGS],
+  approve: ["--foreground", ...E2E_AUTO_HEAL_FLAGS, ...AUTO_PR_FLAGS],
+  resume: ["--foreground", ...E2E_AUTO_HEAL_FLAGS, ...AUTO_PR_FLAGS],
+  retry: ["--skip-review", "--foreground", ...E2E_AUTO_HEAL_FLAGS, ...AUTO_PR_FLAGS],
   status: ["--all", "--json"],
   list: ["--here", "--json"],
   show: [],

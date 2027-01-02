@@ -689,6 +689,37 @@ describe("detached background planning", () => {
     expect(isPidAlive(workerPid)).toBe(false);
   });
 
+  test.each([
+    { flag: "--auto-pr", expected: true },
+    { flag: "--no-auto-pr", expected: false },
+  ])("`pato plan $flag` keeps auto_pr through background planning", async ({ flag, expected }) => {
+    const repoRoot = await createTempGitRepo();
+    const gateFile = join(createTempDir("pato-bg-gate-"), "release");
+    activateFakePi(createFakePi({ gateFile }));
+
+    const { code, runIds } = await runDetachedPlanCli(
+      ["plan", "Background PR choice", flag],
+      repoRoot,
+    );
+    expect(code).toBe(0);
+    const runDir = join(runsDir, runIds[0]!);
+    const initialState = readStateFile(join(runDir, "state.json"));
+    expect(initialState.status).toBe("planning");
+    expect(initialState.auto_pr).toBe(expected);
+
+    writeFileSync(gateFile, "release\n", "utf-8");
+    const finalState = await waitForState(
+      runDir,
+      (state) => state.status === "awaiting_approval",
+      "awaiting_approval state",
+    );
+    expect(finalState.auto_pr).toBe(expected);
+    await waitForPidExit(
+      requireStatePid(initialState, "initial planning state"),
+      "detached planner worker",
+    );
+  });
+
   test("multiple detached plans can be launched back-to-back without blocking and both complete", async () => {
     const repoOne = await createTempGitRepo();
     const repoTwo = await createTempGitRepo();

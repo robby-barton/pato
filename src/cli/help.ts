@@ -68,6 +68,17 @@ const E2E_AUTO_HEAL_OPTIONS: readonly CommandOptionHelp[] = [
   },
 ];
 
+const AUTO_PR_OPTIONS: readonly CommandOptionHelp[] = [
+  {
+    flag: "--auto-pr",
+    description: "Open pull requests when the run completes (overrides engine.auto_pr)",
+  },
+  {
+    flag: "--no-auto-pr",
+    description: "Do not open pull requests automatically, even if engine.auto_pr is true",
+  },
+];
+
 export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
   {
     name: "plan",
@@ -101,6 +112,7 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
         description: "Wait for approval even if engine.auto_approve is true",
       },
       ...E2E_AUTO_HEAL_OPTIONS,
+      ...AUTO_PR_OPTIONS,
     ],
     examples: [
       'pato plan "Add OAuth login with GitHub"',
@@ -123,7 +135,7 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     summary: "Approve a plan and start execution",
     usage: "pato approve <run-id> [options]",
     description: "Validate tasks.json of an awaiting_approval run and start executing its tasks.",
-    options: [FOREGROUND_OPTION, ...E2E_AUTO_HEAL_OPTIONS],
+    options: [FOREGROUND_OPTION, ...E2E_AUTO_HEAL_OPTIONS, ...AUTO_PR_OPTIONS],
     examples: ["pato approve 7ee25a7", "pato approve 7ee25a7 --foreground"],
   },
   {
@@ -132,7 +144,7 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     summary: "Reset stale tasks and restart execution",
     usage: "pato resume <run-id> [options]",
     description: "Continue an interrupted run: reset its stale tasks and restart the daemon.",
-    options: [FOREGROUND_OPTION, ...E2E_AUTO_HEAL_OPTIONS],
+    options: [FOREGROUND_OPTION, ...E2E_AUTO_HEAL_OPTIONS, ...AUTO_PR_OPTIONS],
     examples: ["pato resume 7ee25a7", "pato resume 7ee25a7 --foreground"],
   },
   {
@@ -151,6 +163,7 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
       },
       FOREGROUND_OPTION,
       ...E2E_AUTO_HEAL_OPTIONS,
+      ...AUTO_PR_OPTIONS,
     ],
     examples: [
       "pato retry 7ee25a7 t2",
