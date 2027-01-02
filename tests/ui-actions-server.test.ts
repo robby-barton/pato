@@ -871,6 +871,8 @@ describe("plan", () => {
       JSON.stringify({ prompt, repo, thinking: "extreme" }),
       JSON.stringify({ prompt, repo, autoApprove: "true" }),
       JSON.stringify({ prompt, repo, autoApprove: null }),
+      JSON.stringify({ prompt, repo, autoPr: "true" }),
+      JSON.stringify({ prompt, repo, autoPr: null }),
       JSON.stringify({ prompt, repo, base: "no-such-branch" }),
     ]) {
       const res = await post(handle, "/api/runs/plan", body);
@@ -968,6 +970,25 @@ describe("plan", () => {
       cliOverrides: { autoApprove: true },
     });
   });
+
+  test.each([true, false, undefined])(
+    "persists autoPr %p on a run that awaits manual approval",
+    async (autoPr) => {
+      const calls: Array<[string, unknown]> = [];
+      const { repo, runsDir, handle } = await startPlanServer(recordingHandlers(calls));
+
+      const request = JSON.stringify({ prompt: "Ship it", repo, autoPr });
+      const res = await post(handle, "/api/runs/plan", request);
+      expect(res.status).toBe(202);
+      await Bun.sleep(0);
+
+      expect(readStateFile(join(runsDir, res.body.run_id, "state.json")).auto_pr).toBe(autoPr);
+      expect(calls.map(([name]) => name)).toEqual(["plan"]);
+      const { cliOverrides } = calls[0]![1] as Parameters<UiActionHandlers["plan"]>[0];
+      expect(cliOverrides?.autoPr).toBe(autoPr);
+      expect(Object.hasOwn(cliOverrides!, "autoPr")).toBe(autoPr !== undefined);
+    },
+  );
 
   test("accepts an explicit repo and base without changing the run list routes", async () => {
     const calls: Array<[string, unknown]> = [];
