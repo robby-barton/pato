@@ -9,7 +9,9 @@ import {
 } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PR_MERGE_METHODS } from "../lib/actions-utils.ts";
-import { ConfirmDialog, loadPrCapabilities, MergePrDialog } from "./RunActionBar.tsx";
+import { formatTimestamp } from "../lib/format.ts";
+import type { SyncState, UiDisplayStatus, UiRunDetail } from "../lib/types.ts";
+import { ConfirmDialog, loadPrCapabilities, MergePrDialog, RunActionBar } from "./RunActionBar.tsx";
 import { DialogContent } from "./ui/dialog.tsx";
 
 type AnyProps = Record<string, unknown> & { children?: ReactNode };
@@ -226,5 +228,131 @@ describe("ConfirmDialog auto focus", () => {
     });
     expect(props).toBeDefined();
     expect(props?.onOpenAutoFocus).toBeUndefined();
+  });
+});
+
+describe("RunActionBar sync state", () => {
+  const STARTED = "2026-12-29T20:00:00Z";
+  const FINISHED = "2026-12-29T20:05:00Z";
+
+  function syncState(overrides: Partial<SyncState> = {}): SyncState {
+    return {
+      status: "completed",
+      strategy: "rebase",
+      started_at: STARTED,
+      finished_at: FINISHED,
+      ok: true,
+      repos: [],
+      ...overrides,
+    };
+  }
+
+  function syncRepo(overrides: Partial<SyncState["repos"][number]>): SyncState["repos"][number] {
+    return {
+      alias: "default",
+      status: "synced",
+      base_branch: "main",
+      feature_branch: "feat/x",
+      previous_sha: null,
+      new_sha: null,
+      conflicted_files: [],
+      resolved_files: [],
+      ...overrides,
+    };
+  }
+
+  function render(
+    sync: SyncState,
+    display_status: UiDisplayStatus = "completed",
+    pr?: UiRunDetail["pr"],
+  ): string {
+    const detail = {
+      id: "run-7",
+      short_id: "k3x9",
+      display_status,
+      pr,
+      state: { sync },
+    } as UiRunDetail;
+    return renderToStaticMarkup(
+      createElement(RunActionBar, { detail, onActionComplete: () => {} }),
+    );
+  }
+
+  function buttons(html: string) {
+    return (html.match(/<button[^>]*>.*?<\/button>/g) ?? []).map((button) => ({
+      label: button.replace(/<[^>]+>/g, ""),
+      disabled: button.includes('disabled=""'),
+      spinning: button.includes("animate-spin"),
+    }));
+  }
+
+  const running = syncState({ status: "running", finished_at: null, ok: null });
+  const pr = { url: "https://github.com/acme/api/pull/78", number: 78, state: "open" as const };
+
+  test.each([
+    ["completed", undefined, ["Syncing…", "Merge", "Create PR"]],
+    ["completed", pr, ["Syncing…", "Merge", "Merge PR"]],
+    ["partial_failure", undefined, ["Syncing…", "Abort"]],
+  ] as const)("disables every action of a %s run while syncing", (status, runPr, labels) => {
+    expect(buttons(render(running, status, runPr))).toEqual(
+      labels.map((label) => ({ label, disabled: true, spinning: label === "Syncing…" })),
+    );
+  });
+
+  test("shows a running sync as a non-dismissible status banner with a spinner", () => {
+    const html = render(running);
+    const banner = /<div role="status" class="([^"]*)">(.*?)<\/div>/.exec(html);
+    expect(banner?.[1]).toContain("bg-sky-500/10 text-sky-300");
+    expect(banner?.[2]).toContain("animate-spin");
+    expect(banner?.[2]).toContain(
+      `Sync in progress (rebase) — started ${formatTimestamp(STARTED)}`,
+    );
+    expect(html).not.toContain("Dismiss");
+  });
+
+  test.each([
+    [
+      "completed",
+      syncState({
+        repos: [syncRepo({ alias: "web" }), syncRepo({ alias: "api", status: "up_to_date" })],
+      }),
+      "status",
+      "bg-emerald-500/10 text-emerald-300",
+      ["Sync finished ·", "web: synced", "api: up_to_date"],
+    ],
+    [
+      "failed",
+      syncState({
+        status: "failed",
+        ok: false,
+        error: "push rejected",
+        repos: [
+          syncRepo({ alias: "web", status: "conflict", conflicted_files: ["a.ts", "b.ts"] }),
+          syncRepo({ alias: "api", status: "failed", error: "gates failed" }),
+        ],
+      }),
+      "alert",
+      "bg-destructive/10 text-destructive",
+      ["web: conflict (a.ts, b.ts)", "api: failed (gates failed)", "push rejected"],
+    ],
+  ])("shows the outcome of a %s sync", (_name, sync, role, classes, lines) => {
+    const html = render(sync);
+    const banner = new RegExp(`<div role="${role}" class="([^"]*)">([\\s\\S]*?)</div>`).exec(html);
+    expect(banner?.[1]).toContain(classes);
+    for (const line of lines) expect(banner?.[2]).toContain(line);
+    expect(banner?.[2]).toContain("Dismiss");
+    expect(banner?.[2]).not.toContain("animate-spin");
+    expect(buttons(html).find(({ label }) => label === "Sync")).toEqual({
+      label: "Sync",
+      disabled: false,
+      spinning: false,
+    });
+  });
+
+  test.each(["completed", "failed"] as const)("hides a %s sync on a merged run", (status) => {
+    const html = render(syncState({ status }), "merged");
+    expect(html).not.toContain("Sync finished");
+    expect(html).not.toContain("Sync failed");
+    expect(html).not.toMatch(/role="(status|alert)"/);
   });
 });

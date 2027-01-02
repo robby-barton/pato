@@ -26,7 +26,11 @@ import {
   getAvailableRunActions,
   getErrorMessage,
   getPrMergeAvailability,
+  getSyncStateKey,
+  isRunSyncing,
+  type LocalActionFeedback,
   PR_MERGE_METHODS,
+  resolveActionBarFeedback,
   resolveRunPr,
 } from "@/lib/actions-utils";
 import {
@@ -50,10 +54,13 @@ import type {
 
 type RunAction = "approve" | "sync" | "merge" | "abort" | "createPr" | "mergePr";
 
-interface Feedback {
-  variant: "success" | "error";
-  message: string;
-}
+type Feedback = Pick<LocalActionFeedback, "variant" | "message">;
+
+const BANNER_CLASSES = {
+  info: "bg-sky-500/10 text-sky-300",
+  success: "bg-emerald-500/10 text-emerald-300",
+  error: "bg-destructive/10 text-destructive",
+};
 
 function syncFeedback({ ok, repos }: SyncRunResponse): Feedback {
   const lines = repos.map((repo) => {
@@ -289,11 +296,24 @@ export function RunActionBar({
   const [deleteBranch, setDeleteBranch] = useState(true);
   const [admin, setAdmin] = useState(false);
   const [canAdmin, setCanAdmin] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [localFeedback, setLocalFeedback] = useState<LocalActionFeedback | null>(null);
+  const [dismissedSyncKey, setDismissedSyncKey] = useState<string | null>(null);
   const actions = getAvailableRunActions(detail.display_status, resolveRunPr(detail));
-  const busy = inFlightAction !== null;
+  const syncRunning = isRunSyncing(detail);
+  const syncPending = inFlightAction === "sync" || syncRunning;
+  const busy = inFlightAction !== null || syncRunning;
   const mergeAvailability = getPrMergeAvailability(prChecks, prChecksLoading);
-  const dialogError = feedback?.variant === "error" ? feedback.message : null;
+  // Sync failures belong to the banner, never to a dialog.
+  const dialogError =
+    localFeedback?.variant === "error" && localFeedback.syncKeyAtSubmit === undefined
+      ? localFeedback.message
+      : null;
+  const banner = resolveActionBarFeedback({
+    detail,
+    inFlightAction,
+    localFeedback,
+    dismissedSyncKey,
+  });
 
   useEffect(() => {
     setAdmin(false);
@@ -301,13 +321,17 @@ export function RunActionBar({
     if (mergePrOpen) return loadPrCapabilities(detail.id, setCanAdmin);
   }, [mergePrOpen, detail.id]);
 
-  async function runAction(action: RunAction, submit: () => Promise<Feedback>) {
+  async function runAction(
+    action: RunAction,
+    submit: () => Promise<Feedback>,
+    tag?: Pick<LocalActionFeedback, "syncKeyAtSubmit">,
+  ) {
     setInFlightAction(action);
-    setFeedback(null);
+    setLocalFeedback(null);
     try {
-      setFeedback(await submit());
+      setLocalFeedback({ ...(await submit()), ...tag });
     } catch (err) {
-      setFeedback({ variant: "error", message: getErrorMessage(err) });
+      setLocalFeedback({ variant: "error", message: getErrorMessage(err), ...tag });
     } finally {
       setInFlightAction(null);
       onActionComplete();
@@ -320,7 +344,12 @@ export function RunActionBar({
       return { variant: "success", message: "Run approved — execution started" };
     });
 
-  const sync = () => runAction("sync", async () => syncFeedback(await syncRunAction(detail.id)));
+  const sync = () => {
+    const syncKeyAtSubmit = getSyncStateKey(detail.state.sync);
+    return runAction("sync", async () => syncFeedback(await syncRunAction(detail.id)), {
+      syncKeyAtSubmit,
+    });
+  };
 
   const merge = () =>
     runAction("merge", async () => {
@@ -352,8 +381,13 @@ export function RunActionBar({
 
   // Clears earlier feedback so that a dialog only ever shows its own errors.
   const openDialog = (setOpen: (open: boolean) => void) => {
-    setFeedback(null);
+    setLocalFeedback(null);
     setOpen(true);
+  };
+
+  const dismissBanner = () => {
+    if (banner?.message === localFeedback?.message) setLocalFeedback(null);
+    else setDismissedSyncKey(getSyncStateKey(detail.state.sync));
   };
 
   return (
@@ -367,8 +401,8 @@ export function RunActionBar({
         )}
         {actions.sync && (
           <Button variant="outline" disabled={busy} onClick={sync}>
-            <ActionIcon pending={inFlightAction === "sync"} icon={RefreshCw} />
-            Sync
+            <ActionIcon pending={syncPending} icon={RefreshCw} />
+            {syncPending ? "Syncing…" : "Sync"}
           </Button>
         )}
         {actions.merge && (
@@ -402,22 +436,23 @@ export function RunActionBar({
           </Button>
         )}
       </div>
-      {feedback && (
+      {banner && (
         <div
-          role={feedback.variant === "error" ? "alert" : "status"}
-          className={`flex w-full items-start justify-between gap-2 rounded-md p-2 text-xs ${
-            feedback.variant === "error"
-              ? "bg-destructive/10 text-destructive"
-              : "bg-emerald-500/10 text-emerald-300"
-          }`}
+          role={banner.variant === "error" ? "alert" : "status"}
+          className={`flex w-full items-start gap-2 rounded-md p-2 text-xs ${BANNER_CLASSES[banner.variant]}`}
         >
-          <span className="max-h-40 overflow-auto wrap-anywhere whitespace-pre-wrap">
-            {feedback.message}
+          {banner.variant === "info" && (
+            <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin" />
+          )}
+          <span className="mr-auto max-h-40 min-w-0 overflow-auto wrap-anywhere whitespace-pre-wrap">
+            {banner.message}
           </span>
-          <Button variant="ghost" size="icon-xs" onClick={() => setFeedback(null)}>
-            <XIcon />
-            <span className="sr-only">Dismiss</span>
-          </Button>
+          {banner.dismissible && (
+            <Button variant="ghost" size="icon-xs" onClick={dismissBanner}>
+              <XIcon />
+              <span className="sr-only">Dismiss</span>
+            </Button>
+          )}
         </div>
       )}
       <ConfirmDialog

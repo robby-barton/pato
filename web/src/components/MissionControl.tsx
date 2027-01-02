@@ -38,6 +38,11 @@ function StatusStageBadges({ run }: { run: UiRunSummary }) {
   return (
     <>
       <StatusBadge status={run.display_status} />
+      {run.sync_status === "running" && (
+        <Badge variant="outline" className="border-sky-500/30 bg-sky-500/10 text-sky-300">
+          Syncing
+        </Badge>
+      )}
       <Badge variant="secondary" title="Stage">
         {formatStatusLabel(run.stage)}
       </Badge>
