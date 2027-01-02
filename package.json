@@ -6,7 +6,7 @@
   "homepage": "https://usepato.ai",
   "repository": {
     "type": "git",
-    "url": "https://github.com/usepato/pato.git"
+    "url": "https://github.com/robby-barton/pato.git"
   },
   "bin": {
     "pato": "./src/cli.ts"
