@@ -152,6 +152,48 @@ describe("create", () => {
     });
   });
 
+  test("creates a general discussion even when no repository matches repo_roots", async () => {
+    writeFileSync(globalConfigPath, "repo_roots: []\n");
+
+    const plain = controller.create(JSON.stringify({ scope: "general" }));
+    expect(plain.status).toBe(201);
+    expect(plain.body).toMatchObject({
+      scope: "general",
+      title: "New discussion",
+      status: "idle",
+      messages: [],
+    });
+
+    const asked = create({
+      scope: "general",
+      title: "Naming",
+      initialMessage: "What should we call it?",
+    });
+    expect(asked).toMatchObject({ scope: "general", title: "Naming", status: "running" });
+    for (const discussion of [plain.body, asked]) {
+      expect(discussion).not.toHaveProperty("repoPath");
+      expect(discussion).not.toHaveProperty("runId");
+    }
+    const done = await waitForIdle(asked.id);
+    expect(done.messages.map((message) => message.content)).toEqual([
+      "What should we call it?",
+      "Cache widgets.",
+    ]);
+  });
+
+  test("rejects a repoPath or runId on a general discussion", async () => {
+    writeRun(repo);
+    for (const [field, value] of [
+      ["repoPath", repo],
+      ["runId", RUN_ID],
+    ] as const) {
+      const body = { scope: "general", [field]: value };
+      await expectApiError(() => create(body), 400, "INVALID_BODY");
+      expect(() => create(body)).toThrow(`${field}: Not allowed when scope is "general"`);
+    }
+    expect(existsSync(dir)).toBe(false);
+  });
+
   test("rejects invalid bodies and repositories outside repo_roots", async () => {
     await expectApiError(
       () => create({ scope: "repo", repoPath: otherRepo }),
@@ -202,17 +244,20 @@ describe("list and get", () => {
     await Bun.sleep(5);
     const third = create({ scope: "repo", repoPath: repo, title: "third" });
     await Bun.sleep(5);
+    const fourth = create({ scope: "general", title: "fourth" });
+    await Bun.sleep(5);
     updateDiscussion(dir, first.id, { title: "first again" });
 
     const ids = (query: Parameters<UiDiscussionsController["list"]>[0]) =>
       (controller.list(query).body as { discussions: Discussion[] }).discussions.map(
         (discussion) => discussion.id,
       );
-    expect(ids({})).toEqual([first.id, third.id, second.id]);
+    expect(ids({})).toEqual([first.id, fourth.id, third.id, second.id]);
     expect(ids({ repoPath: repo })).toEqual([first.id, third.id]);
     expect(ids({ runId: RUN_ID })).toEqual([second.id]);
     expect(ids({ scope: "run" })).toEqual([second.id]);
     expect(ids({ scope: "repo" })).toEqual([first.id, third.id]);
+    expect(ids({ scope: "general" })).toEqual([fourth.id]);
     await expectApiError(() => controller.list({ scope: "task" }), 400, "INVALID_QUERY");
   });
 
@@ -311,6 +356,20 @@ describe("planning from a discussion", () => {
     expect(readStateFile(join(runsRoot, runId, "state.json")).discussion_id).toBe(id);
     expect(getDiscussion(dir, id)!.spawnedRunIds).toEqual([runId]);
     expect(updated.map((discussion) => discussion.spawnedRunIds)).toEqual([[runId]]);
+  });
+
+  test("synthesizes a general discussion and links the planned run to it", async () => {
+    const { id } = create({ scope: "general", initialMessage: "Plan widgets" });
+    await waitForIdle(id);
+    const synthesized = await controller.synthesize(id, '{"target":"plan"}');
+    expect(synthesized.body).toEqual({ prompt: "# Widget plan", title: "Widget plan" });
+
+    const response = await dispatcher().plan(planBody(id));
+
+    const runId = response.body.run_id as string;
+    expect(response.body.discussion_id).toBe(id);
+    expect(readStateFile(join(runsRoot, runId, "state.json")).discussion_id).toBe(id);
+    expect(getDiscussion(dir, id)).toMatchObject({ scope: "general", spawnedRunIds: [runId] });
   });
 
   test("rejects an unknown discussion before creating a run directory", async () => {
