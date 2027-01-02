@@ -492,6 +492,7 @@ the log files under `<runs-dir>/<run-id>/logs/`:
 | `gate.<attempt>.jsonl` / `<task-id>.gate.<attempt>.jsonl` | Verification gate output, recognized by name **when present**. The current runner does not write standalone gate JSONL files, so these are usually absent. |
 | `e2e.<repoKey>.<role>.a<N>.jsonl` | E2E auto-heal builder, reviewer, or investigator events (`.repair.jsonl`: output repair) |
 | `e2e.<repoKey>.gate.a<N>.log` | Final E2E gate and healing verification output |
+| `sync.log` | Plain-text branch sync and conflict resolution results from `pato sync` and `pato merge --resolve` (shown under an `=== other ===` header; `--role` cannot select it) |
 
 Each file is classified by its name, and its format is chosen by its extension: `.jsonl` is an
 agent event stream, and `.log` is plain text.
@@ -568,24 +569,31 @@ When no filter is given, all matching logs print in chronological stage order, e
 header:
 
 ```text
-=== planner ===
+=== planner [openrouter/anthropic/claude-sonnet-4] ===
 ...
-=== builder: api ===
+=== builder: api [openrouter/openai/gpt-4.1-mini] ===
 ...
-=== gate: api ===
+=== reviewer: api [no model response] ===
 ...
 === daemon ===
 ...
 ```
 
 If the same stage has several attempts for one task, headers include the attempt (for example
-`=== builder: api (attempt 2) ===`).
+`=== builder: api (attempt 2) [openrouter/openai/gpt-4.1-mini] ===`).
+
+**Model badges.** A `.jsonl` log's header names the model that actually served the session, as
+reported by its assistant events (usually `provider/model`), or `[no model response]` when the log
+records none. Plain-text `.log` headers and `--follow` headers have no badge. The header formatter
+also defines `[actual: <actual> != requested: <requested>]` for a model that differs from the
+configured role model, but `pato logs` does not currently pass it the configured model, so compare
+the badge with your config to spot a mismatch.
 
 **Pretty JSONL (default).** `.jsonl` agent logs are rendered as a short timeline, one entry per
 line, with timestamps in your local time. Examples of what appears:
 
 ```text
-=== builder: api ===
+=== builder: api [openrouter/openai/gpt-4.1-mini] ===
 [10:02:00] assistant: Reading the file
 [10:02:01] tool read src/api.ts
 [10:02:02] tool bash bun test
@@ -678,9 +686,26 @@ bun run lint:fix    # biome check --write . (apply safe fixes)
 bun run format      # biome format --write . (formatting only)
 bun run typecheck   # tsc --noEmit
 bun test            # full test suite
+
+bun run ui:dev         # Vite dev server for web/; proxies /api to `pato ui` on 127.0.0.1:4242
+bun run ui:build       # build the web UI into dist/ui
+bun run ui:typecheck   # type-check web/
+bun run build:binary   # build a standalone binary with the web UI embedded (dist/pato)
+bun run install:local  # build and install the binary, then restart a running `pato ui`
 ```
 
-Source layout: `src/cli.ts` (CLI entrypoint and command handlers, plus the detached `_daemon`),
-`src/cli/help.ts` (command metadata and help formatting),
-`src/engine/` (planner, runner, adapters, gates, git, PRs, and the `logs-*` modules), and
-`extensions/pi/` (a thin Pi extension that exposes pato subcommands in Pi).
+Source layout:
+
+- `src/cli.ts`: CLI entrypoint and command handlers, plus the detached `_daemon`.
+- `src/cli/help.ts`: command metadata and help formatting.
+- `src/commands/`: the `pato upgrade` command.
+- `src/engine/`: planner, runner, adapters, gates, git, sync, prune, PRs, and the `logs-*` modules.
+- `src/discussions/`: Unified Discussions storage, context, runner, and synthesis.
+- `src/ui/`: the `pato ui` server, HTTP API, lifecycle, live events, and Web Push.
+- `src/upgrade/`: release lookup and binary replacement for `pato upgrade`.
+- `src/utils/`: shared helpers.
+- `src/version.ts`: version and build metadata.
+- `web/`: the React web UI, built with Vite.
+- `scripts/`: standalone binary build and local install.
+- `install.sh`: prebuilt binary installer.
+- `extensions/pi/`: a thin Pi extension that exposes pato subcommands in Pi.
