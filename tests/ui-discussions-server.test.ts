@@ -450,6 +450,99 @@ describe("discussion turns", () => {
   });
 });
 
+describe("general discussions", () => {
+  test("serves the full lifecycle of a discussion without a repository", async () => {
+    const handle = start();
+    const repoScoped = await createRepoDiscussion(handle, { title: "Repo talk" });
+    const events = await openEvents(handle);
+
+    const created = await api(handle, "POST", "/api/discussions", {
+      scope: "general",
+      initialMessage: "What is a good cache?",
+    });
+    expect(created.status).toBe(201);
+    expect(created.body).toMatchObject({
+      scope: "general",
+      title: "What is a good cache?",
+      status: "running",
+    });
+    expect(created.body).not.toHaveProperty("repoPath");
+    expect(created.body).not.toHaveProperty("runId");
+    const id = created.body.id as string;
+    const one = `/api/discussions/${id}`;
+    await waitForIdle(id);
+
+    const sent = await api(handle, "POST", `${one}/messages`, { content: "And eviction?" });
+    expect(sent.status).toBe(202);
+    await waitForIdle(id);
+    expect(piArgs).toHaveLength(2);
+    for (const args of piArgs) {
+      expect(args).toContain("--no-tools");
+      expect(args).not.toContain("--tools");
+    }
+    const turn = [
+      "discussion.updated",
+      "discussion.delta",
+      "discussion.done",
+      "discussion.updated",
+    ];
+    await waitFor(() => events.discussionEvents().length === 2 * turn.length);
+    expect(events.discussionEvents().map(({ event }) => event)).toEqual([...turn, ...turn]);
+    expect(events.discussionEvents().every(({ data }) => data.discussionId === id)).toBe(true);
+
+    const listed = await api(handle, "GET", "/api/discussions?scope=general");
+    expect(listed.status).toBe(200);
+    expect(listed.body.discussions.map((entry: Discussion) => entry.id)).toEqual([id]);
+    const repoListed = await api(handle, "GET", "/api/discussions?scope=repo");
+    expect(repoListed.body.discussions.map((entry: Discussion) => entry.id)).toEqual([
+      repoScoped.id,
+    ]);
+
+    const renamed = await api(handle, "PATCH", one, { title: "Cache design" });
+    expect([renamed.status, renamed.body.title]).toEqual([200, "Cache design"]);
+
+    expect(await api(handle, "POST", `${one}/synthesize`, { target: "plan" })).toEqual({
+      status: 200,
+      body: { prompt: "# Widget plan\n\n## Goal\nCache.", title: "Widget plan" },
+    });
+
+    const planned = await api(handle, "POST", "/api/runs/plan", {
+      prompt: "Add a cache",
+      repo,
+      autoApprove: false,
+      discussionId: id,
+    });
+    expect(planned.status).toBe(202);
+    const runId = planned.body.run_id as string;
+    expect(readStateFile(join(runsRoot, runId, "state.json")).discussion_id).toBe(id);
+    expect((await api(handle, "GET", one)).body.spawnedRunIds).toEqual([runId]);
+
+    expect(await api(handle, "DELETE", one)).toEqual({ status: 200, body: { ok: true } });
+    expect((await api(handle, "GET", one)).status).toBe(404);
+  });
+
+  test("rejects a repoPath, a runId and an unknown scope filter", async () => {
+    writeRun();
+    const handle = start();
+
+    for (const [field, value] of [
+      ["repoPath", repo],
+      ["runId", RUN_ID],
+    ] as const) {
+      const body = { scope: "general", [field]: value };
+      const res = await api(handle, "POST", "/api/discussions", body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain(`${field}: Not allowed when scope is "general"`);
+    }
+    expect(existsSync(dir)).toBe(false);
+    const filtered = await api(handle, "GET", "/api/discussions?scope=global");
+    expect(filtered).toEqual({
+      status: 400,
+      body: { error: 'scope must be "general", "repo", or "run"' },
+    });
+  });
+});
+
 describe("server wiring", () => {
   test("links a planned run to its discussion", async () => {
     const handle = start();

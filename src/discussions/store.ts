@@ -19,7 +19,7 @@ import { expandTilde, resolveGlobalRepoRoots, resolveStateDir } from "../config.
 import { type DiscoverReposOptions, discoverUiRepos } from "../ui/repos.ts";
 import { assertSafeId, UiApiError } from "../ui/runs.ts";
 
-export const DiscussionScopeSchema = z.enum(["repo", "run"]);
+export const DiscussionScopeSchema = z.enum(["general", "repo", "run"]);
 export type DiscussionScope = z.infer<typeof DiscussionScopeSchema>;
 
 export const DiscussionStatusSchema = z.enum(["idle", "running", "error"]);
@@ -46,7 +46,7 @@ export const DiscussionSchema = z
     id: z.string().min(1),
     title: z.string().min(1),
     scope: DiscussionScopeSchema,
-    repoPath: z.string().min(1),
+    repoPath: z.string().min(1).optional(),
     runId: z.string().min(1).optional(),
     piSessionPath: z.string().min(1),
     status: DiscussionStatusSchema,
@@ -56,9 +56,20 @@ export const DiscussionSchema = z
     createdAt: z.string(),
     updatedAt: z.string(),
   })
-  .refine((discussion) => discussion.scope !== "run" || discussion.runId !== undefined, {
-    message: "runId is required when scope is 'run'",
-    path: ["runId"],
+  .superRefine(({ scope, repoPath, runId }, ctx) => {
+    const reject = (field: "repoPath" | "runId", problem: "required" | "not allowed") =>
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [field],
+        message: `${field} is ${problem} when scope is '${scope}'`,
+      });
+    if (scope === "general") {
+      if (repoPath !== undefined) reject("repoPath", "not allowed");
+      if (runId !== undefined) reject("runId", "not allowed");
+      return;
+    }
+    if (repoPath === undefined) reject("repoPath", "required");
+    if (scope === "run" && runId === undefined) reject("runId", "required");
   });
 export type Discussion = z.infer<typeof DiscussionSchema>;
 
@@ -154,7 +165,7 @@ function writeDiscussion(dir: string, discussion: Discussion): Discussion {
 
 export interface CreateDiscussionInput {
   scope: DiscussionScope;
-  repoPath: string;
+  repoPath?: string;
   runId?: string;
   title?: string;
   /** Only used to derive the title; the turn that sends it appends the message. */
@@ -168,8 +179,8 @@ export function createDiscussion(dir: string, input: CreateDiscussionInput): Dis
     id,
     title: input.title?.trim() || deriveDiscussionTitle(input.initialMessage),
     scope: input.scope,
-    repoPath: canonicalizePath(input.repoPath),
-    runId: input.runId,
+    ...(input.repoPath !== undefined ? { repoPath: canonicalizePath(input.repoPath) } : {}),
+    ...(input.runId !== undefined ? { runId: input.runId } : {}),
     piSessionPath: discussionFile(resolve(dir), id, "pi.jsonl"),
     status: "idle",
     messages: [],

@@ -63,6 +63,33 @@ describe("loadConfig", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+  test("repoRoot null loads global config without any repo-local gates", () => {
+    writeFileSync(globalConfigPath, "roles:\n  planner:\n    model: test/global-model\n");
+    mkdirSync(join(repoRoot, ".pato"));
+    writeFileSync(
+      gatesPath,
+      "roles:\n  planner:\n    model: test/repo-model\ne2e_gates:\n  - bun test\n",
+    );
+    const warnings: string[] = [];
+    const warn = (msg: string) => warnings.push(msg);
+    const originalCwd = process.cwd();
+    process.chdir(repoRoot);
+    try {
+      expect(loadConfig({ globalConfigPath, warn }).roles.planner.model).toBe("test/repo-model");
+
+      const config = loadConfig({ globalConfigPath, repoRoot: null, warn });
+      expect(config.roles.planner.model).toBe("test/global-model");
+      expect(config.engine).toEqual(DEFAULT_ENGINE_CONFIG);
+      expect(config.e2e_gates).toEqual([]);
+      expect(warnings).toEqual([]);
+
+      const explicit = loadConfig({ globalConfigPath, repoRoot: null, gatesConfigPath: gatesPath });
+      expect(explicit.roles.planner.model).toBe("test/repo-model");
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
   test("applies sensible defaults and warns when both config files are missing", () => {
     const warnings: string[] = [];
     const config = loadConfig({

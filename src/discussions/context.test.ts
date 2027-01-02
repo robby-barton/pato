@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runGit } from "../engine/git.ts";
 import { createInitialState, writeStateAtomic } from "../engine/runner.ts";
 import type { StateFile, TasksFile } from "../schemas.ts";
@@ -91,6 +91,30 @@ function discuss(scope: "repo" | "run"): Discussion {
     runId: scope === "run" ? RUN_ID : undefined,
   });
 }
+
+describe("general context", () => {
+  test("runs in the session directory with no repository or code access", async () => {
+    const discussion = createDiscussion(join(tmp, "discussions"), { scope: "general" });
+
+    const context = await buildDiscussionContext(discussion, { runsRoot });
+
+    expect(context.cwd).toBe(dirname(discussion.piSessionPath));
+    expect(context.usedWorktree).toBe(false);
+    expect(context.systemPrompt).toContain("not attached to a repository");
+    expect(context.systemPrompt).toContain("Never fabricate file paths");
+    expect(context.systemPrompt).not.toContain("## Repository");
+    expect(context.systemPrompt).not.toContain("branch");
+  });
+
+  test("falls back to the temp directory when the session directory is gone", async () => {
+    const discussion = createDiscussion(join(tmp, "discussions"), { scope: "general" });
+    rmSync(dirname(discussion.piSessionPath), { recursive: true });
+
+    const context = await buildDiscussionContext(discussion, { runsRoot });
+
+    expect(context.cwd).toBe(tmpdir());
+  });
+});
 
 describe("repo-scoped context", () => {
   test("uses the repo as cwd and describes it with read-only instructions", async () => {

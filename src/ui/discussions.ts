@@ -33,13 +33,19 @@ export const CreateDiscussionBodySchema = z
   })
   .strict()
   .superRefine(({ scope, repoPath, runId }, ctx) => {
-    const required = scope === "repo" ? "repoPath" : "runId";
-    if ((scope === "repo" ? repoPath : runId) === undefined) {
+    const reject = (field: "repoPath" | "runId", rule: "Required" | "Not allowed") =>
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: [required],
-        message: `Required when scope is "${scope}"`,
+        path: [field],
+        message: `${rule} when scope is "${scope}"`,
       });
+    if (scope === "general") {
+      if (repoPath !== undefined) reject("repoPath", "Not allowed");
+      if (runId !== undefined) reject("runId", "Not allowed");
+    } else if (scope === "repo" && repoPath === undefined) {
+      reject("repoPath", "Required");
+    } else if (scope === "run" && runId === undefined) {
+      reject("runId", "Required");
     }
   });
 
@@ -109,7 +115,7 @@ export function createUiDiscussionsController(options: UiDiscussionsControllerOp
     list({ repoPath, runId, scope }: ListDiscussionsQuery = {}): UiDiscussionResponse {
       const parsedScope = DiscussionScopeSchema.optional().safeParse(scope);
       if (!parsedScope.success) {
-        throw new UiApiError(400, "INVALID_QUERY", 'scope must be "repo" or "run"');
+        throw new UiApiError(400, "INVALID_QUERY", 'scope must be "general", "repo", or "run"');
       }
       const discussions = listDiscussions(dir, { repoPath, runId, scope: parsedScope.data });
       return { status: 200, body: { discussions } };
@@ -120,11 +126,12 @@ export function createUiDiscussionsController(options: UiDiscussionsControllerOp
         CreateDiscussionBodySchema,
         rawBody,
       );
-      let target: { repoPath: string; runId?: string };
+      // A general discussion has neither a repository nor a run.
+      let target: { repoPath?: string; runId?: string } = {};
       if (scope === "run") {
         const run = resolveUiRun(runsRoot, runId!);
         target = { repoPath: resolveRunRepoPath(run, repoPath), runId: run.runId };
-      } else {
+      } else if (scope === "repo") {
         target = {
           repoPath: validateDiscussionRepoPath(repoPath!, {
             runsRoot,

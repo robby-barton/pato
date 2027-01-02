@@ -139,6 +139,37 @@ describe("synthesizeFromDiscussion", () => {
     expect(existsSync(dirname(opts.logPath))).toBe(false);
   });
 
+  test("synthesizes a general discussion without tools or code references", async () => {
+    mkdirSync(join(repo, ".pato"));
+    writeFileSync(
+      join(repo, ".pato", "gates.yaml"),
+      "roles:\n  planner:\n    model: test/cwd-model\n",
+    );
+    const { id } = createDiscussion(dir, { scope: "general", title: "Naming" });
+    appendMessage(dir, id, { role: "user", content: "What should the tool be called?" });
+    const { adapter, calls } = fakeAdapter({ rawOutput: "# Pick a name\n\n## Goal\n\nName it." });
+    const originalCwd = process.cwd();
+    process.chdir(repo);
+    let result: Awaited<ReturnType<typeof synthesize>>;
+    try {
+      result = await synthesize(id, "plan", { adapter });
+    } finally {
+      process.chdir(originalCwd);
+    }
+
+    expect(result).toEqual({
+      prompt: "# Pick a name\n\n## Goal\n\nName it.",
+      title: "Pick a name",
+    });
+    const opts = calls[0]!;
+    expect(opts).toMatchObject({ cwd: dir, model: "test/planner-model", tools: [], mcpTools: [] });
+    expect(opts.systemPrompt).toContain("not attached to a repository");
+    expect(opts.prompt).toContain("## Goal\n## Requirements");
+    expect(opts.prompt).toContain("What should the tool be called?");
+    expect(opts.prompt).not.toContain("## Files to Inspect");
+    expect(opts.prompt).not.toContain("against the code");
+  });
+
   test("asks for Revise Plan feedback with run context", async () => {
     const tasksFile = {
       run_id: RUN_ID,

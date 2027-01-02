@@ -172,7 +172,7 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
   const [revision, setRevision] = useState<string | null>(null);
   const [followUp, setFollowUp] = useState<{
     prompt: string;
-    repoPath: string;
+    repoPath: string | undefined;
     discussionId: string;
   } | null>(null);
 
@@ -289,7 +289,7 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
           open
           hideTrigger
           onOpenChange={(open) => !open && setFollowUp(null)}
-          recentRepos={[followUp.repoPath]}
+          recentRepos={followUp.repoPath ? [followUp.repoPath] : []}
           initialPrompt={followUp.prompt}
           initialRepo={followUp.repoPath}
           discussionId={followUp.discussionId}
