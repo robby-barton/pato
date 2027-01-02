@@ -103,10 +103,10 @@ export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHea
       <div className="mx-auto flex min-h-12 w-full max-w-[1600px] flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-1.5 sm:gap-x-3 sm:px-4 lg:px-6">
         <AppHeaderBrand />
         <nav aria-label="Primary" className="flex shrink-0 items-center gap-0.5 text-xs">
-          <NavLink href="#/" label="Runs" active={route.view !== "discussions"} />
+          <NavLink href="#/" label="Tasks" active={route.view !== "discussions"} />
           <NavLink
             href={discussionsRouteHash()}
-            label="Discussions"
+            label="Chats"
             active={route.view === "discussions"}
           />
         </nav>
@@ -117,7 +117,7 @@ export function AppHeader({ route, refreshKey, onRefresh, streamStatus }: AppHea
             className="order-last flex min-w-0 basis-full items-center gap-2 border-t border-border/50 pt-1.5 text-sm md:order-none md:w-0 md:flex-1 md:basis-auto md:border-t-0 md:pt-0"
           >
             <a href="#/" className="text-muted-foreground hover:text-foreground hover:underline">
-              Runs
+              Tasks
             </a>
             <span className="text-muted-foreground">/</span>
             <span data-mono className="truncate">

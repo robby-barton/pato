@@ -75,8 +75,8 @@ describe("deriveDiscussionTitle", () => {
   test("uses the first non-blank line and truncates long ones", () => {
     expect(deriveDiscussionTitle("\n\n## Plan   the cache\nmore detail")).toBe("Plan the cache");
     expect(deriveDiscussionTitle("x".repeat(100))).toBe(`${"x".repeat(59)}…`);
-    expect(deriveDiscussionTitle("  ")).toBe("New discussion");
-    expect(deriveDiscussionTitle()).toBe("New discussion");
+    expect(deriveDiscussionTitle("  ")).toBe("New chat");
+    expect(deriveDiscussionTitle()).toBe("New chat");
   });
 });
 

@@ -73,7 +73,7 @@ export function NewDiscussionForm({
             onChange={onRepoChange}
           />
           <p className="text-xs text-muted-foreground">
-            Leave blank to start a general discussion without a repository.
+            Leave blank to start a general chat without a repository.
           </p>
         </div>
         <label className="block space-y-1">
@@ -90,7 +90,7 @@ export function NewDiscussionForm({
             <span>Initial prompt</span>
             <textarea
               className={`${FIELD_CLASSES} min-h-24 py-1.5 sm:min-h-28`}
-              placeholder="What do you want to discuss?"
+              placeholder="What do you want to chat about?"
               required
               value={prompt}
               aria-invalid={showPromptError}
@@ -99,7 +99,7 @@ export function NewDiscussionForm({
             />
           </label>
           {showPromptError && (
-            <p className="text-xs text-destructive">Enter a prompt to start the discussion.</p>
+            <p className="text-xs text-destructive">Enter a prompt to start the chat.</p>
           )}
         </div>
         {submitError !== null && (
@@ -116,7 +116,7 @@ export function NewDiscussionForm({
           </DialogClose>
           <Button type="submit" disabled={submitting || promptBlank}>
             {submitting ? <Loader2 className="animate-spin" /> : <MessageSquarePlus />}
-            Start discussion
+            Start chat
           </Button>
         </DialogFooter>
       </fieldset>
@@ -195,7 +195,7 @@ export function NewDiscussionDialog({ recentRepos, onCreated }: NewDiscussionDia
       <DialogTrigger asChild>
         <Button size="sm">
           <MessageSquarePlus />
-          New Discussion
+          New Chat
         </Button>
       </DialogTrigger>
       <DialogContent
@@ -212,7 +212,7 @@ export function NewDiscussionDialog({ recentRepos, onCreated }: NewDiscussionDia
         }}
       >
         <DialogHeader>
-          <DialogTitle>New discussion</DialogTitle>
+          <DialogTitle>New chat</DialogTitle>
           <DialogDescription>
             Brainstorm before planning, with or without a repository.
           </DialogDescription>

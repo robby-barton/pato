@@ -73,7 +73,7 @@ export const DiscussionSchema = z
   });
 export type Discussion = z.infer<typeof DiscussionSchema>;
 
-const DEFAULT_TITLE = "New discussion";
+const DEFAULT_TITLE = "New chat";
 const MAX_TITLE_LENGTH = 60;
 const RESTART_ERROR = "Server restarted during turn";
 

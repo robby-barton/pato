@@ -217,6 +217,22 @@ describe("RunDiscussTab threads", () => {
   });
 });
 
+describe("RunDiscussTab loading", () => {
+  test("says that chats are loading, then why they failed to load", async () => {
+    serve(() => Response.json({ error: "Store is unreadable" }, { status: 500 }));
+    const props = { detail: detail(), subscribe: () => () => {} };
+    expect(renderToStaticMarkup(createElement(RunDiscussTab, props))).toContain("Loading chats…");
+
+    const render = mount(RunDiscussTab, props);
+    render();
+    await settle();
+
+    expect(renderToStaticMarkup(render() as React.ReactElement)).toContain(
+      "Failed to load chats: Store is unreadable",
+    );
+  });
+});
+
 describe("RunDiscussTab new threads", () => {
   const created = thread("d9", { status: "running", updatedAt: "2026-03-01" });
 
@@ -422,13 +438,30 @@ describe("RunDiscussEmptyState", () => {
         createElement(RunDiscussEmptyState, { sending, failure, onSend: () => {} }),
       );
 
+    expect(html(true, null)).toContain("Ask about this run to start a chat.");
+    expect(html(true, null)).toContain("Starting chat…");
+    expect(html(false, { message: "boom", draft: "Keep me" })).toContain(
+      "Failed to start chat: boom",
+    );
     expect(html(true, null).match(/<button[^>]*disabled=""/g)).toHaveLength(4);
     expect(html(false, { message: "boom", draft: "Keep me" })).toContain("Keep me</textarea>");
   });
 });
 
-describe("RunControlRoom Discuss tab", () => {
-  test("renders Pipeline, Diff, and Discuss tabs for the loaded run", async () => {
+describe("RunControlRoom Chat tab", () => {
+  test("links back to all tasks", () => {
+    const html = renderToStaticMarkup(
+      createElement(RunControlRoom, {
+        runId: "k3x9",
+        refreshKey: 0,
+        onRefresh: () => {},
+        subscribe: () => () => {},
+      }),
+    );
+    expect(html).toMatch(/<a [^>]*href="#\/"[^>]*>(<svg.*?<\/svg>)All tasks<\/a>/);
+  });
+
+  test("renders Pipeline, Diff, and Chat tabs for the loaded run", async () => {
     const run = detail();
     serve((_method, url) => (url.endsWith("/logs") ? { logs: [] } : run));
     const subscribe: SubscribeEvents = () => () => {};
@@ -445,9 +478,9 @@ describe("RunControlRoom Discuss tab", () => {
     expect(findElements(tree, TabsTrigger).map((tab) => [tab.value, tab.children])).toEqual([
       ["pipeline", "Pipeline"],
       ["diff", "Diff"],
-      ["discuss", "Discuss"],
+      ["chat", "Chat"],
     ]);
-    const content = findElements(tree, TabsContent).find((tab) => tab.value === "discuss");
+    const content = findElements(tree, TabsContent).find((tab) => tab.value === "chat");
     expect(find(content!.children, RunDiscussTab)).toEqual({ detail: run, subscribe });
   });
 });

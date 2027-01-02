@@ -215,7 +215,7 @@ describe("live turn", () => {
   });
 
   test("shows the empty state only before the first turn", () => {
-    expect(renderChat({ messages: [] })).toContain("Ask a question to start");
+    expect(renderChat({ messages: [] })).toContain("Ask a question to start the chat.");
     const custom = renderToStaticMarkup(
       createElement(DiscussionChat, {
         ...chatProps({ messages: [] }),

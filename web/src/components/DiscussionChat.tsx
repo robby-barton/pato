@@ -1,4 +1,4 @@
-/** The streaming chat of one discussion, shared by the Discussions workspace and the run view. */
+/** The streaming chat of one discussion, shared by the Chats workspace and the run view. */
 import { cn } from "cn";
 import { ArrowDown, Check, Loader2, RotateCcw, Send, Square, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -101,7 +101,7 @@ export function DiscussionTranscript({
   if (!running && discussion.messages.length === 0) {
     return (
       emptyState ?? (
-        <p className="text-sm text-muted-foreground">Ask a question to start the discussion.</p>
+        <p className="text-sm text-muted-foreground">Ask a question to start the chat.</p>
       )
     );
   }

@@ -1,4 +1,4 @@
-/** The run view's Discuss tab: run-scoped discussion threads and their plan handoffs. */
+/** The run view's Chat tab: run-scoped chat threads and their plan handoffs. */
 import { cn } from "cn";
 import { ListPlus, Loader2, PencilLine, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -33,7 +33,7 @@ export function RunDiscussEmptyState({
 }) {
   return (
     <div className="space-y-3">
-      <p className="text-muted-foreground">Ask about this run to start a discussion.</p>
+      <p className="text-muted-foreground">Ask about this run to start a chat.</p>
       <div className="flex flex-wrap gap-2">
         {QUICK_START_PROMPTS.map((prompt) => (
           <Button
@@ -51,12 +51,12 @@ export function RunDiscussEmptyState({
       {sending && (
         <p role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <Loader2 className="size-3 animate-spin" />
-          Starting discussion…
+          Starting chat…
         </p>
       )}
       {failure && (
         <p role="alert" className="text-xs wrap-anywhere text-destructive">
-          Failed to start discussion: {failure.message}
+          Failed to start chat: {failure.message}
         </p>
       )}
       {/* The composer clears itself on send, so a failure remounts it with the prompt. */}
@@ -207,10 +207,10 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
   }, [runId, loadKey]);
 
   if (discussions === null) {
-    if (loadError === null) return <p className="text-muted-foreground">Loading discussions…</p>;
+    if (loadError === null) return <p className="text-muted-foreground">Loading chats…</p>;
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 text-destructive">
-        <span className="min-w-0 wrap-anywhere">Failed to load discussions: {loadError}</span>
+        <span className="min-w-0 wrap-anywhere">Failed to load chats: {loadError}</span>
         <Button variant="outline" size="sm" onClick={() => setLoadKey((key) => key + 1)}>
           Retry
         </Button>

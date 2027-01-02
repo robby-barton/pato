@@ -6,10 +6,10 @@ export type Route =
   | { view: "run"; runId: string }
   | { view: "discussions"; discussionId?: string };
 
-/** Anything other than `#/runs/<id>` or `#/discussions[/<id>]` is the runs list. */
+/** Anything other than `#/runs/<id>`, `#/chats[/<id>]`, or legacy `#/discussions[/<id>]` is the runs list. */
 export function parseHashRoute(hash: string): Route {
-  if (/^#\/discussions\/?$/.test(hash)) return { view: "discussions" };
-  const [, section, encoded] = /^#\/(runs|discussions)\/([^/]+)\/?$/.exec(hash) ?? [];
+  if (/^#\/(chats|discussions)\/?$/.test(hash)) return { view: "discussions" };
+  const [, section, encoded] = /^#\/(runs|chats|discussions)\/([^/]+)\/?$/.exec(hash) ?? [];
   if (encoded) {
     try {
       const id = decodeURIComponent(encoded);
@@ -28,9 +28,7 @@ export function runRouteHash(runId: string): string {
 }
 
 export function discussionsRouteHash(discussionId?: string): string {
-  return discussionId === undefined
-    ? "#/discussions"
-    : `#/discussions/${encodeURIComponent(discussionId)}`;
+  return discussionId === undefined ? "#/chats" : `#/chats/${encodeURIComponent(discussionId)}`;
 }
 
 function subscribe(onChange: () => void): () => void {

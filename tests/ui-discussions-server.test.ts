@@ -382,9 +382,9 @@ describe("discussion turns", () => {
     expect(otherOnly.discussionEvents()).toEqual([]);
     await waitFor(() => pushed.length === 1);
     expect(pushed[0]).toEqual({
-      title: "Discussion reply ready",
+      title: "Chat reply ready",
       body: "Widgets",
-      url: `/#/discussions/${id}`,
+      url: `/#/chats/${id}`,
       tag: `pato-discussion-${id}`,
     });
     expect(piArgs[0]![piArgs[0]!.indexOf("--tools") + 1]).toBe("read,grep,find,ls");
