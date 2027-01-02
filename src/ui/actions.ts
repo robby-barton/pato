@@ -2,7 +2,15 @@
  * Control-plane actions for the `pato ui` HTTP API. Each action validates the run, takes an
  * in-memory lock and calls the same engine helpers as the CLI, without spawning `pato`.
  */
-import { accessSync, constants, mkdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  type Dirent,
+  mkdirSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
@@ -35,7 +43,8 @@ import { createInitialPlanningState, getPlanLogPath, runPlanner } from "../engin
 import { executePrunePlan, formatPruneJson, type PruneResult } from "../engine/prune-exec.ts";
 import { buildPrunePlan, type PruneOptions, parseDurationMs } from "../engine/prune-plan.ts";
 import { readStateFile, writeStateAtomic } from "../engine/runner.ts";
-import { type ReposMap, type StateFile, ThinkingLevelSchema } from "../schemas.ts";
+import type { SyncRunResult } from "../engine/sync.ts";
+import { type ReposMap, type StateFile, type SyncState, ThinkingLevelSchema } from "../schemas.ts";
 import { type ResolvedUiRun, resolveUiRun, UiApiError } from "./runs.ts";
 
 export class ActionLockManager {
@@ -252,6 +261,83 @@ function recordPlanFailure(runDir: string, err: unknown): void {
   }
 }
 
+/** Records the latest sync, so that clients returning to the run can follow it. */
+function recordSyncState(runDir: string, sync: SyncState): void {
+  try {
+    const statePath = join(runDir, "state.json");
+    writeStateAtomic(statePath, { ...readStateFile(statePath), sync });
+  } catch {
+    // Best-effort: recording must never change the outcome of the sync.
+  }
+}
+
+function finishedSyncState(result: SyncRunResult, startedAt: string): SyncState {
+  const ok =
+    result.ok ?? !result.repos.some((r) => r.status === "failed" || r.status === "conflict");
+  return {
+    status: ok ? "completed" : "failed",
+    strategy: result.strategy,
+    started_at: startedAt,
+    finished_at: new Date().toISOString(),
+    ok,
+    repos: result.repos.map((repo) => ({
+      alias: repo.alias,
+      status: repo.status,
+      base_branch: repo.baseBranch,
+      feature_branch: repo.featureBranch,
+      previous_sha: repo.previousSha,
+      new_sha: repo.newSha,
+      conflicted_files: repo.conflictedFiles,
+      resolved_files: repo.resolvedFiles,
+      error: repo.error,
+    })),
+    sync_log: result.syncLogPath ?? null,
+    error: null,
+    pid: null,
+  };
+}
+
+function isOtherLivePid(pid: number | null | undefined): boolean {
+  return pid != null && pid !== process.pid && isPidAlive(pid);
+}
+
+/**
+ * Fails the syncs left `running` by a process that is gone, such as an earlier server.
+ * Returns how many were updated.
+ */
+export function reconcileStaleSyncs(runsRoot: string): number {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(runsRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let reconciled = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const statePath = join(runsRoot, entry.name, "state.json");
+      const state = readStateFile(statePath);
+      if (state.sync?.status !== "running" || isOtherLivePid(state.sync.pid)) continue;
+      writeStateAtomic(statePath, {
+        ...state,
+        sync: {
+          ...state.sync,
+          status: "failed",
+          ok: false,
+          finished_at: new Date().toISOString(),
+          pid: null,
+          error: "Sync was interrupted by a server restart",
+        },
+      });
+      reconciled++;
+    } catch {
+      // A corrupt or unwritable run must not keep the server from starting.
+    }
+  }
+  return reconciled;
+}
+
 /** The git root and base branch to plan against, checked before a run directory is reserved. */
 async function resolvePlanRepo(repoPath: string, requestedBase: string | undefined) {
   const invalid = (reason: string) => new UiApiError(400, "INVALID_REPO", reason);
@@ -360,6 +446,9 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
         throw invalidState("sync", run.runId, `status is "${status}"`);
       }
       requireNoLivePid("sync", run);
+      if (run.state.sync?.status === "running" && isOtherLivePid(run.state.sync.pid)) {
+        throw invalidState("sync", run.runId, "a sync is already running");
+      }
       const activeTask = Object.entries(tasks).find(([, task]) =>
         STALE_ACTIVE_TASK_STATUSES.has(task.status),
       );
@@ -368,9 +457,40 @@ export function createUiActionDispatcher(options: UiActionDispatcherOptions) {
         throw invalidState("sync", run.runId, `task "${taskId}" is "${task.status}"`);
       }
       return withRunLock(run.runId, async () => {
+        const strategy = body.strategy ?? "rebase";
+        const startedAt = new Date().toISOString();
+        // A dry run changes nothing, so it leaves the last real sync in place.
+        const record = (sync: SyncState) => {
+          if (body.dryRun !== true) recordSyncState(run.runDir, sync);
+        };
+        const unfinished = {
+          strategy,
+          started_at: startedAt,
+          repos: [],
+          sync_log: null,
+        };
+        record({
+          ...unfinished,
+          status: "running",
+          finished_at: null,
+          ok: null,
+          error: null,
+          pid: process.pid,
+        });
         const result = await asActionFailure(() =>
           handlers.sync({ ...engineOptions(run), ...body }),
-        );
+        ).catch((err) => {
+          record({
+            ...unfinished,
+            status: "failed",
+            finished_at: new Date().toISOString(),
+            ok: false,
+            error: errorMessage(err),
+            pid: null,
+          });
+          throw err;
+        });
+        record(finishedSyncState(result, startedAt));
         return { status: 200, body: { ...toSyncJson(result), run_id: run.runId } };
       });
     },

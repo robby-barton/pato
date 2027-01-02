@@ -485,6 +485,78 @@ describe("actions", () => {
   });
 });
 
+describe("sync state", () => {
+  /** Reads the event stream until a `run_updated` frame reports this sync status. */
+  function syncStatusReader(body: ReadableStream<Uint8Array>) {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    return async (status: string): Promise<void> => {
+      const frame = new RegExp(`event: run_updated\\ndata: .*"sync_status":"${status}".*\\n\\n`);
+      while (!frame.test(buffer)) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error(`Stream ended before sync_status "${status}"`);
+        buffer += decoder.decode(value, { stream: true });
+      }
+      buffer = buffer.slice(buffer.search(frame)).replace(frame, "");
+    };
+  }
+
+  test.each([
+    ["completed", true, 200],
+    ["failed", false, 409],
+  ] as const)("streams run_updated from running to %s", async (status, succeeds, httpStatus) => {
+    const runsDir = tempDir();
+    writeRun(runsDir);
+    const engine = Promise.withResolvers<Awaited<ReturnType<UiActionHandlers["sync"]>>>();
+    const handle = start(runsDir, { actions: { sync: () => engine.promise } });
+    const events = await fetch(`${handle.url}/api/events?runId=${RUN_ID}`);
+    const untilSyncStatus = syncStatusReader(events.body!);
+
+    const response = post(handle, `/api/runs/${RUN_ID}/sync`, '{"strategy":"merge"}');
+    await untilSyncStatus("running");
+    const detail = await (await fetch(`${handle.url}/api/runs/${RUN_ID}`)).json();
+    expect(detail.state.sync).toMatchObject({
+      status: "running",
+      strategy: "merge",
+      started_at: expect.any(String),
+      pid: process.pid,
+    });
+
+    if (succeeds) {
+      engine.resolve({
+        runId: RUN_ID,
+        strategy: "merge",
+        dryRun: false,
+        ok: true,
+        repos: [],
+        syncLogPath: null,
+      });
+    } else engine.reject(new Error("engine detail"));
+    await untilSyncStatus(status);
+    expect((await response).status).toBe(httpStatus);
+  });
+
+  test("starting the server fails a sync interrupted by a restart", async () => {
+    const runsDir = tempDir();
+    const sync = {
+      status: "running" as const,
+      strategy: "rebase" as const,
+      started_at: "2026-03-01T02:00:00.000Z",
+      pid: null,
+    };
+    const statePath = join(writeRun(runsDir, { sync }), "state.json");
+
+    start(runsDir);
+
+    expect(readStateFile(statePath).sync).toMatchObject({
+      status: "failed",
+      ok: false,
+      error: "Sync was interrupted by a server restart",
+    });
+  });
+});
+
 describe("pull requests", () => {
   const CREATE = `/api/runs/${RUN_ID}/pr`;
   const MERGE = `/api/runs/${RUN_ID}/pr/merge`;
