@@ -128,6 +128,7 @@ export interface StateFile {
   planning_error?: string | null;
   plan_log?: string | null;
   discussion_id?: string;
+  auto_pr?: boolean;
   e2e_gates: E2eGatesState;
   pid: number | null;
   started_at: string;
@@ -262,6 +263,7 @@ export interface PlanRunRequest {
   base?: string;
   thinking?: ThinkingLevel;
   autoApprove?: boolean;
+  autoPr?: boolean;
   discussionId?: string;
 }
 
@@ -279,6 +281,7 @@ export interface ReposResponse {
 
 export interface UiConfigResponse {
   auto_approve: boolean;
+  auto_pr: boolean;
 }
 
 export interface PlanRunResponse {

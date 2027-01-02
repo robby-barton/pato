@@ -62,6 +62,32 @@ export function AutoApproveField({
   );
 }
 
+export function AutoPrField({
+  checked,
+  enabledGlobally,
+  onChange,
+}: {
+  checked: boolean;
+  enabledGlobally: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="space-y-1">
+      <label className="flex items-center gap-2">
+        <input
+          type="checkbox"
+          className="size-4 accent-primary"
+          checked={checked}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        Auto-create PRs
+        {enabledGlobally && <span className="text-muted-foreground">(enabled globally)</span>}
+      </label>
+      <p className="text-xs text-muted-foreground">Applies to repos with valid remotes.</p>
+    </div>
+  );
+}
+
 /** The dialog's form; `children` are the fields between the repository picker and the footer. */
 export function NewPlanForm({
   repos,
@@ -154,6 +180,9 @@ export function NewPlanDialog({
   const [globalAutoApprove, setGlobalAutoApprove] = useState(false);
   const [autoApproveOverride, setAutoApproveOverride] = useState<boolean>();
   const autoApprove = autoApproveOverride ?? globalAutoApprove;
+  const [globalAutoPr, setGlobalAutoPr] = useState(false);
+  const [autoPrOverride, setAutoPrOverride] = useState<boolean>();
+  const autoPr = autoPrOverride ?? globalAutoPr;
   const streaming = Boolean(synthesis?.active);
   const promptError = promptTouched && !streaming ? validatePlanPrompt(prompt) : null;
   const lastSyncedSynthesisText = useRef<string | null>(null);
@@ -165,13 +194,18 @@ export function NewPlanDialog({
     repoTouched.current = Boolean(initialRepo);
     if (initialPrompt !== undefined) setPrompt(initialPrompt);
     setAutoApproveOverride(undefined);
+    setAutoPrOverride(undefined);
     setPromptTouched(false);
     setSubmitError(null);
     const controller = new AbortController();
     setGlobalAutoApprove(false);
+    setGlobalAutoPr(false);
     fetchUiConfig(controller.signal).then(
-      (config) => setGlobalAutoApprove(config.auto_approve),
-      () => {}, // The default only pre-fills the checkbox, so a failure never blocks planning.
+      (config) => {
+        setGlobalAutoApprove(config.auto_approve);
+        setGlobalAutoPr(config.auto_pr);
+      },
+      () => {}, // The defaults only pre-fill the checkboxes, so a failure never blocks planning.
     );
     setFetchedRepos(null);
     setReposLoading(true);
@@ -229,6 +263,7 @@ export function NewPlanDialog({
           base,
           thinking,
           autoApprove: autoApproveOverride,
+          autoPr: autoPrOverride,
           discussionId,
         }),
       );
@@ -237,6 +272,7 @@ export function NewPlanDialog({
       setBase("");
       setThinking("");
       setAutoApproveOverride(undefined);
+      setAutoPrOverride(undefined);
       onCreated(result);
     } catch (err) {
       setSubmitError(getErrorMessage(err));
@@ -354,6 +390,11 @@ export function NewPlanDialog({
             checked={autoApprove}
             enabledGlobally={globalAutoApprove}
             onChange={setAutoApproveOverride}
+          />
+          <AutoPrField
+            checked={autoPr}
+            enabledGlobally={globalAutoPr}
+            onChange={setAutoPrOverride}
           />
           {submitError !== null && (
             <p

@@ -77,10 +77,10 @@ describe("api", () => {
   });
 
   test("fetchUiConfig GETs /api/config with the signal and returns the body", async () => {
-    stubFetch(() => Response.json({ auto_approve: true }));
+    stubFetch(() => Response.json({ auto_approve: true, auto_pr: false }));
     const { signal } = new AbortController();
 
-    expect(await fetchUiConfig(signal)).toEqual({ auto_approve: true });
+    expect(await fetchUiConfig(signal)).toEqual({ auto_approve: true, auto_pr: false });
 
     expect(calls.map((call) => call.url)).toEqual(["/api/config"]);
     expect(calls[0]?.init?.method).toBeUndefined();
@@ -302,6 +302,18 @@ describe("api mutations", () => {
     expect(sent()).toEqual([
       post("/api/runs/plan", { prompt: "Add search", repo: "/work/app", autoApprove: true }),
       post("/api/runs/plan", { prompt: "Add filters", repo: "/work/web", autoApprove: false }),
+    ]);
+  });
+
+  test("planRun sends an explicit autoPr override of either value", async () => {
+    stubFetch(() => Response.json({ ok: true }, { status: 202 }));
+
+    await planRun({ prompt: "Add search", repo: "/work/app", autoPr: true });
+    await planRun({ prompt: "Add filters", repo: "/work/web", autoPr: false });
+
+    expect(sent()).toEqual([
+      post("/api/runs/plan", { prompt: "Add search", repo: "/work/app", autoPr: true }),
+      post("/api/runs/plan", { prompt: "Add filters", repo: "/work/web", autoPr: false }),
     ]);
   });
 
