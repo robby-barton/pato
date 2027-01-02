@@ -23,6 +23,8 @@ export type LogFormat = "jsonl" | "text";
 export type ModelStatus = "detected" | "no_model_response" | "not_applicable";
 export type PrState = "open" | "draft" | "merged" | "closed";
 export type PrMergeMethod = "squash" | "merge" | "rebase";
+export type SyncStatus = "running" | "completed" | "failed";
+export type SyncRepoStatus = "up_to_date" | "synced" | "resolved" | "conflict" | "failed";
 
 export interface PrMetadata {
   url: string;
@@ -56,6 +58,7 @@ export interface UiRunSummary {
   merged_at: string | null;
   pr?: PrMetadata | null;
   prs?: Record<string, PrMetadata>;
+  sync_status?: SyncStatus;
 }
 
 export interface ReviewAttemptRecord {
@@ -118,6 +121,31 @@ export interface E2eGatesState extends RepoE2eGatesState {
   repos?: Record<string, RepoE2eGatesState>;
 }
 
+export interface SyncRepoState {
+  alias: string;
+  status: SyncRepoStatus;
+  base_branch: string;
+  feature_branch: string;
+  previous_sha: string | null;
+  new_sha: string | null;
+  conflicted_files: string[];
+  resolved_files: string[];
+  error?: string;
+}
+
+/** The latest `pato sync` of a run; earlier syncs are not kept. */
+export interface SyncState {
+  status: SyncStatus;
+  strategy: SyncStrategy;
+  started_at: string;
+  finished_at: string | null;
+  ok: boolean | null;
+  repos: SyncRepoState[];
+  sync_log?: string | null;
+  error?: string | null;
+  pid?: number | null;
+}
+
 export interface StateFile {
   run_id: string;
   repo_root?: string;
@@ -142,6 +170,7 @@ export interface StateFile {
   pr_created_at?: string | null;
   pr?: PrMetadata | null;
   prs?: Record<string, PrMetadata>;
+  sync?: SyncState | null;
   tasks: Record<string, TaskState>;
 }
 
@@ -312,7 +341,7 @@ export interface SyncRunRepoResult {
   path: string;
   base_branch: string;
   feature_branch: string;
-  status: "up_to_date" | "synced" | "resolved" | "conflict" | "failed";
+  status: SyncRepoStatus;
   previous_sha: string | null;
   new_sha: string | null;
   conflicted_files: string[];

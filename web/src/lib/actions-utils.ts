@@ -1,4 +1,5 @@
 /** Pure helpers for the run action bar and dialogs. */
+import { formatTimestamp } from "./format.ts";
 import type {
   CreateRunPrRequest,
   MergeRunPrRequest,
@@ -8,6 +9,7 @@ import type {
   PruneRunsRequest,
   RunPrChecksResponse,
   StateFile,
+  SyncState,
   ThinkingLevel,
   UiDisplayStatus,
   UiRunDetail,
@@ -155,6 +157,83 @@ export function buildMergePrRequest(
 
 export function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+export interface ActionBarFeedback {
+  variant: "info" | "success" | "error";
+  message: string;
+  dismissible: boolean;
+}
+
+export interface LocalActionFeedback {
+  variant: "success" | "error";
+  message: string;
+  /** Set for sync feedback only: the persisted sync key when the sync was submitted. */
+  syncKeyAtSubmit?: string | null;
+}
+
+export function isRunSyncing(detail: Pick<UiRunDetail, "state">): boolean {
+  return detail.state.sync?.status === "running";
+}
+
+/** Changes whenever a new sync starts or the current one finishes. */
+export function getSyncStateKey(sync: SyncState | null | undefined): string | null {
+  return sync ? `${sync.status}:${sync.started_at}:${sync.finished_at ?? ""}` : null;
+}
+
+export function formatSyncStateFeedback(sync: SyncState): ActionBarFeedback {
+  if (sync.status === "running") {
+    const started = formatTimestamp(sync.started_at);
+    return {
+      variant: "info",
+      message: `Sync in progress (${sync.strategy}) — started ${started}`,
+      dismissible: false,
+    };
+  }
+  const completed = sync.status === "completed";
+  let title = "Sync finished";
+  if (!completed) {
+    title = sync.repos.length > 0 ? "Sync finished with conflicts or failures" : "Sync failed";
+  }
+  if (sync.finished_at) title += ` · ${formatTimestamp(sync.finished_at)}`;
+  const lines = sync.repos.map((repo) => {
+    const details = [repo.error, repo.conflicted_files.join(", ")].filter(Boolean).join(" — ");
+    return `${repo.alias}: ${repo.status}${details && ` (${details})`}`;
+  });
+  return {
+    variant: completed ? "success" : "error",
+    message: [title, ...lines, ...(sync.error ? [sync.error] : [])].join("\n"),
+    dismissible: true,
+  };
+}
+
+/** The one banner to show: a running sync, then local feedback, then the last finished sync. */
+export function resolveActionBarFeedback({
+  detail,
+  inFlightAction,
+  localFeedback,
+  dismissedSyncKey,
+}: {
+  detail: Pick<UiRunDetail, "display_status" | "state">;
+  inFlightAction: string | null;
+  localFeedback: LocalActionFeedback | null;
+  dismissedSyncKey: string | null;
+}): ActionBarFeedback | null {
+  const { sync } = detail.state;
+  if (sync?.status === "running") return formatSyncStateFeedback(sync);
+  if (inFlightAction === "sync") {
+    return { variant: "info", message: "Sync in progress…", dismissible: false };
+  }
+  const syncKey = getSyncStateKey(sync);
+  if (localFeedback) {
+    const { variant, message, syncKeyAtSubmit } = localFeedback;
+    const superseded = syncKeyAtSubmit !== undefined && syncKey !== syncKeyAtSubmit;
+    if (!superseded) return { variant, message, dismissible: true };
+  }
+  if (sync && detail.display_status !== "merged" && syncKey !== dismissedSyncKey) {
+    return formatSyncStateFeedback(sync);
+  }
+  return null;
 }
 
 /** A blank `olderThan` is left out, so that no age filter applies. */
