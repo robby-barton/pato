@@ -121,6 +121,23 @@ async function initRepo(setup: RepoSetup = {}): Promise<string> {
   return repo;
 }
 
+/** Gives `repo` an `origin` whose `main` is one commit ahead; returns that commit. */
+async function advanceOrigin(repo: string): Promise<string> {
+  const bare = makeTempDir("pato-sync-cli-origin-");
+  await git(bare, "init", "--bare", "-b", "main");
+  await git(repo, "remote", "add", "origin", bare);
+  await git(repo, "push", "origin", "main");
+  const publisher = makeTempDir("pato-sync-cli-publisher-");
+  await git(publisher, "clone", bare, ".");
+  await git(publisher, "config", "user.name", "Pato Publisher");
+  await git(publisher, "config", "user.email", "publisher@example.com");
+  await git(publisher, "config", "commit.gpgsign", "false");
+  writeRepoFile(publisher, "remote.txt", "from origin\n");
+  await commitAll(publisher, "remote change");
+  await git(publisher, "push", "origin", "main");
+  return git(publisher, "rev-parse", "HEAD");
+}
+
 interface RunSetup {
   status?: RunStatus | "building" | "reviewing";
   pid?: number;
@@ -302,6 +319,31 @@ describe("pato sync", () => {
     expect((await git(repo, "rev-list", "--parents", "-1", "feature")).split(" ")).toHaveLength(2);
     const after = await snapshot(repo);
     expect({ ...after, refs: "" }).toEqual({ ...before, refs: "" });
+  });
+
+  test("fast-forwards the base branch from origin before syncing", async () => {
+    const repo = await initRepo();
+    const remoteSha = await advanceOrigin(repo);
+    const { runId } = writeRun({ default: repo });
+
+    const res = await pato(["sync", runId]);
+
+    expect(res.code).toBe(0);
+    expect(res.out).toContain("default: synced");
+    expect(await sha(repo, "main")).toBe(remoteSha);
+    expect(await containsMain(repo)).toBe(true);
+  });
+
+  test("--dry-run leaves refs unchanged when origin is ahead", async () => {
+    const repo = await initRepo();
+    await advanceOrigin(repo);
+    const { runId } = writeRun({ default: repo });
+    const before = await snapshot(repo);
+
+    const res = await pato(["sync", runId, "--dry-run"]);
+
+    expect(res.code).toBe(0);
+    expect(await snapshot(repo)).toEqual(before);
   });
 
   test("merges every repo of a multi-repo run when given a short ID", async () => {

@@ -1174,6 +1174,32 @@ describe("pato merge --resolve", () => {
     }
   }
 
+  test("does not fast-forward the base branch from origin when resolution fails", async () => {
+    const runId = "20261229-1008-merge-resolve-remote";
+    const featureBranch = `feat/${runId}`;
+    const { repoRoot, baseHead } = await createConflictRepo(featureBranch);
+    const bare = createTempDir("pato-merge-origin-");
+    await git(bare, ["init", "--bare", "-b", "main"]);
+    await git(repoRoot, ["remote", "add", "origin", bare]);
+    await git(repoRoot, ["push", "origin", "main"]);
+    const publisher = createTempDir("pato-merge-publisher-");
+    await git(publisher, ["clone", bare, "."]);
+    await git(publisher, ["config", "user.email", "publisher@example.com"]);
+    await git(publisher, ["config", "user.name", "Pato Publisher"]);
+    writeFileSync(join(publisher, "remote.txt"), "from origin\n", "utf-8");
+    await git(publisher, ["add", "-A"]);
+    await git(publisher, ["commit", "-m", "remote change"]);
+    expect((await git(publisher, ["push", "origin", "main"])).exitCode).toBe(0);
+    writeRunFixture({ runId, repoRoot, featureBranch });
+
+    const result = await mergeResolving(runId, [], giveUp);
+
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("No base branch was merged or modified.");
+    expect(await revParse(repoRoot, "refs/heads/main")).toBe(baseHead);
+    await expectNoLeftovers(repoRoot);
+  });
+
   async function createCleanRepo(featureBranch: string): Promise<string> {
     const repoRoot = await initRepo();
     await addFeatureCommits(repoRoot, featureBranch, { "feature.txt": "feature\n" });

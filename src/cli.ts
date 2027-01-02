@@ -4091,6 +4091,7 @@ async function resolveMergeConflicts(
     dryRun: true,
     resolveConflicts: false,
     runGates: false,
+    syncRemote: false,
   });
   const unchecked = probe.repos.find((repo) => repo.status === "failed");
   if (unchecked !== undefined) {
@@ -4141,6 +4142,7 @@ async function resolveMergeConflicts(
       resolveConflicts: true,
       runGates: true,
       dryRun: false,
+      syncRemote: false,
       rollbackAllOnFailure: true,
     });
     if (!result.ok) {

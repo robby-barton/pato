@@ -267,7 +267,8 @@ export const COMMAND_HELP_ENTRIES: readonly CommandHelpEntry[] = [
     usage: "pato sync <run-id> [options]",
     description:
       "Bring a run's feature branches up to date with their base branches in isolated\n" +
-      "worktrees. Nothing is merged into the base branch or pushed.",
+      "worktrees. Base branches are first fast-forwarded from their remote when one is\n" +
+      "configured (skipped with --dry-run). Nothing is merged into the base branch or pushed.",
     options: [
       {
         flag: "--strategy",
