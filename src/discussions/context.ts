@@ -24,6 +24,8 @@ export interface BuildDiscussionContextOptions {
   runsRoot: string;
   /** Upper bound on the run-scoped system prompt length. */
   maxContextChars?: number;
+  /** `"synthesize"` is for a tool-free turn: no exploration instructions or log paths. */
+  mode?: "chat" | "synthesize";
 }
 
 const DEFAULT_MAX_CONTEXT_CHARS = 16_000;
@@ -40,6 +42,12 @@ const GENERAL_INSTRUCTIONS = `You are an architecture and brainstorming partner.
 - This discussion is not attached to a repository: you have no codebase or file access.
 - Brainstorm, discuss tradeoffs, and recommend an approach.
 - Never fabricate file paths or claim to have inspected local code.`;
+
+const SYNTHESIS_INSTRUCTIONS = `You are writing a handoff document from a discussion.
+
+- You have no tool or file access.
+- Produce a self-contained handoff document solely from the provided context and transcript.
+- Never fabricate file paths.`;
 
 const ACTIVE_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "running",
@@ -192,6 +200,7 @@ function runPrompt(
   run: ResolvedUiRun,
   worktree: { cwd: string; usedWorktree: boolean },
   maxChars: number,
+  mode: NonNullable<BuildDiscussionContextOptions["mode"]>,
 ): string {
   const { runId, runDir, state, tasksFile } = run;
   const budget = (share: number) => Math.floor(maxChars * share);
@@ -201,13 +210,16 @@ function runPrompt(
   const specPath = join(runDir, "spec.md");
   const pr = prLines(state);
   const failures = failureSummaries(state).join("\n\n");
-  const logs = discoverRunLogs(runDir)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .map((log) => `- ${log.path}`)
-    .join("\n");
+  // Without tools there is nothing to read the logs with.
+  const logs =
+    mode === "chat" &&
+    discoverRunLogs(runDir)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .map((log) => `- ${log.path}`)
+      .join("\n");
 
   const sections = [
-    INSTRUCTIONS,
+    mode === "synthesize" ? SYNTHESIS_INSTRUCTIONS : INSTRUCTIONS,
     repository,
     `## Run
 
@@ -242,16 +254,18 @@ export async function buildDiscussionContext(
   options: BuildDiscussionContextOptions,
 ): Promise<DiscussionExecutionContext> {
   const { repoPath } = discussion;
+  const mode = options.mode ?? "chat";
   // Only general discussions have no repository.
   if (repoPath === undefined) {
     const sessionDir = dirname(discussion.piSessionPath);
     const cwd = existsSync(sessionDir) ? sessionDir : tmpdir();
-    return { cwd, usedWorktree: false, systemPrompt: GENERAL_INSTRUCTIONS };
+    const systemPrompt = mode === "synthesize" ? SYNTHESIS_INSTRUCTIONS : GENERAL_INSTRUCTIONS;
+    return { cwd, usedWorktree: false, systemPrompt };
   }
   const repository = await repoSection(repoPath);
   const run = discussion.scope === "run" ? findRun(options.runsRoot, discussion.runId!) : null;
   if (!run) {
-    const sections = [INSTRUCTIONS, repository];
+    const sections = [mode === "synthesize" ? SYNTHESIS_INSTRUCTIONS : INSTRUCTIONS, repository];
     if (discussion.scope === "run") {
       sections.push(
         `## Run\n\nRun ${discussion.runId} was pruned or deleted; its state and logs are no longer available.`,
@@ -261,5 +275,6 @@ export async function buildDiscussionContext(
   }
   const worktree = await resolveRunWorktreeCwd(repoPath, run.state, run.tasksFile);
   const maxChars = options.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS;
-  return { ...worktree, systemPrompt: runPrompt(repository, repoPath, run, worktree, maxChars) };
+  const systemPrompt = runPrompt(repository, repoPath, run, worktree, maxChars, mode);
+  return { ...worktree, systemPrompt };
 }

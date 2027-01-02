@@ -200,6 +200,83 @@ describe("resolveRunWorktreeCwd", () => {
   });
 });
 
+describe("synthesize mode", () => {
+  function expectSynthesisInstructions(systemPrompt: string): void {
+    expect(systemPrompt).toContain("no tool or file access");
+    expect(systemPrompt).toContain(
+      "self-contained handoff document solely from the provided context and transcript",
+    );
+    expect(systemPrompt).toContain("Never fabricate file paths");
+    expect(systemPrompt).not.toContain("Explore the code before answering");
+    expect(systemPrompt).not.toContain("strictly read-only");
+    expect(systemPrompt).not.toContain("brainstorming partner");
+  }
+
+  const synthesize = (discussion: Discussion) =>
+    buildDiscussionContext(discussion, { runsRoot, mode: "synthesize" });
+
+  test("replaces the general instructions and keeps the session cwd", async () => {
+    const discussion = createDiscussion(join(tmp, "discussions"), { scope: "general" });
+
+    const context = await synthesize(discussion);
+
+    expect(context.cwd).toBe(dirname(discussion.piSessionPath));
+    expectSynthesisInstructions(context.systemPrompt);
+    expect(context.systemPrompt).not.toContain("## Repository");
+  });
+
+  test("keeps the repository section for repo discussions", async () => {
+    const context = await synthesize(discuss("repo"));
+
+    expect(context.cwd).toBe(repo);
+    expectSynthesisInstructions(context.systemPrompt);
+    expect(context.systemPrompt).toContain("## Repository");
+    expect(context.systemPrompt).toContain(`Path: ${repo}`);
+    expect(context.systemPrompt).not.toContain("## Run");
+  });
+
+  test("keeps the repository section and notice for a pruned run", async () => {
+    const context = await synthesize(discuss("run"));
+
+    expectSynthesisInstructions(context.systemPrompt);
+    expect(context.systemPrompt).toContain("Checked-out branch: trunk");
+    expect(context.systemPrompt).toContain(`Run ${RUN_ID} was pruned or deleted`);
+  });
+
+  test("keeps run context but omits the run logs", async () => {
+    const worktree = await addWorktree("t2", "task/t2");
+    const state = makeState();
+    state.pr = { url: "https://github.com/acme/widgets/pull/42", number: 42, state: "draft" };
+    Object.assign(state.tasks.t2!, { status: "blocked", worktree, last_error: "gate lint failed" });
+    writeRun(state);
+    writeFileSync(join(runDir, "spec.md"), "Widgets must spin.\n");
+    const log = writeLog("daemon.log", "", "2027-01-01T00:00:00Z");
+
+    const context = await synthesize(discuss("run"));
+
+    expect(context.cwd).toBe(worktree);
+    expect(context.usedWorktree).toBe(true);
+    expectSynthesisInstructions(context.systemPrompt);
+    for (const expected of [
+      "## Repository",
+      "Name: widget-repo",
+      "## Run\n",
+      `Run ID: ${RUN_ID}`,
+      "## Pull requests",
+      "/pull/42 (draft)",
+      "## Goal (spec.md)\n\nWidgets must spin.",
+      "## Tasks",
+      "- t2 [blocked] Title of t2",
+      "## Latest failures",
+      "gate lint failed",
+    ]) {
+      expect(context.systemPrompt).toContain(expected);
+    }
+    expect(context.systemPrompt).not.toContain("## Run logs");
+    expect(context.systemPrompt).not.toContain(log);
+  });
+});
+
 describe("run-scoped context", () => {
   test("summarizes status, tasks, failures, PR, and log paths from the run worktree", async () => {
     const worktree = await addWorktree("t2", "task/t2");
