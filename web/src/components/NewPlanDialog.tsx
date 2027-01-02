@@ -21,10 +21,17 @@ import {
 } from "@/lib/actions-utils";
 import { type DiscoveredRepo, fetchRepos, fetchUiConfig, planRun } from "@/lib/api";
 import { fallbackRecentRepos, getDefaultSelectedRepo } from "@/lib/repo-picker-utils";
-import type { PlanRunResponse, ThinkingLevel } from "@/lib/types";
+import type { PlanRunResponse, SynthesisPhase, ThinkingLevel } from "@/lib/types";
+import type { DiscussionSynthesisState } from "@/lib/use-discussion-synthesis";
 
 export const FIELD_CLASSES =
   "w-full rounded-lg border border-input bg-transparent px-2.5 text-base pointer-fine:text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive disabled:opacity-50";
+
+const SYNTHESIS_PHASE_LABELS: Record<SynthesisPhase, string> = {
+  starting: "Starting...",
+  thinking: "Thinking...",
+  writing: "Drafting prompt...",
+};
 
 export function planDescription(autoApprove: boolean): string {
   return autoApprove
@@ -61,6 +68,7 @@ export function NewPlanForm({
   reposLoading,
   repo,
   submitting,
+  submitDisabled,
   onRepoChange,
   onSubmit,
   children,
@@ -69,6 +77,7 @@ export function NewPlanForm({
   reposLoading: boolean;
   repo: string;
   submitting: boolean;
+  submitDisabled?: boolean;
   onRepoChange: (repo: string) => void;
   onSubmit: (event: React.FormEvent) => void;
   children?: React.ReactNode;
@@ -93,7 +102,7 @@ export function NewPlanForm({
           <DialogClose asChild>
             <Button variant="outline">Cancel</Button>
           </DialogClose>
-          <Button type="submit" disabled={submitting || repoError !== null}>
+          <Button type="submit" disabled={submitting || submitDisabled || repoError !== null}>
             {submitting ? <Loader2 className="animate-spin" /> : <Plus />}
             Create plan
           </Button>
@@ -115,6 +124,8 @@ interface NewPlanDialogProps {
   /** Links the created run to the discussion that it came from. */
   discussionId?: string;
   hideTrigger?: boolean;
+  /** A prompt drafted from a discussion, streamed into the form. */
+  synthesis?: DiscussionSynthesisState;
 }
 
 export function NewPlanDialog({
@@ -126,6 +137,7 @@ export function NewPlanDialog({
   initialRepo,
   discussionId,
   hideTrigger,
+  synthesis,
 }: NewPlanDialogProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const isOpen = open ?? internalOpen;
@@ -142,7 +154,9 @@ export function NewPlanDialog({
   const [globalAutoApprove, setGlobalAutoApprove] = useState(false);
   const [autoApproveOverride, setAutoApproveOverride] = useState<boolean>();
   const autoApprove = autoApproveOverride ?? globalAutoApprove;
-  const promptError = promptTouched ? validatePlanPrompt(prompt) : null;
+  const streaming = Boolean(synthesis?.active);
+  const promptError = promptTouched && !streaming ? validatePlanPrompt(prompt) : null;
+  const lastSyncedSynthesisText = useRef<string | null>(null);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the form is pre-filled once per opening, so later prop changes must not overwrite the user's edits.
   useEffect(() => {
@@ -178,6 +192,23 @@ export function NewPlanDialog({
     return () => controller.abort();
   }, [isOpen]);
 
+  // Copies the streamed draft into the prompt, including its final text once the stream ends. Later
+  // renders leave the prompt alone, so edits made after that are kept.
+  useEffect(() => {
+    if (!isOpen) {
+      lastSyncedSynthesisText.current = null;
+      return;
+    }
+    const text = synthesis?.text;
+    // A finished draft is only taken if this opening saw it streaming.
+    if (text === undefined || (!synthesis?.active && lastSyncedSynthesisText.current === null)) {
+      return;
+    }
+    if (text === lastSyncedSynthesisText.current) return;
+    lastSyncedSynthesisText.current = text;
+    setPrompt(text);
+  }, [isOpen, synthesis?.active, synthesis?.text]);
+
   const setOpen = (next: boolean) => {
     setInternalOpen(next);
     onOpenChange?.(next);
@@ -185,6 +216,7 @@ export function NewPlanDialog({
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (streaming) return;
     setPromptTouched(true);
     if (validatePlanPrompt(prompt)) return;
     setSubmitting(true);
@@ -245,6 +277,7 @@ export function NewPlanDialog({
           reposLoading={reposLoading}
           repo={repo}
           submitting={submitting}
+          submitDisabled={streaming}
           onRepoChange={(path) => {
             repoTouched.current = true;
             setRepo(path);
@@ -257,13 +290,38 @@ export function NewPlanDialog({
               <textarea
                 className={`${FIELD_CLASSES} min-h-24 py-1.5 sm:min-h-28`}
                 placeholder="What should be built or changed?"
-                value={prompt}
+                value={synthesis?.active ? synthesis.text : prompt}
+                readOnly={streaming}
                 aria-invalid={promptError !== null}
                 onChange={(event) => setPrompt(event.target.value)}
                 onBlur={() => setPromptTouched(true)}
               />
             </label>
             {promptError !== null && <p className="text-xs text-destructive">{promptError}</p>}
+            {synthesis?.active && (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-3 animate-spin" />
+                <span className="flex-1">
+                  {SYNTHESIS_PHASE_LABELS[synthesis.phase ?? "starting"]}
+                </span>
+                <Button type="button" variant="outline" size="xs" onClick={synthesis.stop}>
+                  Stop
+                </Button>
+              </div>
+            )}
+            {!synthesis?.active && synthesis?.error && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-md bg-destructive/10 p-2 text-xs text-destructive"
+              >
+                <p className="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap">
+                  {synthesis.error}
+                </p>
+                <Button type="button" variant="outline" size="xs" onClick={synthesis.retry}>
+                  Retry
+                </Button>
+              </div>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="min-w-0 space-y-1">
