@@ -8,10 +8,11 @@ import { RevisePlanDialog } from "@/components/RevisePlanDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { getErrorMessage } from "@/lib/actions-utils";
-import { createDiscussion, fetchDiscussions, synthesizeDiscussion } from "@/lib/api";
+import { createDiscussion, fetchDiscussions } from "@/lib/api";
 import { mergeDiscussionListItem } from "@/lib/discussions-utils";
 import { runRouteHash } from "@/lib/router";
 import type { Discussion, SynthesisTarget, UiRunDetail } from "@/lib/types";
+import { useDiscussionSynthesis } from "@/lib/use-discussion-synthesis";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 
 export const QUICK_START_PROMPTS = [
@@ -75,8 +76,6 @@ export function RunDiscussToolbar({
   discussions,
   active,
   revisable,
-  synthesizing,
-  error,
   onSelect,
   onNew,
   onHandoff,
@@ -85,17 +84,14 @@ export function RunDiscussToolbar({
   active?: Discussion;
   /** Whether `pato replan` accepts the run. */
   revisable: boolean;
-  synthesizing: SynthesisTarget | null;
-  error: string | null;
   onSelect: (id: string) => void;
   onNew: () => void;
   onHandoff: (target: SynthesisTarget) => void;
 }) {
-  const blocked =
-    synthesizing !== null || active?.status === "running" || active?.messages.length === 0;
+  const blocked = active?.status === "running" || active?.messages.length === 0;
   const handoffButton = (target: SynthesisTarget, Icon: typeof ListPlus, label: string) => (
     <Button variant="outline" size="sm" disabled={blocked} onClick={() => onHandoff(target)}>
-      {synthesizing === target ? <Loader2 className="animate-spin" /> : <Icon />}
+      <Icon />
       {label}
     </Button>
   );
@@ -144,11 +140,6 @@ export function RunDiscussToolbar({
           ))}
         </div>
       )}
-      {error && (
-        <p role="alert" className="text-xs wrap-anywhere text-destructive">
-          {error}
-        </p>
-      )}
     </div>
   );
 }
@@ -167,11 +158,9 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
   const [loadKey, setLoadKey] = useState(0);
   const [sending, setSending] = useState(false);
   const [failure, setFailure] = useState<{ message: string; draft: string } | null>(null);
-  const [synthesizing, setSynthesizing] = useState<SynthesisTarget | null>(null);
-  const [handoffError, setHandoffError] = useState<string | null>(null);
-  const [revision, setRevision] = useState<string | null>(null);
+  const synthesis = useDiscussionSynthesis();
+  const [revisionOpen, setRevisionOpen] = useState(false);
   const [followUp, setFollowUp] = useState<{
-    prompt: string;
     repoPath: string | undefined;
     discussionId: string;
   } | null>(null);
@@ -223,7 +212,6 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
   const select = (id: string | null) => {
     setSelectedId(id);
     setFailure(null);
-    setHandoffError(null);
   };
 
   const start = async (initialMessage: string) => {
@@ -240,20 +228,11 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
     }
   };
 
-  const handoff = async (target: SynthesisTarget) => {
+  const handoff = (target: SynthesisTarget) => {
     if (!active) return;
-    const { id: discussionId, repoPath } = active;
-    setSynthesizing(target);
-    setHandoffError(null);
-    try {
-      const { prompt } = await synthesizeDiscussion(discussionId, target);
-      if (target === "revise") setRevision(prompt);
-      else setFollowUp({ prompt, repoPath, discussionId });
-    } catch (err) {
-      setHandoffError(getErrorMessage(err));
-    } finally {
-      setSynthesizing(null);
-    }
+    if (target === "revise") setRevisionOpen(true);
+    else setFollowUp({ repoPath: active.repoPath, discussionId: active.id });
+    synthesis.start(active.id, target);
   };
 
   return (
@@ -264,8 +243,6 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
           discussions={discussions}
           active={active}
           revisable={detail.state.status === "awaiting_approval"}
-          synthesizing={synthesizing}
-          error={handoffError}
           onSelect={select}
           onNew={() => select(null)}
           onHandoff={handoff}
@@ -279,18 +256,27 @@ export function RunDiscussTab({ detail, subscribe }: RunDiscussTabProps) {
         <RunDiscussEmptyState sending={sending} failure={failure} onSend={start} />
       )}
       <RevisePlanDialog
-        open={revision !== null}
-        onOpenChange={(open) => !open && setRevision(null)}
+        open={revisionOpen}
+        onOpenChange={(open) => {
+          if (open) return;
+          synthesis.cancel();
+          setRevisionOpen(false);
+        }}
         shortId={detail.short_id}
-        initialFeedback={revision ?? ""}
+        initialFeedback=""
+        synthesis={synthesis}
       />
       {followUp && (
         <NewPlanDialog
           open
           hideTrigger
-          onOpenChange={(open) => !open && setFollowUp(null)}
+          onOpenChange={(open) => {
+            if (open) return;
+            synthesis.cancel();
+            setFollowUp(null);
+          }}
+          synthesis={synthesis}
           recentRepos={followUp.repoPath ? [followUp.repoPath] : []}
-          initialPrompt={followUp.prompt}
           initialRepo={followUp.repoPath}
           discussionId={followUp.discussionId}
           onCreated={(created) => {

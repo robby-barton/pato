@@ -3,6 +3,7 @@ import * as React from "react";
 import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Discussion, UiRunDetail, UiSseEvent } from "../lib/types.ts";
+import type { DiscussionSynthesisState } from "../lib/use-discussion-synthesis.ts";
 import type { SubscribeEvents } from "../lib/use-event-stream.ts";
 import { DiscussionChat, DiscussionComposer } from "./DiscussionChat.tsx";
 import { NewPlanDialog } from "./NewPlanDialog.tsx";
@@ -88,20 +89,30 @@ function mount<P>(component: (props: P) => ReactNode, props: P) {
   const slots: unknown[] = [];
   let index = 0;
   let effects: Array<() => void> = [];
+  const slot = <T>(initial: () => T): [number, T] => {
+    const at = index++;
+    if (!(at in slots)) slots[at] = initial();
+    return [at, slots[at] as T];
+  };
+  type Effect = { deps?: unknown[]; cleanup?: unknown };
   const dispatcher = {
     useState(initial: unknown) {
-      const at = index++;
-      if (!(at in slots)) slots[at] = initial;
+      const [at, value] = slot(() => initial);
       const set = (next: unknown) => {
         slots[at] = typeof next === "function" ? next(slots[at]) : next;
       };
-      return [slots[at], set];
+      return [value, set];
     },
-    useEffect(effect: () => void, deps: unknown[]) {
-      const at = index++;
-      const previous = slots[at] as unknown[] | undefined;
-      if (!previous || deps.some((dep, i) => !Object.is(dep, previous[i]))) effects.push(effect);
-      slots[at] = deps;
+    useRef: (initial: unknown) => slot(() => ({ current: initial }))[1],
+    useCallback: (callback: unknown) => slot(() => callback)[1],
+    useEffect(effect: () => unknown, deps: unknown[]) {
+      const [, state] = slot<Effect>(() => ({}));
+      if (state.deps && deps.every((dep, i) => Object.is(dep, state.deps![i]))) return;
+      state.deps = deps;
+      effects.push(() => {
+        if (typeof state.cleanup === "function") state.cleanup();
+        state.cleanup = effect();
+      });
     },
   };
   return () => {
@@ -133,6 +144,42 @@ function serve(reply: (method: string, url: string) => unknown): Request[] {
     requests.push(init?.body ? [method, url, JSON.parse(String(init.body))] : [method, url]);
     const body = reply(method, url);
     return body instanceof Response ? body : Response.json(body);
+  }) as unknown as typeof fetch;
+  return requests;
+}
+
+interface SynthesisRequest {
+  url: string;
+  accept: string | null;
+  body: unknown;
+  signal: AbortSignal;
+  send: (event: string, data: unknown) => Promise<void>;
+}
+
+/** Leaves each synthesis stream open for the test to write to; aborting it errors the read. */
+function stubSynthesis(): SynthesisRequest[] {
+  const requests: SynthesisRequest[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const signal = init.signal!;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+    });
+    signal.addEventListener("abort", () => controller.error(signal.reason));
+    requests.push({
+      url,
+      accept: new Headers(init.headers).get("Accept"),
+      body: JSON.parse(String(init.body)),
+      signal,
+      async send(event, data) {
+        const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        controller.enqueue(new TextEncoder().encode(frame));
+        await settle();
+      },
+    });
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
   }) as unknown as typeof fetch;
   return requests;
 }
@@ -286,48 +333,97 @@ describe("RunDiscussTab new threads", () => {
 });
 
 describe("RunDiscussTab handoffs", () => {
-  const synthesized = { prompt: "Split t2 into two tasks" };
+  /** Clicks a handoff on a mounted tab, returning its dialog and synthesis requests. */
+  async function handoff(target: "plan" | "revise") {
+    const { render } = await mountTab([NEWEST]);
+    const requests = stubSynthesis();
+    const type = target === "plan" ? NewPlanDialog : RevisePlanDialog;
+    const dialog = () => find(render(), type);
+    const synthesis = () => dialog()!.synthesis as DiscussionSynthesisState;
+    expect(dialog()?.open ?? false).toBe(false);
+    call(toolbar(render()), "onHandoff", target);
+    const close = () => call(dialog(), "onOpenChange", false);
+    return { render, requests, dialog, synthesis, close };
+  }
 
-  test("opens the revise dialog with the synthesized feedback", async () => {
-    const { render, requests } = await mountTab([NEWEST], detail(), synthesized);
-    const before = render();
-    expect(toolbar(before)!.revisable).toBe(true);
-    expect(find(before, RevisePlanDialog)!.open).toBe(false);
+  test.each(["plan", "revise"] as const)(
+    "opens the %s dialog immediately and streams the synthesis into it",
+    async (target) => {
+      const { render, requests, dialog, synthesis, close } = await handoff(target);
 
-    await call(toolbar(before), "onHandoff", "revise");
-    const tree = render();
+      expect(dialog()!.open).toBe(true);
+      expect(synthesis()).toMatchObject({ active: true, phase: "starting", text: "" });
+      await settle();
+      expect(requests).toMatchObject([
+        {
+          url: "/api/discussions/d1/synthesize",
+          accept: "text/event-stream",
+          body: { target },
+        },
+      ]);
 
-    expect(requests.at(-1)).toEqual([
-      "POST",
-      "/api/discussions/d1/synthesize",
-      { target: "revise" },
-    ]);
-    expect(find(tree, RevisePlanDialog)).toMatchObject({
-      open: true,
-      shortId: "k3x9",
-      initialFeedback: synthesized.prompt,
-    });
-    expect(find(tree, NewPlanDialog)).toBeUndefined();
+      await requests[0]!.send("status", { phase: "thinking" });
+      expect(synthesis().phase).toBe("thinking");
+      await requests[0]!.send("status", { phase: "writing" });
+      await requests[0]!.send("delta", { delta: "Split " });
+      await requests[0]!.send("delta", { delta: "t2" });
+      expect(synthesis()).toMatchObject({ active: true, phase: "writing", text: "Split t2" });
 
-    call(find(tree, RevisePlanDialog), "onOpenChange", false);
-    expect(find(render(), RevisePlanDialog)!.open).toBe(false);
-  });
+      close();
+      await settle();
+      expect(requests[0]!.signal.aborted).toBe(true);
+      expect(dialog()?.open ?? false).toBe(false);
+      const other = target === "plan" ? RevisePlanDialog : NewPlanDialog;
+      expect(find(render(), other)?.open ?? false).toBe(false);
+    },
+  );
 
-  test("opens a pre-filled New Plan dialog and navigates to the created run", async () => {
-    const { render, requests } = await mountTab([NEWEST, OLDER], detail("completed"), synthesized);
+  test.each(["plan", "revise"] as const)(
+    "keeps the partial text of the %s dialog on Stop",
+    async (target) => {
+      const { requests, dialog, synthesis } = await handoff(target);
+      await settle();
+      await requests[0]!.send("delta", { delta: "Half a" });
+
+      synthesis().stop();
+      await settle();
+
+      expect(requests[0]!.signal.aborted).toBe(true);
+      expect(dialog()!.open).toBe(true);
+      expect(synthesis()).toMatchObject({ active: false, text: "Half a", error: null });
+    },
+  );
+
+  test.each(["plan", "revise"] as const)(
+    "shows a failure in the %s dialog and retries it",
+    async (target) => {
+      const { requests, dialog, synthesis } = await handoff(target);
+      await settle();
+
+      await requests[0]!.send("error", { error: "Synthesis timed out" });
+      expect(dialog()!.open).toBe(true);
+      expect(synthesis()).toMatchObject({ active: false, error: "Synthesis timed out" });
+
+      synthesis().retry();
+      expect(synthesis()).toMatchObject({ active: true, error: null });
+      await settle();
+      expect(requests[1]).toMatchObject({ url: requests[0]!.url, body: { target } });
+    },
+  );
+
+  test("links the follow-up plan to the thread and navigates to the created run", async () => {
+    const { render } = await mountTab([NEWEST, OLDER], detail("completed"));
+    stubSynthesis();
     call(toolbar(render()), "onSelect", "d2");
     expect(toolbar(render())!.revisable).toBe(false);
 
-    await call(toolbar(render()), "onHandoff", "plan");
-    const tree = render();
-
-    expect(requests.at(-1)).toEqual(["POST", "/api/discussions/d2/synthesize", { target: "plan" }]);
-    const dialog = find(tree, NewPlanDialog);
+    call(toolbar(render()), "onHandoff", "plan");
+    const dialog = find(render(), NewPlanDialog);
     expect(dialog).toMatchObject({
       open: true,
       hideTrigger: true,
-      initialPrompt: synthesized.prompt,
       initialRepo: "/work/d2-repo",
+      recentRepos: ["/work/d2-repo"],
       discussionId: "d2",
     });
 
@@ -341,17 +437,6 @@ describe("RunDiscussTab handoffs", () => {
     }
     expect(location.hash).toBe("#/runs/follow%20up");
   });
-
-  test("shows a synthesis failure inline without opening a dialog", async () => {
-    const error = Response.json({ error: "Synthesis timed out" }, { status: 500 });
-    const { render } = await mountTab([NEWEST], detail(), error);
-
-    await call(toolbar(render()), "onHandoff", "plan");
-    const tree = render();
-
-    expect(toolbar(tree)).toMatchObject({ synthesizing: null, error: "Synthesis timed out" });
-    expect(find(tree, NewPlanDialog)).toBeUndefined();
-  });
 });
 
 describe("RunDiscussToolbar", () => {
@@ -361,8 +446,6 @@ describe("RunDiscussToolbar", () => {
         discussions: [NEWEST],
         active: NEWEST,
         revisable: true,
-        synthesizing: null,
-        error: null,
         onSelect: () => {},
         onNew: () => {},
         onHandoff: () => {},
@@ -383,7 +466,6 @@ describe("RunDiscussToolbar", () => {
   test.each([
     ["the turn is running", { active: thread("d1", { status: "running" }) }],
     ["the thread is empty", { active: thread("d1", { messages: [] }) }],
-    ["a handoff is in flight", { synthesizing: "plan" as const }],
   ])("disables both handoffs while %s", (_case, props) => {
     const html = render(props);
     for (const label of handoffs) expect(button(html, label)).toContain('disabled=""');
