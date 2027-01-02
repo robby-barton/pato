@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -18,6 +20,7 @@ import {
   listDiscussions,
   updateDiscussion,
 } from "../src/discussions/store.ts";
+import { PiAdapter } from "../src/engine/adapters/pi.ts";
 import type { AgentAdapter } from "../src/engine/adapters/types.ts";
 import { runGit } from "../src/engine/git.ts";
 import { createInitialState, readStateFile, writeStateAtomic } from "../src/engine/runner.ts";
@@ -95,15 +98,16 @@ async function waitFor(done: () => boolean): Promise<void> {
   expect(done()).toBe(true);
 }
 
-function start(): UiServerHandle {
-  const synthesizeAdapter: AgentAdapter = {
-    name: "fake",
-    async run({ prompt }) {
-      const revise = prompt.includes("Revise Plan");
-      const rawOutput = revise ? "Split task two." : "# Widget plan\n\n## Goal\nCache.";
-      return { rawOutput, exitCode: 0, timedOut: false };
-    },
-  };
+const cannedSynthesis: AgentAdapter = {
+  name: "fake",
+  async run({ prompt }) {
+    const revise = prompt.includes("Revise Plan");
+    const rawOutput = revise ? "Split task two." : "# Widget plan\n\n## Goal\nCache.";
+    return { rawOutput, exitCode: 0, timedOut: false };
+  },
+};
+
+function start(synthesizeAdapter: AgentAdapter = cannedSynthesis): UiServerHandle {
   const handle = startUiServer({
     port: 0,
     host: "127.0.0.1",
@@ -447,6 +451,186 @@ describe("discussion turns", () => {
 
     await waitForIdle(id);
     expect(getDiscussion(dir, id)!.lastError).toBeUndefined();
+  });
+});
+
+/** A real Pi adapter around a shell script standing in for the `pi` executable. */
+function fakePi(script: string): PiAdapter {
+  const executable = join(tmp, "fake-pi");
+  writeFileSync(executable, `#!/bin/sh\ncat > /dev/null\n${script}\n`);
+  chmodSync(executable, 0o755);
+  return new PiAdapter({ executable, hardKillGraceMs: 200 });
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("synthesis streaming", () => {
+  const thinking = line({
+    type: "message_update",
+    assistantMessageEvent: { type: "thinking_start" },
+  });
+
+  const requestSynthesis = (
+    handle: UiServerHandle,
+    id: string,
+    { body = { target: "plan" }, accept = "text/event-stream", signal = streams.signal } = {},
+  ) =>
+    fetch(`${handle.url}/api/discussions/${id}/synthesize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: accept },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+  const frames = (text: string): SseEvent[] =>
+    text
+      .split("\n\n")
+      .filter(Boolean)
+      .map((frame) => {
+        const match = /^event: (.+)\ndata: (.+)$/.exec(frame)!;
+        return { event: match[1]!, data: JSON.parse(match[2]!) };
+      });
+
+  /** A synthesis that writes some text and then hangs, with a child of its own. */
+  async function hangingSynthesis() {
+    const pidsFile = join(tmp, "pids");
+    const handle = start(
+      fakePi(`sleep 30 &\necho "$$ $!" > '${pidsFile}'\n${delta("Partial.")}\nwait`),
+    );
+    const { id } = await createRepoDiscussion(handle, { initialMessage: "Plan widgets" });
+    await waitForIdle(id);
+    const pids = () =>
+      existsSync(pidsFile)
+        ? readFileSync(pidsFile, "utf-8").trim().split(" ").filter(Boolean).map(Number)
+        : [];
+    const waitForExit = async () => {
+      expect(pids()).toHaveLength(2);
+      await waitFor(() => !pids().some(isAlive));
+    };
+    return { handle, id, pids, waitForExit };
+  }
+
+  /** Reads until the first delta frame, so the agent is known to be running. */
+  async function readUntilDelta(res: Response): Promise<void> {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!text.includes("event: delta")) {
+      const { done, value } = await reader.read();
+      expect(done).toBe(false);
+      text += decoder.decode(value, { stream: true });
+    }
+    reader.releaseLock();
+  }
+
+  test("streams status, delta and done frames when the client accepts SSE", async () => {
+    const handle = start(fakePi([thinking, delta("# Cache"), delta(" widgets")].join("\n")));
+    const { id } = await createRepoDiscussion(handle, { initialMessage: "Plan widgets" });
+    await waitForIdle(id);
+
+    const res = await requestSynthesis(handle, id, { accept: "Text/Event-Stream, */*" });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(res.headers.get("cache-control")).toBe("no-cache");
+    expect(frames(await res.text())).toEqual([
+      { event: "status", data: { phase: "starting" } },
+      { event: "status", data: { phase: "thinking" } },
+      { event: "status", data: { phase: "writing" } },
+      { event: "delta", data: { delta: "# Cache" } },
+      { event: "delta", data: { delta: " widgets" } },
+      { event: "done", data: { prompt: "# Cache widgets", title: "Cache widgets" } },
+    ]);
+
+    const json = await requestSynthesis(handle, id, { accept: "application/json" });
+    expect(json.headers.get("content-type")).toStartWith("application/json");
+    expect(await json.json()).toEqual({ prompt: "# Cache widgets", title: "Cache widgets" });
+  });
+
+  test("ends the stream with an error frame when synthesis fails", async () => {
+    const failure = line({
+      type: "message_end",
+      message: { role: "assistant", content: "", stopReason: "error", errorMessage: "529 busy" },
+    });
+    const handle = start(fakePi(`${delta("Partial.")}\n${failure}`));
+    const { id } = await createRepoDiscussion(handle, { initialMessage: "Plan widgets" });
+    await waitForIdle(id);
+
+    const res = await requestSynthesis(handle, id);
+
+    expect(res.status).toBe(200);
+    expect(frames(await res.text()).slice(-2)).toEqual([
+      { event: "delta", data: { delta: "Partial." } },
+      { event: "error", data: { error: "Synthesis failed: 529 busy" } },
+    ]);
+  });
+
+  test("answers invalid requests with JSON errors even when SSE is accepted", async () => {
+    const handle = start();
+    const empty = await createRepoDiscussion(handle);
+    const busy = await createRepoDiscussion(handle);
+    piScript = HANG;
+    await api(handle, "POST", `/api/discussions/${busy.id}/messages`, { content: "Research" });
+
+    for (const [id, target, status] of [
+      ["missing", "plan", 404],
+      [busy.id, "plan", 409],
+      [empty.id, "plan", 400],
+      [empty.id, "ship", 400],
+    ] as const) {
+      const res = await requestSynthesis(handle, id, { body: { target } });
+      expect(res.status).toBe(status);
+      expect(res.headers.get("content-type")).toStartWith("application/json");
+      expect(await res.json()).toEqual({ error: expect.any(String) });
+    }
+  });
+
+  test("terminates the Pi process group when the client aborts a stream", async () => {
+    const { handle, id, waitForExit } = await hangingSynthesis();
+    const client = new AbortController();
+
+    await readUntilDelta(await requestSynthesis(handle, id, { signal: client.signal }));
+    client.abort();
+
+    await waitForExit();
+  });
+
+  test("terminates the Pi process group when the client aborts a JSON request", async () => {
+    const { handle, id, pids, waitForExit } = await hangingSynthesis();
+    const client = new AbortController();
+
+    const request = requestSynthesis(handle, id, {
+      accept: "application/json",
+      signal: client.signal,
+    }).catch((err: Error) => err.name);
+    await waitFor(() => pids().length === 2);
+    client.abort();
+
+    expect(await request).toBe("AbortError");
+    await waitForExit();
+  });
+
+  test("terminates the Pi process group when the server stops", async () => {
+    for (const accept of ["text/event-stream", "application/json"]) {
+      rmSync(join(tmp, "pids"), { force: true });
+      const { handle, id, pids, waitForExit } = await hangingSynthesis();
+
+      const request = requestSynthesis(handle, id, { accept })
+        .then((res) => res.text())
+        .catch(() => {});
+      await waitFor(() => pids().length === 2);
+      handle.stop();
+
+      await waitForExit();
+      await request;
+    }
   });
 });
 

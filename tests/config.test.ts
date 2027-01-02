@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -12,6 +12,8 @@ import {
   loadConfig,
   loadWorkspaces,
   resolveAutoApprove,
+  resolveChatConfig,
+  resolveChatPromoteConfig,
   resolveGlobalAutoApprove,
   resolveGlobalRepoRoots,
   resolveRepoConfig,
@@ -1787,5 +1789,134 @@ describe("engine.e2e_auto_heal", () => {
       }
     }
     expect(baseConfig.engine.e2e_auto_heal).toBe(!cliValue);
+  });
+});
+
+describe("chats config", () => {
+  let tempDir: string;
+  let globalConfigPath: string;
+  let repoRoot: string;
+  let gatesPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "pato-chats-config-test-"));
+    globalConfigPath = join(tempDir, "config.yaml");
+    repoRoot = join(tempDir, "repo");
+    mkdirSync(join(repoRoot, ".pato"), { recursive: true });
+    gatesPath = join(repoRoot, ".pato", "gates.yaml");
+    writeFileSync(
+      globalConfigPath,
+      `
+roles:
+  planner:
+    model: test/planner
+    thinking: high
+    idle_timeout_sec: 100
+`,
+    );
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const addGlobalChats = () =>
+    appendFileSync(
+      globalConfigPath,
+      `
+chats:
+  model: test/global-chat
+  idle_timeout_sec: 200
+  promote:
+    model: test/global-promote
+    thinking: low
+`,
+    );
+
+  const writeRepoChats = () =>
+    writeFileSync(
+      gatesPath,
+      `
+chats:
+  thinking: "off"
+  promote:
+    idle_timeout_sec: 400
+`,
+    );
+
+  const load = (root: string | null = repoRoot) =>
+    loadConfig({ globalConfigPath, repoRoot: root, warn: () => {} });
+
+  const merged = {
+    model: "test/global-chat",
+    thinking: "off" as const,
+    idle_timeout_sec: 200,
+    promote: { model: "test/global-promote", thinking: "low" as const, idle_timeout_sec: 400 },
+  };
+
+  test("stays undefined and resolves to the planner when not configured", () => {
+    const planner = { model: "test/planner", thinking: "high" as const, idleTimeoutSec: 100 };
+    for (const config of [load(), resolveRepoConfig(load(null), repoRoot, { warn: () => {} })]) {
+      expect(config.chats).toBeUndefined();
+      expect(resolveChatConfig(config)).toEqual(planner);
+      expect(resolveChatPromoteConfig(config)).toEqual(planner);
+    }
+  });
+
+  test("loadConfig deep-merges global and repo-local chats", () => {
+    addGlobalChats();
+    writeRepoChats();
+    expect(load().chats).toEqual(merged);
+  });
+
+  test("resolveRepoConfig deep-merges base and repo-local chats", () => {
+    addGlobalChats();
+    const base = load(null);
+    const baseChats = structuredClone(base.chats);
+    writeRepoChats();
+    expect(resolveRepoConfig(base, repoRoot, { warn: () => {} }).chats).toEqual(merged);
+    expect(base.chats).toEqual(baseChats);
+  });
+
+  test("resolveRepoConfig keeps base chats without repo-local chats", () => {
+    addGlobalChats();
+    const base = load(null);
+    const resolve = () => resolveRepoConfig(base, repoRoot, { warn: () => {} }).chats;
+    expect(resolve()).toEqual(base.chats);
+    writeFileSync(gatesPath, "e2e_gates:\n  - bun test\n");
+    expect(resolve()).toEqual(base.chats);
+  });
+
+  test("falls back chats.promote -> chats -> planner, field by field", () => {
+    appendFileSync(
+      globalConfigPath,
+      "chats:\n  model: test/chat\n  promote:\n    idle_timeout_sec: 300\n",
+    );
+    const config = load();
+    expect(resolveChatConfig(config)).toEqual({
+      model: "test/chat",
+      thinking: "high",
+      idleTimeoutSec: 100,
+    });
+    expect(resolveChatPromoteConfig(config)).toEqual({
+      model: "test/chat",
+      thinking: "high",
+      idleTimeoutSec: 300,
+    });
+  });
+
+  test('explicit thinking "off" overrides higher fallback levels', () => {
+    writeFileSync(gatesPath, 'chats:\n  thinking: "off"\n');
+    expect(resolveChatConfig(load()).thinking).toBe("off");
+    expect(resolveChatPromoteConfig(load()).thinking).toBe("off");
+
+    writeFileSync(gatesPath, 'chats:\n  thinking: medium\n  promote:\n    thinking: "off"\n');
+    expect(resolveChatConfig(load()).thinking).toBe("medium");
+    expect(resolveChatPromoteConfig(load()).thinking).toBe("off");
+  });
+
+  test("rejects invalid chats settings", () => {
+    writeFileSync(gatesPath, "chats:\n  promote:\n    idle_timeout_sec: 0\n");
+    expect(() => load()).toThrow(/Invalid repo gates config .*chats\.promote\.idle_timeout_sec/);
   });
 });

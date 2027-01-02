@@ -949,6 +949,82 @@ describe("PiAdapter", () => {
     expect(existsSync(logPath)).toBe(true);
   });
 
+  test("streams JSONL events to onEvent with maxTurns 0, including an unterminated final line", async () => {
+    const dir = makeTempDir("pato-pi-on-event-");
+    const logPath = join(dir, "logs", "on-event.jsonl");
+    const delta = {
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "first" },
+    };
+    const firstTurn = { type: "turn_end", turn: 1 };
+    const secondTurn = { type: "turn_end", turn: 2 };
+    const trailing = { type: "agent_end", messages: [] };
+    const lines = [
+      JSON.stringify(delta),
+      "plain progress text",
+      "{not valid json",
+      "[1,2]",
+      JSON.stringify(firstTurn),
+      JSON.stringify(secondTurn),
+    ];
+
+    const adapter = new PiAdapter({
+      executable: "sh",
+      buildArgs: () => [
+        "-c",
+        [
+          `printf '%s\\n' ${lines.map((line) => `'${line}'`).join(" ")}`,
+          `printf '%s\\n' '{"type":"from_stderr"}' >&2`,
+          // Stay alive after the turns so an erroneous termination would be observed.
+          "sleep 0.2",
+          `printf '%s' '${JSON.stringify(trailing)}'`,
+        ].join("; "),
+      ],
+    });
+
+    const events: Record<string, unknown>[] = [];
+    const result = await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "single shot",
+      maxTurns: 0,
+      idleTimeoutSec: 10,
+      logPath,
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(events).toEqual([delta, firstTurn, secondTurn, trailing]);
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(readFileSync(logPath, "utf-8")).not.toContain('"type":"pato_max_turns_exceeded"');
+  });
+
+  test("delivers multi-byte characters split across stdout chunks intact to onEvent", async () => {
+    const dir = makeTempDir("pato-pi-on-event-utf8-");
+    const adapter = new PiAdapter({
+      executable: "sh",
+      // The two UTF-8 bytes of "é" (0xC3 0xA9) arrive in separate writes.
+      buildArgs: () => ["-c", `printf '{"delta":"caf\\303'; sleep 0.2; printf '\\251"}\\n'`],
+    });
+
+    const events: Record<string, unknown>[] = [];
+    await adapter.run({
+      cwd: dir,
+      model: "test-model",
+      tools: [],
+      systemPrompt: "",
+      prompt: "accents",
+      maxTurns: 0,
+      idleTimeoutSec: 10,
+      logPath: join(dir, "logs", "utf8.jsonl"),
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(events).toEqual([{ delta: "café" }]);
+  });
+
   test("extractAssistantTextFromPiJsonl handles agent_end and text_delta fallback", () => {
     const deltaStream = [
       JSON.stringify({

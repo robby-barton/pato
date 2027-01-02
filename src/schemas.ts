@@ -109,10 +109,22 @@ export const PartialRolesConfigSchema = z
   })
   .partial();
 
+// Settings for chat (discussion) turns; `promote` covers turning a chat into a plan.
+export const ChatAgentConfigSchema = z.object({
+  model: z.string().min(1).optional(),
+  thinking: ThinkingLevelSchema.optional(),
+  idle_timeout_sec: z.number().int().positive().optional(),
+});
+
+export const ChatsConfigSchema = ChatAgentConfigSchema.extend({
+  promote: ChatAgentConfigSchema.optional(),
+});
+
 export const GlobalConfigInputSchema = z.object({
   engine: PartialEngineConfigSchema.optional(),
   defaults: PartialDefaultsConfigSchema.optional(),
   roles: PartialRolesConfigSchema.optional(),
+  chats: ChatsConfigSchema.optional(),
   workspaces: WorkspacesConfigSchema.optional(),
   repo_roots: z.array(z.string().trim().min(1)).optional(),
 });
@@ -129,12 +141,14 @@ export const RepoGatesConfigSchema = z.object({
   engine: RepoEngineConfigSchema.optional(),
   defaults: PartialDefaultsConfigSchema.optional(),
   roles: PartialRolesConfigSchema.optional(),
+  chats: ChatsConfigSchema.optional(),
 });
 
 export const ResolvedConfigSchema = z.object({
   engine: EngineConfigSchema,
   defaults: DefaultsConfigSchema,
   roles: RolesConfigSchema,
+  chats: ChatsConfigSchema.optional(),
   worktree_setup: z.array(z.string()),
   gates: z.record(z.string(), z.array(z.string())),
   e2e_gates: z.array(z.string()),
@@ -151,6 +165,8 @@ export type InvestigatorRoleConfig = z.infer<typeof InvestigatorRoleConfigSchema
 export type ReviewerRoleConfig = z.infer<typeof ReviewerRoleConfigSchema>;
 export type RolesConfig = z.infer<typeof RolesConfigSchema>;
 export type RoleName = keyof RolesConfig;
+export type ChatAgentConfig = z.infer<typeof ChatAgentConfigSchema>;
+export type ChatsConfig = z.infer<typeof ChatsConfigSchema>;
 export type GlobalConfigInput = z.infer<typeof GlobalConfigInputSchema>;
 export type RepoGatesConfig = z.infer<typeof RepoGatesConfigSchema>;
 export type PatoConfig = z.infer<typeof ResolvedConfigSchema>;

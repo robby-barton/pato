@@ -28,6 +28,7 @@ import {
   renameDiscussion,
   sendDiscussionMessage,
   sendTestPush,
+  streamSynthesizeDiscussion,
   subscribePush,
   syncRunAction,
   synthesizeDiscussion,
@@ -562,6 +563,124 @@ describe("api push", () => {
       expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
       expect(init?.signal).toBe(signal);
     }
+  });
+});
+
+describe("streamSynthesizeDiscussion", () => {
+  /** An event stream delivered in exactly the given network chunks. */
+  function sse(chunks: Array<string | Uint8Array>): Response {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk);
+        }
+        controller.close();
+      },
+    });
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  }
+
+  async function stream(response: Response) {
+    stubFetch(() => response);
+    const events: Array<[string, string]> = [];
+    const result = await streamSynthesizeDiscussion("d/1", "revise", {
+      onStatus: (phase) => events.push(["status", phase]),
+      onDelta: (delta) => events.push(["delta", delta]),
+    });
+    return { result, events };
+  }
+
+  test("POSTs the target, accepting an event stream", async () => {
+    stubFetch(() => sse(['event: done\ndata: {"prompt":"p"}\n\n']));
+    const { signal } = new AbortController();
+
+    await streamSynthesizeDiscussion("d/1", "revise", { signal });
+
+    const [call] = calls;
+    expect(call?.url).toBe("/api/discussions/d%2F1/synthesize");
+    expect(call?.init?.method).toBe("POST");
+    expect(new Headers(call?.init?.headers).get("Accept")).toBe("text/event-stream");
+    expect(new Headers(call?.init?.headers).get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(call?.init?.body))).toEqual({ target: "revise" });
+    expect(call?.init?.signal).toBe(signal);
+  });
+
+  test.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ])("parses %s frames split at every byte", async (_name, eol) => {
+    const text = [
+      ": keep-alive",
+      "",
+      "event: status",
+      'data: {"phase":"thinking"}',
+      "",
+      "event: delta",
+      'data: {"delta":"Café \\n"}',
+      "",
+      "event: status",
+      'data: {"phase":"writing"}',
+      "",
+      "event: done",
+      'data: {"prompt":"Final","title":"Title"}',
+      "",
+      "",
+    ].join(eol);
+    const bytes = new TextEncoder().encode(text);
+    const response = sse(Array.from(bytes, (byte) => Uint8Array.of(byte)));
+
+    expect(await stream(response)).toEqual({
+      result: { prompt: "Final", title: "Title" },
+      events: [
+        ["status", "thinking"],
+        ["delta", "Café \n"],
+        ["status", "writing"],
+      ],
+    });
+    expect(response.body?.locked).toBe(false);
+  });
+
+  test("returns a plain JSON response as is", async () => {
+    expect(await stream(Response.json({ prompt: "Whole", title: "T" }))).toEqual({
+      result: { prompt: "Whole", title: "T" },
+      events: [],
+    });
+  });
+
+  test.each([
+    [409, "TURN_IN_PROGRESS"],
+    [500, "spawn failed"],
+  ])("throws ApiError for a %d JSON response", async (status, message) => {
+    const failure = stream(Response.json({ error: message }, { status }));
+
+    await expect(failure).rejects.toBeInstanceOf(ApiError);
+    await expect(failure).rejects.toMatchObject({ status, message });
+  });
+
+  test("throws ApiError for a mid-stream error event", async () => {
+    const response = sse([
+      'event: delta\ndata: {"delta":"Half"}\n\n',
+      'event: error\ndata: {"error":"model overloaded"}\n\n',
+    ]);
+
+    await expect(stream(response)).rejects.toMatchObject({
+      name: "ApiError",
+      status: 500,
+      message: "model overloaded",
+    });
+    expect(response.body?.locked).toBe(false);
+  });
+
+  test("throws ApiError when the stream ends without a done event", async () => {
+    // The last frame lacks its terminating blank line, so it never arrived in full.
+    const response = sse(['event: delta\ndata: {"delta":"Half"}\n\nevent: done\ndata: {"pro']);
+
+    await expect(stream(response)).rejects.toMatchObject({
+      name: "ApiError",
+      status: 500,
+      message: "Synthesis stream ended before completing",
+    });
+    expect(response.body?.locked).toBe(false);
   });
 });
 

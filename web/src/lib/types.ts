@@ -606,6 +606,8 @@ export interface DeleteDiscussionResponse {
 
 export type SynthesisTarget = "plan" | "revise";
 
+export type SynthesisPhase = "starting" | "thinking" | "writing";
+
 export interface SynthesizeDiscussionResponse {
   prompt: string;
   title?: string;

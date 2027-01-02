@@ -4,6 +4,7 @@ import { type ComponentProps, createElement, isValidElement, type ReactNode } fr
 import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../App.tsx";
 import type { Discussion, UiSseEvent } from "../lib/types.ts";
+import type { DiscussionSynthesisState } from "../lib/use-discussion-synthesis.ts";
 import { DiscussionChat } from "./DiscussionChat.tsx";
 import {
   DiscussionDetailHeader,
@@ -134,6 +135,42 @@ function stubFetch(respond: (url: string, method: string) => unknown): Request[]
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+interface SynthesisRequest {
+  url: string;
+  accept: string | null;
+  body: unknown;
+  signal: AbortSignal;
+  send: (event: string, data: unknown) => Promise<void>;
+}
+
+/** Leaves each synthesis stream open for the test to write to; aborting it errors the read. */
+function stubSynthesis(): SynthesisRequest[] {
+  const requests: SynthesisRequest[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const signal = init.signal!;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+    });
+    signal.addEventListener("abort", () => controller.error(signal.reason));
+    requests.push({
+      url,
+      accept: new Headers(init.headers).get("Accept"),
+      body: JSON.parse(String(init.body)),
+      signal,
+      async send(event, data) {
+        const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        controller.enqueue(new TextEncoder().encode(frame));
+        await settle();
+      },
+    });
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  return requests;
+}
 
 /** The literal text of an unrendered element tree. */
 function textOf(node: ReactNode): string {
@@ -457,44 +494,69 @@ describe("DiscussionDetailHeader", () => {
     expect(deleted).toEqual(["d7"]);
   });
 
-  test("hands the synthesized prompt over to a controlled New Plan dialog", async () => {
-    const location = stubWindow().location;
-    const requests = stubFetch(() => ({ prompt: "Synthesized plan" }));
-    const { render, button, click } = setup();
-    const dialog = () => find(render(), NewPlanDialog)!;
+  /** Promotes a mounted header, returning its New Plan dialog and synthesis requests. */
+  function promote(partial: Partial<Discussion> = {}) {
+    const requests = stubSynthesis();
+    const header = setup(partial);
+    const dialog = () => find(header.render(), NewPlanDialog)!;
+    const synthesis = () => dialog().synthesis as DiscussionSynthesisState;
     expect(dialog().open).toBe(false);
+    header.click("Promote to Plan");
+    const close = () => (dialog().onOpenChange as (open: boolean) => void)(false);
+    return { ...header, requests, dialog, synthesis, close };
+  }
 
-    const promoting = click("Promote to Plan");
-    expect(button("Promote to Plan").disabled).toBe(true);
-    await promoting;
+  test("opens the New Plan dialog immediately and streams the synthesis into it", async () => {
+    const location = stubWindow().location;
+    const { button, requests, dialog, synthesis } = promote();
 
-    expect(requests).toEqual([["POST", "/api/discussions/d7/synthesize", { target: "plan" }]]);
     expect(dialog()).toMatchObject({
       open: true,
       hideTrigger: true,
-      initialPrompt: "Synthesized plan",
       initialRepo: "/work/discussed",
       discussionId: "d7",
       recentRepos: ["/work/recent"],
     });
+    expect(synthesis()).toMatchObject({ active: true, phase: "starting", text: "" });
+    expect(button("Promote to Plan").disabled).toBe(false);
+    await settle();
+    expect(requests).toMatchObject([
+      {
+        url: "/api/discussions/d7/synthesize",
+        accept: "text/event-stream",
+        body: { target: "plan" },
+      },
+    ]);
+
+    await requests[0]!.send("status", { phase: "thinking" });
+    expect(synthesis().phase).toBe("thinking");
+    await requests[0]!.send("status", { phase: "writing" });
+    await requests[0]!.send("delta", { delta: "Synthesized " });
+    expect(synthesis()).toMatchObject({ active: true, phase: "writing", text: "Synthesized " });
+    await requests[0]!.send("done", { prompt: "Synthesized plan" });
+    expect(synthesis()).toMatchObject({ active: false, text: "Synthesized plan" });
+
     (dialog().onCreated as (result: unknown) => void)({ run_id: "run-new" });
     expect(location.hash).toBe("#/runs/run-new");
-    (dialog().onOpenChange as (open: boolean) => void)(false);
-    expect(dialog().open).toBe(false);
   });
 
-  test("promotes a repo-less discussion without preselecting a repository", async () => {
-    stubFetch(() => ({ prompt: "Synthesized idea" }));
-    const { render, click } = setup({ scope: "general", repoPath: undefined });
+  test("aborts the synthesis and discards the draft when the dialog closes", async () => {
+    const { requests, dialog, synthesis, close } = promote();
+    await settle();
+    await requests[0]!.send("delta", { delta: "Draft" });
 
-    await click("Promote to Plan");
+    close();
+    await settle();
 
-    expect(find(render(), NewPlanDialog)).toMatchObject({
-      open: true,
-      initialPrompt: "Synthesized idea",
-      initialRepo: undefined,
-      discussionId: "d7",
-    });
+    expect(requests[0]!.signal.aborted).toBe(true);
+    expect(dialog().open).toBe(false);
+    expect(synthesis()).toMatchObject({ active: false, text: "", error: null });
+  });
+
+  test("promotes a repo-less discussion without preselecting a repository", () => {
+    const { dialog } = promote({ scope: "general", repoPath: undefined });
+
+    expect(dialog()).toMatchObject({ open: true, initialRepo: undefined, discussionId: "d7" });
   });
 
   test.each<[string, Partial<Discussion>]>([

@@ -3,8 +3,10 @@ import * as React from "react";
 import { type ComponentProps, createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { DiscoveredRepo } from "../lib/types.ts";
+import type { DiscussionSynthesisState } from "../lib/use-discussion-synthesis.ts";
 import { NewPlanDialog, NewPlanForm } from "./NewPlanDialog.tsx";
 import { RepoPicker } from "./RepoPicker.tsx";
+import { Button } from "./ui/button.tsx";
 import { Dialog, DialogTrigger } from "./ui/dialog.tsx";
 
 const repo = (
@@ -300,5 +302,149 @@ describe("NewPlanDialog", () => {
 
     expect(planned).toEqual([{ prompt: "Add search", repo: "/work/recent" }]);
     expect(shown(render(props)).open).toBe(false);
+  });
+
+  const drafting = (state: Partial<DiscussionSynthesisState> = {}): DiscussionSynthesisState => ({
+    active: true,
+    phase: "starting",
+    text: "",
+    error: null,
+    stop: mock(),
+    retry: mock(),
+    ...state,
+  });
+
+  /** Mounts an open dialog; `show` commits a synthesis state and returns the resulting tree. */
+  function mountDrafting() {
+    const planned = serveApi();
+    const onOpenChange = mock();
+    const render = mountDialog();
+    const show = (synthesis: DiscussionSynthesisState) => {
+      const props: DialogProps = {
+        recentRepos: ["/work/recent"],
+        onCreated: () => {},
+        onOpenChange,
+        open: true,
+        initialRepo: "/work/discussed",
+        hideTrigger: true,
+        synthesis,
+      };
+      render(props);
+      return render(props);
+    };
+    return { planned, onOpenChange, show };
+  }
+
+  const markup = (tree: ReactNode) =>
+    renderToStaticMarkup(
+      createElement(
+        Dialog,
+        null,
+        createElement(
+          NewPlanForm,
+          findElement(tree, NewPlanForm) as unknown as ComponentProps<typeof NewPlanForm>,
+        ),
+      ),
+    );
+  const textarea = (tree: ReactNode) => findElement(tree, "textarea")!;
+  const type = (tree: ReactNode, value: string) =>
+    (textarea(tree).onChange as (event: unknown) => void)({ target: { value } });
+
+  test.each([
+    [null, "Starting..."],
+    ["starting", "Starting..."],
+    ["thinking", "Thinking..."],
+    ["writing", "Drafting prompt..."],
+  ] as const)("shows the status of the %s phase while streaming", (phase, label) => {
+    const { show } = mountDrafting();
+
+    const html = markup(show(drafting({ phase })));
+
+    expect(html).toContain(label);
+    expect(html).toContain("animate-spin");
+    expect(html).toContain(">Stop</button>");
+    expect(html).not.toContain(">Retry</button>");
+  });
+
+  test("streams into a read-only prompt and only blocks Create plan", async () => {
+    const { planned, show } = mountDrafting();
+
+    expect(textarea(show(drafting({ text: "Add" })))).toMatchObject({
+      value: "Add",
+      readOnly: true,
+    });
+    const tree = show(drafting({ phase: "writing", text: "Add search" }));
+    expect(textarea(tree)).toMatchObject({ value: "Add search", readOnly: true });
+
+    const disabled = markup(tree).match(/<[^>]* disabled=""[^>]*>/g);
+    expect(disabled).toHaveLength(1);
+    expect(disabled![0]).toContain('type="submit"');
+
+    await submit(tree);
+    expect(planned).toEqual([]);
+  });
+
+  test("keeps the partial text editable after Stop", async () => {
+    const { planned, show } = mountDrafting();
+    const synthesis = drafting({ phase: "writing", text: "Partial dra" });
+
+    const streaming = show(synthesis);
+    (findElement(streaming, Button)!.onClick as () => void)();
+    expect(synthesis.stop).toHaveBeenCalledTimes(1);
+
+    const stopped = { ...synthesis, active: false, phase: null };
+    const tree = show(stopped);
+    expect(textarea(tree)).toMatchObject({ value: "Partial dra", readOnly: false });
+    expect(markup(tree)).not.toContain(">Stop</button>");
+
+    type(tree, "Partial draft, finished by hand");
+    const edited = show({ ...stopped });
+    expect(textarea(edited).value).toBe("Partial draft, finished by hand");
+
+    await submit(edited);
+    expect(planned).toEqual([
+      { prompt: "Partial draft, finished by hand", repo: "/work/discussed" },
+    ]);
+  });
+
+  test("takes the final text once the stream completes", () => {
+    const { show } = mountDrafting();
+
+    show(drafting({ phase: "writing", text: "Add sea" }));
+    const done = drafting({ active: false, phase: null, text: "Add search to the sidebar" });
+
+    expect(textarea(show(done))).toMatchObject({
+      value: "Add search to the sidebar",
+      readOnly: false,
+    });
+  });
+
+  test("shows a synthesis error with Retry and allows manual editing", () => {
+    const { show, onOpenChange } = mountDrafting();
+    show(drafting());
+    const failed = drafting({ active: false, phase: null, error: "model exploded" });
+
+    const tree = show(failed);
+    expect(findElement(tree, Dialog)?.open).toBe(true);
+    const html = markup(tree);
+    expect(html).toMatch(/role="alert".*model exploded.*>Retry<\/button>/);
+    expect(html).not.toContain(">Stop</button>");
+    expect(textarea(tree).readOnly).toBe(false);
+
+    type(tree, "Written by hand");
+    expect(textarea(show(failed)).value).toBe("Written by hand");
+
+    (findElement(tree, Button)!.onClick as () => void)();
+    expect(failed.retry).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  test("can be closed while streaming", () => {
+    const { show, onOpenChange } = mountDrafting();
+
+    const dialog = findElement(show(drafting()), Dialog)!;
+    (dialog.onOpenChange as (open: boolean) => void)(false);
+
+    expect(onOpenChange.mock.calls).toEqual([[false]]);
   });
 });

@@ -90,6 +90,41 @@ function synthesize(
   });
 }
 
+/** An executable that records its arguments in `<tmp>/args` and then runs `script`. */
+function fakePi(script: string): PiAdapter {
+  const executable = join(tmp, "fake-pi");
+  writeFileSync(
+    executable,
+    `#!/bin/sh\nprintf '%s\\n' "$@" > '${join(tmp, "args")}'\ncat > /dev/null\n${script}\n`,
+  );
+  chmodSync(executable, 0o755);
+  return new PiAdapter({ executable, hardKillGraceMs: 200 });
+}
+
+const piArgs = () => readFileSync(join(tmp, "args"), "utf-8").trim().split("\n");
+
+const emit = (...events: object[]) =>
+  events.map((event) => `echo '${JSON.stringify(event)}'`).join("\n");
+
+const update = (type: string, delta?: string) => ({
+  type: "message_update",
+  assistantMessageEvent: { type, delta },
+});
+
+const messageEnd = (content: string, extra: object = {}) => ({
+  type: "message_end",
+  message: { role: "assistant", content, ...extra },
+});
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function snapshot(discussion: Discussion): [string, string] {
   return [
     readFileSync(join(dir, `${discussion.id}.json`), "utf-8"),
@@ -98,7 +133,7 @@ function snapshot(discussion: Discussion): [string, string] {
 }
 
 describe("synthesizeFromDiscussion", () => {
-  test("synthesizes a plan read-only without touching the discussion or session", async () => {
+  test("synthesizes a plan tool-free without touching the discussion or session", async () => {
     const discussion = discuss();
     writeFileSync(discussion.piSessionPath, '{"type":"session"}\n');
     const before = snapshot(discussion);
@@ -117,12 +152,15 @@ describe("synthesizeFromDiscussion", () => {
       cwd: repo,
       model: "test/planner-model",
       thinking: "high",
-      maxTurns: 7,
+      maxTurns: 0,
       idleTimeoutSec: 33,
-      tools: ["read", "grep", "find", "ls"],
+      tools: [],
       mcpTools: [],
     });
     expect(opts.systemPrompt).toContain(`Path: ${repo}`);
+    expect(opts.systemPrompt).toContain("no tool or file access");
+    expect(opts.systemPrompt).not.toContain("Explore the code");
+    expect(opts.prompt).not.toContain("against the code");
     for (const expected of [
       "`New Plan` prompt",
       "## Goal",
@@ -139,7 +177,7 @@ describe("synthesizeFromDiscussion", () => {
     expect(existsSync(dirname(opts.logPath))).toBe(false);
   });
 
-  test("synthesizes a general discussion without tools or code references", async () => {
+  test("synthesizes a general discussion without code references", async () => {
     mkdirSync(join(repo, ".pato"));
     writeFileSync(
       join(repo, ".pato", "gates.yaml"),
@@ -162,8 +200,14 @@ describe("synthesizeFromDiscussion", () => {
       title: "Pick a name",
     });
     const opts = calls[0]!;
-    expect(opts).toMatchObject({ cwd: dir, model: "test/planner-model", tools: [], mcpTools: [] });
-    expect(opts.systemPrompt).toContain("not attached to a repository");
+    expect(opts).toMatchObject({
+      cwd: dir,
+      model: "test/planner-model",
+      maxTurns: 0,
+      tools: [],
+      mcpTools: [],
+    });
+    expect(opts.systemPrompt).toContain("no tool or file access");
     expect(opts.prompt).toContain("## Goal\n## Requirements");
     expect(opts.prompt).toContain("What should the tool be called?");
     expect(opts.prompt).not.toContain("## Files to Inspect");
@@ -182,6 +226,8 @@ describe("synthesizeFromDiscussion", () => {
       join(runsRoot, RUN_ID, "state.json"),
       createInitialState(tasksFile, "partial_failure"),
     );
+    mkdirSync(join(runsRoot, RUN_ID, "logs"));
+    writeFileSync(join(runsRoot, RUN_ID, "logs", "t1-coder.jsonl"), "{}\n");
     const discussion = discuss("run");
     const { adapter, calls } = fakeAdapter({ rawOutput: "Split t1.\n\n# Not a leading heading" });
 
@@ -191,7 +237,11 @@ describe("synthesizeFromDiscussion", () => {
       prompt: "Split t1.\n\n# Not a leading heading",
       title: "Widget caching",
     });
+    expect(calls[0]).toMatchObject({ maxTurns: 0, tools: [], mcpTools: [] });
     expect(calls[0]!.systemPrompt).toContain(`Run ID: ${RUN_ID}`);
+    expect(calls[0]!.systemPrompt).toContain("no tool or file access");
+    expect(calls[0]!.systemPrompt).not.toContain("Explore the code");
+    expect(calls[0]!.systemPrompt).not.toContain("t1-coder.jsonl");
     expect(calls[0]!.prompt).toContain("Revise Plan (replan)");
     expect(calls[0]!.prompt).not.toContain("New Plan");
   });
@@ -221,30 +271,132 @@ describe("synthesizeFromDiscussion", () => {
     }
   });
 
-  test("runs Pi without a session and removes its temporary files", async () => {
-    const executable = join(tmp, "fake-pi");
-    const argsFile = join(tmp, "args");
-    const event = { type: "message_end", message: { role: "assistant", content: "# From Pi" } };
+  test("resolves settings from chats.promote, then chats, then the planner", async () => {
+    const { id } = discuss();
+    const { adapter, calls } = fakeAdapter();
+    const base = readFileSync(globalConfigPath, "utf-8");
+    const run = async (chats: string) => {
+      writeFileSync(globalConfigPath, `${base}${chats}`);
+      await synthesize(id, "plan", { adapter });
+      const { model, thinking, idleTimeoutSec } = calls.at(-1)!;
+      return { model, thinking, idleTimeoutSec };
+    };
+    const chats = "chats:\n  model: test/chat-model\n  thinking: low\n  idle_timeout_sec: 44\n";
+
+    expect(await run("")).toEqual({
+      model: "test/planner-model",
+      thinking: "high",
+      idleTimeoutSec: 33,
+    });
+    expect(await run(chats)).toEqual({
+      model: "test/chat-model",
+      thinking: "low",
+      idleTimeoutSec: 44,
+    });
+    expect(
+      await run(
+        `${chats}  promote:\n    model: test/promote-model\n    thinking: "off"\n    idle_timeout_sec: 55\n`,
+      ),
+    ).toEqual({ model: "test/promote-model", thinking: "off", idleTimeoutSec: 55 });
+
+    mkdirSync(join(repo, ".pato"));
     writeFileSync(
-      executable,
-      `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\ncat > /dev/null\necho '${JSON.stringify(event)}'\n`,
+      join(repo, ".pato", "gates.yaml"),
+      "chats:\n  promote:\n    model: test/repo-promote-model\n",
     );
-    chmodSync(executable, 0o755);
+    expect(await run(chats)).toEqual({
+      model: "test/repo-promote-model",
+      thinking: "low",
+      idleTimeoutSec: 44,
+    });
+  });
+
+  test("reports each phase once and forwards text deltas", async () => {
+    const seen: string[] = [];
+    const events = [
+      update("thinking_start"),
+      update("thinking_delta", "Hmm"),
+      update("thinking_delta", " well"),
+      update("text_start"),
+      update("text_delta", "# Cache"),
+      update("text_delta", " widgets"),
+      messageEnd("# Cache widgets"),
+    ];
+
+    const result = await synthesize(discuss().id, "plan", {
+      adapter: fakePi(emit(...events)),
+      onStatus: (phase) => seen.push(phase),
+      onDelta: (delta) => seen.push(`delta:${delta}`),
+    });
+
+    expect(result).toEqual({ prompt: "# Cache widgets", title: "Cache widgets" });
+    expect(seen).toEqual(["starting", "thinking", "writing", "delta:# Cache", "delta: widgets"]);
+  });
+
+  test("runs Pi without tools or a session and removes its temporary files", async () => {
     const discussion = discuss();
 
     const result = await synthesize(discussion.id, "plan", {
-      adapter: new PiAdapter({ executable }),
+      adapter: fakePi(emit(messageEnd("# From Pi"), { type: "turn_end" })),
     });
 
     expect(result).toEqual({ prompt: "# From Pi", title: "From Pi" });
-    const args = readFileSync(argsFile, "utf-8").trim().split("\n");
-    expect(args).toContain("--no-session");
-    expect(args).toContain("--no-mcp");
+    const args = piArgs();
+    for (const flag of ["--no-tools", "--no-mcp", "--no-session"]) expect(args).toContain(flag);
+    expect(args).not.toContain("--tools");
     expect(args).not.toContain("--session");
-    expect(args[args.indexOf("--tools") + 1]).toBe("read,grep,find,ls");
     expect(existsSync(args[args.indexOf("--system-prompt") + 1]!)).toBe(false);
     expect(existsSync(discussion.piSessionPath)).toBe(false);
   });
+
+  test("surfaces a model error that Pi reports while exiting 0", async () => {
+    const { id } = discuss();
+    const failure = messageEnd("", { stopReason: "error", errorMessage: "529 overloaded" });
+
+    const error = await synthesize(id, "plan", { adapter: fakePi(emit(failure)) }).catch(
+      (err) => err,
+    );
+
+    expect(error).toBeInstanceOf(UiApiError);
+    expect(error).toMatchObject({ status: 500, code: "SYNTHESIS_FAILED" });
+    expect(error.message).toBe("Synthesis failed: 529 overloaded");
+    await expect(
+      synthesize(id, "plan", {
+        adapter: fakePi(emit(messageEnd("", { stopReason: "aborted" }))),
+      }),
+    ).rejects.toThrow("Request aborted");
+    // Pi's own retry can recover from a failed request.
+    expect(
+      await synthesize(id, "plan", {
+        adapter: fakePi(emit(failure, messageEnd("Recovered", { stopReason: "stop" }))),
+      }),
+    ).toMatchObject({ prompt: "Recovered" });
+  });
+
+  test("terminates the Pi process group when aborted and removes its files", async () => {
+    const pidsFile = join(tmp, "pids");
+    const adapter = fakePi(
+      `sleep 30 &\necho "$$ $!" > '${pidsFile}'\n${emit(update("text_delta", "Partial"))}\nwait`,
+    );
+    const controller = new AbortController();
+
+    await expect(
+      synthesize(discuss().id, "plan", {
+        adapter,
+        signal: controller.signal,
+        onDelta: () => controller.abort(),
+      }),
+    ).rejects.toThrow("Synthesis failed: cancelled");
+
+    const pids = readFileSync(pidsFile, "utf-8").trim().split(" ").map(Number);
+    expect(pids).toHaveLength(2);
+    expect(pids.filter(isAlive)).toEqual([]);
+    const args = piArgs();
+    // The prompt files live in `<logDir>/prompts`.
+    const logDir = dirname(dirname(args[args.indexOf("--system-prompt") + 1]!));
+    expect(logDir).toContain("pato-synthesize-");
+    expect(existsSync(logDir)).toBe(false);
+  }, 10_000);
 
   test("reports agent failures and still cleans up", async () => {
     const { id } = discuss();

@@ -16,12 +16,12 @@ import {
   fetchDiscussions,
   fetchRepos,
   renameDiscussion,
-  synthesizeDiscussion,
 } from "@/lib/api";
 import { mergeDiscussionListItem, repoNameFromPath } from "@/lib/discussions-utils";
 import { formatRelativeTime } from "@/lib/format";
 import { discussionsRouteHash, runRouteHash } from "@/lib/router";
 import type { Discussion } from "@/lib/types";
+import { useDiscussionSynthesis } from "@/lib/use-discussion-synthesis";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 
 /** The repository filter value that selects the discussions without a repository. */
@@ -120,9 +120,9 @@ export function DiscussionDetailHeader({
   /** The edited title; `null` while not renaming. */
   const [draft, setDraft] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  /** The synthesized prompt; the New Plan dialog is open while it is set. */
-  const [planPrompt, setPlanPrompt] = useState<string | null>(null);
-  const [pending, setPending] = useState<"rename" | "delete" | "promote" | null>(null);
+  const [planOpen, setPlanOpen] = useState(false);
+  const synthesis = useDiscussionSynthesis();
+  const [pending, setPending] = useState<"rename" | "delete" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function run(action: NonNullable<typeof pending>, submit: () => Promise<void>) {
@@ -153,10 +153,10 @@ export function DiscussionDetailHeader({
       onDeleted(id);
     });
 
-  const promote = () =>
-    run("promote", async () => {
-      setPlanPrompt((await synthesizeDiscussion(id, "plan")).prompt);
-    });
+  const promote = () => {
+    setPlanOpen(true);
+    synthesis.start(id, "plan");
+  };
 
   return (
     <div className="space-y-2 border-b pb-2">
@@ -207,7 +207,7 @@ export function DiscussionDetailHeader({
           disabled={status === "running" || messages.length === 0 || pending !== null}
           onClick={promote}
         >
-          {pending === "promote" ? <Loader2 className="animate-spin" /> : <Rocket />}
+          <Rocket />
           Promote to Plan
         </Button>
       </div>
@@ -239,9 +239,13 @@ export function DiscussionDetailHeader({
       />
       <NewPlanDialog
         hideTrigger
-        open={planPrompt !== null}
-        onOpenChange={(open) => !open && setPlanPrompt(null)}
-        initialPrompt={planPrompt ?? undefined}
+        open={planOpen}
+        onOpenChange={(open) => {
+          if (open) return;
+          synthesis.cancel();
+          setPlanOpen(false);
+        }}
+        synthesis={synthesis}
         initialRepo={repoPath}
         discussionId={id}
         recentRepos={recentRepos}

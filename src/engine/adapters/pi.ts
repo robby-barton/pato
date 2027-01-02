@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createWriteStream, mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { AgentAdapter, AgentRunOptions, AgentRunResult } from "./types.ts";
 
 export interface PiPromptFiles {
@@ -286,6 +287,8 @@ export class PiAdapter implements AgentAdapter {
       let finalized = false;
       let assistantTurns = 0;
       let stdoutLineBuffer = "";
+      // Keeps multi-byte characters split across chunks intact in parsed events.
+      const stdoutDecoder = new StringDecoder("utf-8");
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let hardKillTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -363,7 +366,7 @@ export class PiAdapter implements AgentAdapter {
       };
 
       const processJsonlLine = (line: string) => {
-        if (maxTurnsReached || timedOut || aborted || opts.maxTurns <= 0) {
+        if (maxTurnsReached || timedOut || aborted) {
           return;
         }
         if (!line.startsWith("{")) {
@@ -380,7 +383,9 @@ export class PiAdapter implements AgentAdapter {
           return;
         }
 
-        if (isAssistantTurnEvent(event)) {
+        opts.onEvent?.(event);
+
+        if (opts.maxTurns > 0 && isAssistantTurnEvent(event)) {
           assistantTurns++;
           if (assistantTurns >= opts.maxTurns) {
             maxTurnsReached = true;
@@ -422,7 +427,7 @@ export class PiAdapter implements AgentAdapter {
         stdoutChunks.push(chunk);
         logStream.write(chunk);
 
-        stdoutLineBuffer += chunk.toString("utf-8");
+        stdoutLineBuffer += stdoutDecoder.write(chunk);
         let newlineIdx = stdoutLineBuffer.indexOf("\n");
         while (newlineIdx !== -1) {
           const line = stdoutLineBuffer.slice(0, newlineIdx).trim();
@@ -454,6 +459,12 @@ export class PiAdapter implements AgentAdapter {
           return;
         }
         finalized = true;
+        const trailingLine = stdoutLineBuffer.trim();
+        if (trailingLine.length > 0) {
+          processJsonlLine(trailingLine);
+          // A trailing turn_end can reach maxTurns and arm the hard-kill timer.
+          clearTimers();
+        }
         const stdout = Buffer.concat(stdoutChunks).toString("utf-8");
         const stderr = Buffer.concat(stderrChunks).toString("utf-8");
         const extracted = extractAssistantTextFromPiJsonl(stdout);

@@ -1,4 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
+import * as React from "react";
 import {
   type ComponentProps,
   createElement,
@@ -7,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { DiscussionSynthesisState } from "../lib/use-discussion-synthesis.ts";
 import { RevisePlanContent, RevisePlanDialog } from "./RevisePlanDialog.tsx";
 import { Button } from "./ui/button.tsx";
 import { Dialog, DialogContent } from "./ui/dialog.tsx";
@@ -103,5 +105,162 @@ describe("RevisePlanDialog", () => {
     for (const label of ["Copy command", "Copy feedback"]) {
       expect(button(html, label)).toContain('disabled=""');
     }
+  });
+});
+
+function synthesisState(
+  overrides: Partial<DiscussionSynthesisState> = {},
+): DiscussionSynthesisState {
+  return {
+    active: true,
+    phase: "writing",
+    text: "",
+    error: null,
+    stop: () => {},
+    retry: () => {},
+    ...overrides,
+  };
+}
+
+/**
+ * Mounts the dialog's stateful body without a DOM, which the static renderer cannot do: it skips
+ * effects. `render` returns the props that the body hands to `RevisePlanContent`.
+ */
+function mountReview() {
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const slots: unknown[] = [];
+  let index = 0;
+  let effects: (() => void)[] = [];
+  const slot = <T>(initial: () => T): [number, T] => {
+    const at = index++;
+    if (!(at in slots)) slots[at] = initial();
+    return [at, slots[at] as T];
+  };
+  const dispatcher = {
+    useState(initial: unknown) {
+      const [at, value] = slot(() => initial);
+      return [
+        value,
+        (next: unknown) => {
+          slots[at] = next;
+        },
+      ];
+    },
+    useRef: (initial: unknown) => slot(() => ({ current: initial }))[1],
+    useEffect(effect: () => void, deps: unknown[]) {
+      const [at, previous] = slot<{ deps?: unknown[] }>(() => ({}));
+      if (previous.deps?.every((dep, i) => Object.is(dep, deps[i]))) return;
+      slots[at] = { deps };
+      effects.push(effect);
+    },
+  };
+  const renderOnce = (synthesis: DiscussionSynthesisState) => {
+    const dialog = RevisePlanDialog({
+      open: true,
+      onOpenChange: () => {},
+      shortId: "k3x9",
+      initialFeedback: "",
+      synthesis,
+    });
+    const [dialogContent] = findElements(dialog, DialogContent);
+    const review = dialogContent!.children as ReactElement<AnyProps>;
+    const outer = internals.H;
+    internals.H = dispatcher;
+    index = 0;
+    const tree = (review.type as (props: AnyProps) => ReactElement)(review.props);
+    internals.H = outer;
+    return tree.props as ComponentProps<typeof RevisePlanContent>;
+  };
+  return {
+    render(synthesis: DiscussionSynthesisState) {
+      renderOnce(synthesis);
+      for (const effect of effects) effect();
+      effects = [];
+      return renderOnce(synthesis);
+    },
+  };
+}
+
+describe("RevisePlanDialog synthesis", () => {
+  const streaming = (overrides: Partial<DiscussionSynthesisState> = {}) =>
+    render(
+      createElement(
+        RevisePlanContent,
+        content({ feedback: "Partial draft", synthesis: synthesisState(overrides) }),
+      ),
+    );
+
+  test.each([
+    [null, "Starting..."],
+    ["starting", "Starting..."],
+    ["thinking", "Thinking..."],
+    ["writing", "Drafting feedback..."],
+  ] as const)("shows the %s phase with a spinner and Stop", (phase, label) => {
+    const html = streaming({ phase });
+
+    expect(html).toContain(label);
+    expect(html).toContain("animate-spin");
+    expect(button(html, "Stop")).toBeDefined();
+  });
+
+  test("locks the textarea and both copy buttons while streaming partial text", () => {
+    const html = streaming();
+
+    expect(html).toMatch(/<textarea [^>]*readOnly=""[^>]*>Partial draft<\/textarea>/);
+    for (const label of ["Copy command", "Copy feedback"]) {
+      expect(button(html, label)).toContain('disabled=""');
+    }
+  });
+
+  test("Stop calls synthesis.stop and leaves the partial feedback editable", () => {
+    const stop = mock();
+    const tree = RevisePlanContent(
+      content({ feedback: "Partial draft", synthesis: synthesisState({ stop }) }),
+    );
+    const stopButton = findElements(tree, Button).find(({ children }) => children === "Stop");
+    (stopButton!.onClick as () => void)();
+    expect(stop).toHaveBeenCalledTimes(1);
+
+    const html = streaming({ active: false, phase: null });
+    expect(html).not.toContain("readOnly");
+    expect(html).not.toContain("animate-spin");
+    expect(button(html, "Stop")).toBeUndefined();
+    for (const label of ["Copy command", "Copy feedback"]) {
+      expect(button(html, label)).not.toContain('disabled=""');
+    }
+  });
+
+  test("shows the error with Retry and keeps the feedback editable", () => {
+    const retry = mock();
+    const synthesis = synthesisState({
+      active: false,
+      phase: null,
+      error: "Model overloaded",
+      retry,
+    });
+    const tree = RevisePlanContent(content({ synthesis }));
+    const retryButton = findElements(tree, Button).find(({ children }) => children === "Retry");
+    (retryButton!.onClick as () => void)();
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    const html = render(createElement(RevisePlanContent, content({ synthesis })));
+    expect(html).toMatch(/role="alert"[^>]*><span[^>]*>Model overloaded<\/span>/);
+    expect(button(html, "Retry")).toBeDefined();
+    expect(html).not.toContain("readOnly");
+  });
+
+  test("follows streamed text, then preserves edits once the stream stops", () => {
+    const review = mountReview();
+
+    expect(review.render(synthesisState({ text: "Split" })).feedback).toBe("Split");
+    expect(review.render(synthesisState({ text: "Split t2" })).feedback).toBe("Split t2");
+
+    const stopped = synthesisState({ active: false, phase: null, text: "Split t2" });
+    review.render(stopped).onFeedbackChange("Split t2 by module");
+    expect(review.render({ ...stopped }).feedback).toBe("Split t2 by module");
   });
 });

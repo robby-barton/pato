@@ -15,7 +15,10 @@ import {
   updateDiscussion,
   validateDiscussionRepoPath,
 } from "../discussions/store.ts";
-import { synthesizeFromDiscussion } from "../discussions/synthesize.ts";
+import {
+  synthesizeFromDiscussion,
+  validateDiscussionForSynthesis,
+} from "../discussions/synthesize.ts";
 import type { AgentAdapter } from "../engine/adapters/types.ts";
 import { parseBody } from "./actions.ts";
 import type { UiEventHub } from "./events.ts";
@@ -72,6 +75,11 @@ export interface UiDiscussionResponse {
   body: object;
 }
 
+export interface SynthesizeRequestOptions {
+  /** Aborting terminates the synthesis agent. */
+  signal?: AbortSignal;
+}
+
 export interface ListDiscussionsQuery {
   repoPath?: string;
   runId?: string;
@@ -109,6 +117,13 @@ export function createUiDiscussionsController(options: UiDiscussionsControllerOp
     const discussion = getDiscussion(dir, id);
     if (!discussion) throw notFound(id);
     return discussion;
+  };
+
+  const synthesisOptions = {
+    discussionsDir: dir,
+    runsRoot,
+    globalConfigPath,
+    adapter: options.adapter,
   };
 
   return {
@@ -181,15 +196,71 @@ export function createUiDiscussionsController(options: UiDiscussionsControllerOp
       return { status: 200, body: { ok: true, aborted } };
     },
 
-    async synthesize(id: string, rawBody: string): Promise<UiDiscussionResponse> {
+    async synthesize(
+      id: string,
+      rawBody: string,
+      { signal }: SynthesizeRequestOptions = {},
+    ): Promise<UiDiscussionResponse> {
       const { target } = parseBody(SynthesizeBodySchema, rawBody);
-      const result = await synthesizeFromDiscussion(id, target, {
-        discussionsDir: dir,
-        runsRoot,
-        globalConfigPath,
-        adapter: options.adapter,
-      });
+      const result = await synthesizeFromDiscussion(id, target, { ...synthesisOptions, signal });
       return { status: 200, body: result };
+    },
+
+    /** `synthesize` as Server-Sent Events; invalid requests throw before the stream starts. */
+    synthesizeStream(
+      id: string,
+      rawBody: string,
+      { signal }: SynthesizeRequestOptions = {},
+    ): Response {
+      const { target } = parseBody(SynthesizeBodySchema, rawBody);
+      validateDiscussionForSynthesis(dir, id);
+
+      const abortController = new AbortController();
+      const abort = () => abortController.abort();
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort);
+
+      const encoder = new TextEncoder();
+      let closed = false;
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const send = (event: string, data: unknown) => {
+            if (closed) return;
+            const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+            controller.enqueue(encoder.encode(frame));
+          };
+          try {
+            const result = await synthesizeFromDiscussion(id, target, {
+              ...synthesisOptions,
+              signal: abortController.signal,
+              onStatus: (phase) => send("status", { phase }),
+              onDelta: (delta) => send("delta", { delta }),
+            });
+            send("done", result);
+          } catch (err) {
+            if (!abortController.signal.aborted) {
+              const error = err instanceof UiApiError ? err.message : "Internal server error";
+              send("error", { error });
+            }
+          } finally {
+            signal?.removeEventListener("abort", abort);
+            if (!closed) controller.close();
+            closed = true;
+          }
+        },
+        cancel() {
+          closed = true;
+          abort();
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        },
+      });
     },
   };
 }

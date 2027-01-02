@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import {
+  type ChatsConfig,
   type DefaultsConfig,
   type EngineConfig,
   type GlobalConfigInput,
@@ -301,6 +302,11 @@ export function deepMerge<T extends Record<string, unknown>>(
   return result as T;
 }
 
+/** Returns undefined when neither layer configures `chats`. */
+function mergeChats(base?: ChatsConfig, override?: ChatsConfig): ChatsConfig | undefined {
+  return base || override ? deepMerge({ ...base }, override) : undefined;
+}
+
 function readYamlFile(filePath: string): unknown {
   const raw = readFileSync(filePath, "utf-8");
   const parsed: unknown = parseYaml(raw);
@@ -563,6 +569,7 @@ export function loadConfig(options: LoadConfigOptions = {}): PatoConfig {
       investigator: withRoleFallbacks(withCliThinking(mergedInvestigator)),
       reviewer: withRoleFallbacks(withCliThinking(mergedReviewer)),
     },
+    chats: mergeChats(globalInput.chats, repoInput.chats),
     worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
     gates: repoInput.gates
       ? Object.fromEntries(Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]))
@@ -782,6 +789,7 @@ export function resolveRepoConfig(
     engine,
     defaults,
     roles: mergedRoles,
+    chats: mergeChats(baseConfig.chats, repoInput.chats),
     worktree_setup: repoInput.worktree_setup ? [...repoInput.worktree_setup] : [],
     gates: repoInput.gates
       ? Object.fromEntries(Object.entries(repoInput.gates).map(([glob, cmds]) => [glob, [...cmds]]))
@@ -792,4 +800,32 @@ export function resolveRepoConfig(
 
   const resolved = ResolvedConfigSchema.parse(candidate);
   return setInheritedRoleFields(resolved, inheritedByRole);
+}
+
+export interface ResolvedChatConfig {
+  model: string;
+  thinking?: ThinkingLevel;
+  idleTimeoutSec: number;
+}
+
+/** Settings for chat turns: `chats.*` -> `roles.planner.*`. */
+export function resolveChatConfig(config: PatoConfig): ResolvedChatConfig {
+  const { chats } = config;
+  const { planner } = config.roles;
+  return {
+    model: chats?.model ?? planner.model,
+    thinking: chats?.thinking ?? planner.thinking,
+    idleTimeoutSec: chats?.idle_timeout_sec ?? planner.idle_timeout_sec,
+  };
+}
+
+/** Settings for chat promotion: `chats.promote.*` -> `chats.*` -> `roles.planner.*`. */
+export function resolveChatPromoteConfig(config: PatoConfig): ResolvedChatConfig {
+  const promote = config.chats?.promote;
+  const chat = resolveChatConfig(config);
+  return {
+    model: promote?.model ?? chat.model,
+    thinking: promote?.thinking ?? chat.thinking,
+    idleTimeoutSec: promote?.idle_timeout_sec ?? chat.idleTimeoutSec,
+  };
 }

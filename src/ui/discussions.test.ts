@@ -18,7 +18,7 @@ import {
   getDiscussion,
   updateDiscussion,
 } from "../discussions/store.ts";
-import type { AgentAdapter } from "../engine/adapters/types.ts";
+import type { AgentAdapter, AgentRunOptions, AgentRunResult } from "../engine/adapters/types.ts";
 import { runGit } from "../engine/git.ts";
 import { computeRunHash } from "../engine/run-id.ts";
 import { createInitialState, readStateFile, writeStateAtomic } from "../engine/runner.ts";
@@ -327,6 +327,136 @@ describe("messages, abort and synthesize", () => {
       prompt: "Split task two.",
     });
     await expectApiError(() => controller.synthesize(id, '{"target":"ship"}'), 400, "INVALID_BODY");
+  });
+});
+
+describe("synthesis streaming and cancellation", () => {
+  /** A controller whose synthesis agent stays in flight until the test finishes it. */
+  function deferredSynthesis() {
+    const started = Promise.withResolvers<AgentRunOptions>();
+    const finished = Promise.withResolvers<AgentRunResult>();
+    const deferred = createUiDiscussionsController({
+      discussionsDir: dir,
+      runsRoot,
+      runner,
+      hub,
+      globalConfigPath,
+      adapter: {
+        name: "deferred",
+        run(opts) {
+          started.resolve(opts);
+          return finished.promise;
+        },
+      },
+    });
+    const finish = (rawOutput: string) =>
+      finished.resolve({ rawOutput, exitCode: 0, timedOut: false });
+    return { deferred, started: started.promise, finish, fail: finished.reject };
+  }
+
+  const textDelta = (delta: string) => ({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta },
+  });
+
+  const frame = (event: string, data: object) =>
+    `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+  async function discussed(): Promise<string> {
+    const { id } = create({ scope: "repo", repoPath: repo, initialMessage: "Plan widgets" });
+    await waitForIdle(id);
+    return id;
+  }
+
+  test("throws pre-flight errors synchronously instead of streaming them", async () => {
+    const { id } = create({ scope: "repo", repoPath: repo });
+    const plan = '{"target":"plan"}';
+    expect(() => controller.synthesizeStream("missing", plan)).toThrow("Discussion not found");
+    expect(() => controller.synthesizeStream(id, plan)).toThrow("no messages");
+    expect(() => controller.synthesizeStream(id, '{"target":"ship"}')).toThrow(
+      "Invalid request body",
+    );
+    piScript = HANG;
+    controller.sendMessage(id, '{"content":"How to cache?"}');
+    await expectApiError(() => controller.synthesizeStream(id, plan), 409, "TURN_IN_PROGRESS");
+  });
+
+  test("streams status, delta and done frames", async () => {
+    const id = await discussed();
+    const { deferred, started, finish } = deferredSynthesis();
+    const signal = new AbortController().signal;
+
+    const response = deferred.synthesizeStream(id, '{"target":"plan"}', { signal });
+    const { onEvent } = await started;
+    onEvent!(textDelta("# Cache"));
+    finish("# Cache");
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    expect(response.headers.get("connection")).toBe("keep-alive");
+    expect(await response.text()).toBe(
+      [
+        frame("status", { phase: "starting" }),
+        frame("status", { phase: "writing" }),
+        frame("delta", { delta: "# Cache" }),
+        frame("done", { prompt: "# Cache", title: "Cache" }),
+      ].join(""),
+    );
+  });
+
+  test("does not expose unexpected errors in the error frame", async () => {
+    const id = await discussed();
+    const { deferred, started, fail } = deferredSynthesis();
+
+    const response = deferred.synthesizeStream(id, '{"target":"plan"}');
+    await started;
+    fail(new Error("spawn /secret/pi ENOENT"));
+
+    expect(await response.text()).toBe(
+      frame("status", { phase: "starting" }) + frame("error", { error: "Internal server error" }),
+    );
+  });
+
+  test("aborts the agent and ignores later events when the stream is cancelled", async () => {
+    const id = await discussed();
+    const { deferred, started, finish } = deferredSynthesis();
+
+    const response = deferred.synthesizeStream(id, '{"target":"plan"}');
+    const opts = await started;
+    expect(opts.signal!.aborted).toBe(false);
+    await response.body!.cancel();
+
+    expect(opts.signal!.aborted).toBe(true);
+    expect(() => opts.onEvent!(textDelta("late"))).not.toThrow();
+    finish("late");
+  });
+
+  test("closes without an error frame when the request signal aborts", async () => {
+    const id = await discussed();
+    const { deferred, started, finish } = deferredSynthesis();
+    const client = new AbortController();
+
+    const response = deferred.synthesizeStream(id, '{"target":"plan"}', { signal: client.signal });
+    const opts = await started;
+    client.abort();
+    expect(opts.signal!.aborted).toBe(true);
+    finish("ignored");
+
+    expect(await response.text()).toBe(frame("status", { phase: "starting" }));
+  });
+
+  test("forwards the request signal to the JSON synthesis", async () => {
+    const id = await discussed();
+    const { deferred, started, finish } = deferredSynthesis();
+    const client = new AbortController();
+
+    const response = deferred.synthesize(id, '{"target":"plan"}', { signal: client.signal });
+    const opts = await started;
+    client.abort();
+    expect(opts.signal!.aborted).toBe(true);
+    finish("ignored");
+
+    await expectApiError(() => response, 500, "SYNTHESIS_FAILED");
   });
 });
 

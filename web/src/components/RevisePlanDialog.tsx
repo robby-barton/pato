@@ -1,5 +1,5 @@
-import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { Check, Copy, Loader2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { FIELD_CLASSES } from "@/components/NewPlanDialog";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,6 +12,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { buildReplanCliCommand } from "@/lib/discussions-utils";
+import type { SynthesisPhase } from "@/lib/types";
+import type { DiscussionSynthesisState } from "@/lib/use-discussion-synthesis";
 
 type CopyTarget = "command" | "feedback";
 
@@ -20,10 +22,17 @@ interface CopyState {
   ok: boolean;
 }
 
+const PHASE_LABELS: Record<SynthesisPhase, string> = {
+  starting: "Starting...",
+  thinking: "Thinking...",
+  writing: "Drafting feedback...",
+};
+
 export function RevisePlanContent({
   shortId,
   feedback,
   copyState,
+  synthesis,
   onFeedbackChange,
   onCopy,
 }: {
@@ -31,6 +40,7 @@ export function RevisePlanContent({
   feedback: string;
   /** The outcome of the last copy, if any. */
   copyState: CopyState | null;
+  synthesis?: DiscussionSynthesisState;
   onFeedbackChange: (feedback: string) => void;
   onCopy: (target: CopyTarget, text: string) => void;
 }) {
@@ -41,7 +51,7 @@ export function RevisePlanContent({
     return (
       <Button
         variant={target === "command" ? "default" : "outline"}
-        disabled={blank}
+        disabled={blank || Boolean(synthesis?.active)}
         onClick={() => onCopy(target, text)}
       >
         {copied ? <Check /> : <Copy />}
@@ -62,9 +72,32 @@ export function RevisePlanContent({
         <textarea
           className={`${FIELD_CLASSES} min-h-32 py-1.5 sm:min-h-40`}
           value={feedback}
+          readOnly={Boolean(synthesis?.active)}
           onChange={(event) => onFeedbackChange(event.target.value)}
         />
       </label>
+      {synthesis?.active && (
+        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span role="status" className="flex items-center gap-1.5">
+            <Loader2 className="size-3 animate-spin" />
+            {PHASE_LABELS[synthesis.phase ?? "starting"]}
+          </span>
+          <Button type="button" variant="outline" size="xs" onClick={synthesis.stop}>
+            Stop
+          </Button>
+        </div>
+      )}
+      {!synthesis?.active && synthesis?.error && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded-md bg-destructive/10 p-2 text-xs text-destructive"
+        >
+          <span className="min-w-0 wrap-anywhere whitespace-pre-wrap">{synthesis.error}</span>
+          <Button type="button" variant="outline" size="xs" onClick={synthesis.retry}>
+            Retry
+          </Button>
+        </div>
+      )}
       <div className="space-y-1">
         <span>Command</span>
         <pre className="max-h-32 overflow-y-auto rounded-lg bg-muted p-2 font-mono text-xs wrap-anywhere whitespace-pre-wrap">
@@ -95,12 +128,24 @@ export function RevisePlanContent({
 function RevisePlanReview({
   shortId,
   initialFeedback,
+  synthesis,
 }: {
   shortId: string;
   initialFeedback: string;
+  synthesis?: DiscussionSynthesisState;
 }) {
   const [feedback, setFeedback] = useState(initialFeedback);
   const [copyState, setCopyState] = useState<CopyState | null>(null);
+  const lastSyncedSynthesisText = useRef("");
+
+  // Only new synthesis text overwrites the field, so edits made once the stream ends survive.
+  useEffect(() => {
+    const text = synthesis?.text;
+    if (text === undefined || text === lastSyncedSynthesisText.current) return;
+    lastSyncedSynthesisText.current = text;
+    setFeedback(text);
+    setCopyState(null);
+  }, [synthesis?.text]);
 
   // `navigator.clipboard` is missing on insecure origins, which also lands in the `catch`.
   async function copy(target: CopyTarget, text: string) {
@@ -117,6 +162,7 @@ function RevisePlanReview({
       shortId={shortId}
       feedback={feedback}
       copyState={copyState}
+      synthesis={synthesis}
       onFeedbackChange={(next) => {
         setFeedback(next);
         setCopyState(null);
@@ -132,11 +178,13 @@ export function RevisePlanDialog({
   onOpenChange,
   shortId,
   initialFeedback,
+  synthesis,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   shortId: string;
   initialFeedback: string;
+  synthesis?: DiscussionSynthesisState;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -147,7 +195,11 @@ export function RevisePlanDialog({
           event.preventDefault();
         }}
       >
-        <RevisePlanReview shortId={shortId} initialFeedback={initialFeedback} />
+        <RevisePlanReview
+          shortId={shortId}
+          initialFeedback={initialFeedback}
+          synthesis={synthesis}
+        />
       </DialogContent>
     </Dialog>
   );
