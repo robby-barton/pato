@@ -18,6 +18,8 @@ export interface AgentRunOptions {
   thinking?: ThinkingLevel;
   /** Optional cancellation signal used to terminate the adapter process group. */
   signal?: AbortSignal;
+  /** Optional listener for each JSON object event the agent writes to stdout, in order. */
+  onEvent?: (event: Record<string, unknown>) => void;
 }
 
 export interface AgentRunResult {
