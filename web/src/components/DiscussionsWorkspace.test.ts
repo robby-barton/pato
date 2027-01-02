@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as React from "react";
-import { createElement, isValidElement, type ReactNode } from "react";
+import { type ComponentProps, createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { App } from "../App.tsx";
 import type { Discussion, UiSseEvent } from "../lib/types.ts";
@@ -18,6 +18,7 @@ import { FIELD_CLASSES, NewPlanDialog } from "./NewPlanDialog.tsx";
 import { ConfirmDialog } from "./RunActionBar.tsx";
 import { RunControlRoom } from "./RunControlRoom.tsx";
 import { Button } from "./ui/button.tsx";
+import { DialogTitle } from "./ui/dialog.tsx";
 
 function discussion(id: string, partial: Partial<Discussion> = {}): Discussion {
   return {
@@ -134,10 +135,19 @@ function stubFetch(respond: (url: string, method: string) => unknown): Request[]
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** The literal text of an unrendered element tree. */
+function textOf(node: ReactNode): string {
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (isValidElement<AnyProps>(node)) return textOf(node.props.children);
+  return typeof node === "string" ? node : "";
+}
+
 describe("App routing", () => {
   test.each([
     ["#/", MissionControl, {}],
     ["#/runs/r7", RunControlRoom, { runId: "r7" }],
+    ["#/chats", DiscussionsWorkspace, { discussionId: undefined }],
+    ["#/chats/d9", DiscussionsWorkspace, { discussionId: "d9" }],
     ["#/discussions", DiscussionsWorkspace, { discussionId: undefined }],
     ["#/discussions/d9", DiscussionsWorkspace, { discussionId: "d9" }],
   ])("renders the view of %s", (hash, view, props) => {
@@ -166,13 +176,13 @@ describe("DiscussionListItem", () => {
 
   test("shows the title, repo, age, and a link to every spawned run", () => {
     const html = render({ spawnedRunIds: ["run-a", "run-b"] });
-    expect(html).toContain('href="#/discussions/d%201"');
+    expect(html).toContain('href="#/chats/d%201"');
     expect(html).toContain(">Cache design</span>");
     expect(html).toContain(">widget-repo</span>");
     expect(html).toContain(">3h ago</time>");
     expect(html).toContain('href="#/runs/run-a"');
     expect(html).toContain('href="#/runs/run-b"');
-    expect(html).not.toContain("Run discussion");
+    expect(html).not.toContain("Run chat");
   });
 
   test("badges a discussion without a repository as General", () => {
@@ -189,7 +199,7 @@ describe("DiscussionListItem", () => {
     const failed = render({ status: "error" });
     expect(failed).toMatch(/aria-label="Error"[^>]*bg-destructive/);
     expect(failed).not.toContain("animate-spin");
-    expect(render({ scope: "run", runId: "run-origin" })).toContain("Run discussion");
+    expect(render({ scope: "run", runId: "run-origin" })).toContain("Run chat");
   });
 });
 
@@ -290,18 +300,63 @@ describe("DiscussionsWorkspace", () => {
     const header = chat.headerSlot as React.ReactElement<AnyProps>;
     expect(header.type).toBe(DiscussionDetailHeader);
     expect(listed(tree)).toEqual(["d-app", "d-site", "d-general"]);
-    expect(findAll(tree, "a").map((props) => props.href)).toContain("#/discussions");
+    expect(findAll(tree, "a").map((props) => props.href)).toContain("#/chats");
+  });
+
+  test("labels the list and its states as chats", async () => {
+    stubWindow();
+    stubFetch((url) => (url === "/api/repos" ? { repos: [] } : { discussions: [] }));
+    const workspace = mount(DiscussionsWorkspace);
+    const render = () => workspace({ refreshKey: 0, subscribe: () => () => {} });
+
+    const loading = render();
+    expect(textOf(find(loading, "h1")!.children)).toBe("Chats");
+    expect(textOf(find(loading, "label")!.children)).toBe("Include run chats");
+    expect(textOf(loading)).toContain("Loading chats…");
+    expect(textOf(loading)).toContain("Select a chat or start a new one.");
+    await settle();
+    expect(textOf(render())).toContain("No chats found.");
+  });
+
+  test("reports loading and failures of a thread and the list as chats", async () => {
+    stubWindow();
+    globalThis.fetch = (async () =>
+      Response.json({ error: "Store is unreadable" }, { status: 500 })) as unknown as typeof fetch;
+    const workspace = mount(DiscussionsWorkspace);
+    const render = () =>
+      workspace({ discussionId: "d-gone", refreshKey: 0, subscribe: () => () => {} });
+
+    const loading = render();
+    expect(textOf(loading)).toContain("Loading chat…");
+    expect(textOf(loading)).toContain("All chats");
+    await settle();
+    const failed = textOf(render());
+    expect(failed).toContain("Failed to load chats: Store is unreadable");
+    expect(failed).toContain("Failed to load chat: Store is unreadable");
   });
 
   test("navigates to a newly created discussion", () => {
     const { location, render } = setup();
     const dialog = find(render(), NewDiscussionDialog)!;
     (dialog.onCreated as (created: Discussion) => void)(discussion("d-new"));
-    expect(location.hash).toBe("#/discussions/d-new");
+    expect(location.hash).toBe("#/chats/d-new");
   });
 });
 
 describe("NewDiscussionDialog", () => {
+  test("titles the dialog and explains a blank prompt in chat terms", () => {
+    const dialog = mount(NewDiscussionDialog);
+    const tree = dialog({ recentRepos: [], onCreated: () => {} });
+    expect(textOf(find(tree, DialogTitle)!.children)).toBe("New chat");
+
+    const form = mount(NewDiscussionForm);
+    const render = () =>
+      form({ ...(find(tree, NewDiscussionForm) as ComponentProps<typeof NewDiscussionForm>) });
+    expect(textOf(render())).not.toContain("Enter a prompt");
+    (find(render(), "textarea")!.onBlur as () => void)();
+    expect(textOf(render())).toContain("Enter a prompt to start the chat.");
+  });
+
   test("submits a general discussion when the repository is blank", async () => {
     const requests = stubFetch(() => GENERAL);
     const created: Discussion[] = [];
@@ -346,6 +401,10 @@ describe("DiscussionDetailHeader", () => {
     const click = (label: string) => (button(label).onClick as () => unknown)();
     return { render, button, click, renamed, deleted };
   }
+
+  test("asks to delete the chat", () => {
+    expect(find(setup().render(), ConfirmDialog)!.title).toBe("Delete chat?");
+  });
 
   test("links every spawned run", () => {
     const html = renderToStaticMarkup(

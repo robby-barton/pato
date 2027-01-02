@@ -59,25 +59,27 @@ describe("hash router", () => {
     expect(parseHashRoute(runRouteHash("x%y #1/2"))).toEqual({ view: "run", runId: "x%y #1/2" });
   });
 
-  test("parses the discussions list and decodes a discussion route", () => {
-    for (const hash of ["#/discussions", "#/discussions/"]) {
+  test.each(["chats", "discussions"])("parses the list and a thread route under #/%s", (prefix) => {
+    for (const hash of [`#/${prefix}`, `#/${prefix}/`]) {
       expect(parseHashRoute(hash)).toEqual({ view: "discussions" });
     }
-    expect(parseHashRoute("#/discussions/abc%201")).toEqual({
-      view: "discussions",
-      discussionId: "abc 1",
-    });
-  });
-
-  test("falls back to the runs list on malformed or nested discussion routes", () => {
-    for (const hash of ["#/discussions/%E0%A4%A", "#/discussions/a/b", "#/discussionsx"]) {
-      expect(parseHashRoute(hash)).toEqual({ view: "runs" });
+    for (const hash of [`#/${prefix}/abc%201%2Fd`, `#/${prefix}/abc%201%2Fd/`]) {
+      expect(parseHashRoute(hash)).toEqual({ view: "discussions", discussionId: "abc 1/d" });
     }
   });
 
+  test.each(["chats", "discussions"])(
+    "falls back to the runs list on malformed or nested routes under #/%s",
+    (prefix) => {
+      for (const hash of [`#/${prefix}/%E0%A4%A`, `#/${prefix}/a/b`, `#/${prefix}x`]) {
+        expect(parseHashRoute(hash)).toEqual({ view: "runs" });
+      }
+    },
+  );
+
   test("discussionsRouteHash encodes IDs and round-trips through parseHashRoute", () => {
-    expect(discussionsRouteHash()).toBe("#/discussions");
-    expect(discussionsRouteHash("a b/c")).toBe("#/discussions/a%20b%2Fc");
+    expect(discussionsRouteHash()).toBe("#/chats");
+    expect(discussionsRouteHash("a b/c")).toBe("#/chats/a%20b%2Fc");
     expect(parseHashRoute(discussionsRouteHash("x%y #1"))).toEqual({
       view: "discussions",
       discussionId: "x%y #1",

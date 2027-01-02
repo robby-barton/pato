@@ -1,4 +1,4 @@
-/** The top-level Discussions view: the filterable thread list beside the thread named by the URL. */
+/** The top-level Chats view: the filterable thread list beside the thread named by the URL. */
 import { cn } from "cn";
 import { ArrowLeft, Loader2, Pencil, Rocket, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -88,7 +88,7 @@ export function DiscussionListItem({
           )}
           {scope === "run" && (
             <Badge variant="outline" title={runId}>
-              Run discussion
+              Run chat
             </Badge>
           )}
           <time dateTime={updatedAt} className="ml-auto">
@@ -228,7 +228,7 @@ export function DiscussionDetailHeader({
           setError(null);
           setConfirmingDelete(open);
         }}
-        title="Delete discussion?"
+        title="Delete chat?"
         description={`“${title}” and its messages will be permanently deleted.`}
         confirmLabel="Delete"
         confirmVariant="destructive"
@@ -360,7 +360,7 @@ export function DiscussionsWorkspace({
         className={cn("min-w-0 flex-col gap-2 lg:flex", SIDEBAR_HEIGHT, open ? "hidden" : "flex")}
       >
         <div className="flex items-center justify-between gap-2">
-          <h1 className="font-semibold">Discussions</h1>
+          <h1 className="font-semibold">Chats</h1>
           <NewDiscussionDialog recentRepos={recentRepos} onCreated={created} />
         </div>
         <select
@@ -384,11 +384,11 @@ export function DiscussionsWorkspace({
             checked={includeRuns}
             onChange={(event) => setIncludeRuns(event.target.checked)}
           />
-          Include run discussions
+          Include run chats
         </label>
         {listError !== null && (
           <p role="alert" className="text-sm wrap-anywhere text-destructive">
-            Failed to load discussions: {listError}
+            Failed to load chats: {listError}
           </p>
         )}
         {visible.length > 0 ? (
@@ -404,7 +404,7 @@ export function DiscussionsWorkspace({
         ) : (
           listError === null && (
             <p className="text-sm text-muted-foreground">
-              {discussions ? "No discussions found." : "Loading discussions…"}
+              {discussions ? "No chats found." : "Loading chats…"}
             </p>
           )
         )}
@@ -418,7 +418,7 @@ export function DiscussionsWorkspace({
             className="flex w-fit items-center gap-1 text-sm text-muted-foreground hover:text-foreground lg:hidden"
           >
             <ArrowLeft className="size-4" />
-            All discussions
+            All chats
           </a>
         )}
         {active ? (
@@ -439,11 +439,11 @@ export function DiscussionsWorkspace({
           </div>
         ) : open && selectedError !== null ? (
           <p role="alert" className="text-sm wrap-anywhere text-destructive">
-            Failed to load discussion: {selectedError}
+            Failed to load chat: {selectedError}
           </p>
         ) : (
           <p className="text-sm text-muted-foreground">
-            {open ? "Loading discussion…" : "Select a discussion or start a new one."}
+            {open ? "Loading chat…" : "Select a chat or start a new one."}
           </p>
         )}
       </section>

@@ -156,22 +156,22 @@ describe("RunHeader pull request controls", () => {
   });
 });
 
-describe("RunHeader originating discussion link", () => {
+describe("RunHeader originating chat link", () => {
   function render(discussionId?: string): string {
     const state = { ...detail.state, discussion_id: discussionId };
     const props = { detail: { ...detail, state }, logs: [], onRefresh: () => {} };
     return renderToStaticMarkup(createElement(RunHeader, props));
   }
 
-  test("links back to the encoded discussion that the run came from", () => {
+  test("links back to the encoded chat that the run came from", () => {
     const link = /<a [^>]*href="([^"]*)"[^>]*>(.*?)<\/a>/.exec(render("disc 7/a"));
-    expect(link?.[1]).toBe("#/discussions/disc%207%2Fa");
-    expect(link?.[2]).toEndWith("Discussion");
+    expect(link?.[1]).toBe("#/chats/disc%207%2Fa");
+    expect(link?.[2]).toEndWith("Chat");
   });
 
-  test("adds no link to a run without a discussion", () => {
+  test("adds no link to a run without a chat", () => {
     expect(render()).not.toContain("<a ");
-    expect(render()).not.toContain("Discussion");
+    expect(render()).not.toContain("Chat");
   });
 });
 

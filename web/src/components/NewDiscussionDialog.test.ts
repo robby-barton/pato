@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { type ComponentProps, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { buildDiscussionRequest, NewDiscussionForm } from "./NewDiscussionDialog.tsx";
+import {
+  buildDiscussionRequest,
+  NewDiscussionDialog,
+  NewDiscussionForm,
+} from "./NewDiscussionDialog.tsx";
 import { FIELD_CLASSES } from "./NewPlanDialog.tsx";
 import { Dialog } from "./ui/dialog.tsx";
 
@@ -69,7 +73,16 @@ describe("NewDiscussionForm", () => {
     const html = render({ repo: "" });
 
     expect(html).toContain(">Repository path (optional)</label>");
-    expect(html).toContain("Leave blank to start a general discussion without a repository.");
+    expect(html).toContain("Leave blank to start a general chat without a repository.");
+  });
+
+  test("words the trigger, prompt, and submit button as a chat", () => {
+    const trigger = renderToStaticMarkup(
+      createElement(NewDiscussionDialog, { recentRepos: [], onCreated: () => {} }),
+    );
+    expect(trigger).toContain("New Chat</button>");
+    expect(render()).toContain('placeholder="What do you want to chat about?"');
+    expect(render()).toContain("Start chat</button>");
   });
 
   test("sizes the repo input, title input, and prompt textarea for touch devices", () => {

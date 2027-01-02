@@ -123,7 +123,7 @@ export function RunHeader({ detail, logs, onRefresh, prChecks, prChecksLoading }
             <Badge variant="outline" asChild>
               <a href={discussionsRouteHash(state.discussion_id)}>
                 <MessagesSquare />
-                Discussion
+                Chat
               </a>
             </Badge>
           )}
@@ -463,7 +463,7 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
       <Button variant="ghost" size="sm" asChild>
         <a href="#/">
           <ArrowLeft />
-          All runs
+          All tasks
         </a>
       </Button>
       {error !== null && (
@@ -492,7 +492,7 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
             <TabsList aria-label="Run view">
               <TabsTrigger value="pipeline">Pipeline</TabsTrigger>
               <TabsTrigger value="diff">Diff</TabsTrigger>
-              <TabsTrigger value="discuss">Discuss</TabsTrigger>
+              <TabsTrigger value="chat">Chat</TabsTrigger>
             </TabsList>
             <TabsContent value="pipeline">
               <Pipeline detail={data.detail} logs={data.logs} subscribe={subscribe} />
@@ -500,7 +500,7 @@ export function RunControlRoom({ runId, refreshKey, onRefresh, subscribe }: RunC
             <TabsContent value="diff">
               <RunDiffView runId={runId} refreshKey={refreshKey} />
             </TabsContent>
-            <TabsContent value="discuss">
+            <TabsContent value="chat">
               <RunDiscussTab detail={data.detail} subscribe={subscribe} />
             </TabsContent>
           </Tabs>

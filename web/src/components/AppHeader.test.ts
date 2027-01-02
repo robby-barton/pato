@@ -59,6 +59,7 @@ describe("AppHeader brand markup", () => {
   test("keeps the breadcrumb, indicators, and Refresh button", () => {
     const html = renderHeader(RUN_HASH);
     expect(html).toContain('aria-label="Breadcrumb"');
+    expect(html).toMatch(/aria-label="Breadcrumb"[^>]*><a href="#\/"[^>]*>Tasks<\/a>/);
     expect(html).toContain("20260101-abc");
     expect(html).toContain("Live");
     expect(html).toContain("Checking API");
@@ -77,15 +78,17 @@ describe("AppHeader primary navigation", () => {
   }
 
   test.each([
-    ["#/", "Runs"],
-    ["#/runs/123", "Runs"],
-    ["#/discussions", "Discussions"],
-    ["#/discussions/abc", "Discussions"],
+    ["#/", "Tasks"],
+    ["#/runs/123", "Tasks"],
+    ["#/chats", "Chats"],
+    ["#/chats/abc", "Chats"],
+    ["#/discussions", "Chats"],
+    ["#/discussions/abc", "Chats"],
   ])("on %s marks only %s as the current page", (hash, active) => {
     expect(primaryLinks(hash)).toEqual(
       [
-        { label: "Runs", href: "#/" },
-        { label: "Discussions", href: "#/discussions" },
+        { label: "Tasks", href: "#/" },
+        { label: "Chats", href: "#/chats" },
       ].map((link) => ({ ...link, current: link.label === active ? "page" : null })),
     );
   });
