@@ -433,6 +433,7 @@ describe("api discussions", () => {
     await fetchDiscussions({ repoPath: "/work/a&b c" }, signal);
     await fetchDiscussions({ runId: "r/1" });
     await fetchDiscussions({ scope: "repo" });
+    await fetchDiscussions({ scope: "general" });
     await fetchDiscussions({ repoPath: "/work/app", runId: "r2", scope: "run" });
 
     expect(sent()).toEqual([
@@ -440,6 +441,7 @@ describe("api discussions", () => {
       get("/api/discussions?repoPath=%2Fwork%2Fa%26b+c"),
       get("/api/discussions?runId=r%2F1"),
       get("/api/discussions?scope=repo"),
+      get("/api/discussions?scope=general"),
       get("/api/discussions?repoPath=%2Fwork%2Fapp&runId=r2&scope=run"),
     ]);
     expect(calls[1]?.init?.signal).toBe(signal);
@@ -468,6 +470,15 @@ describe("api discussions", () => {
       json("POST", "/api/discussions/f%266/synthesize", { target: "revise" }),
     ]);
     for (const { init } of calls) expect(init?.signal).toBe(signal);
+  });
+
+  test("createDiscussion posts a general discussion without a repository", async () => {
+    stubFetch(() => Response.json({ id: "d1", scope: "general" }, { status: 201 }));
+    const input = { scope: "general", initialMessage: "Naming ideas?" } as const;
+
+    expect(await createDiscussion(input)).toMatchObject({ scope: "general" });
+
+    expect(sent()).toEqual([json("POST", "/api/discussions", input)]);
   });
 
   test("planRun sends the discussion ID and returns the linked response", async () => {

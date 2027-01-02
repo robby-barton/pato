@@ -10,9 +10,10 @@ import {
   DiscussionListItem,
   DiscussionsWorkspace,
   filterDiscussions,
+  NO_REPO_FILTER,
 } from "./DiscussionsWorkspace.tsx";
 import { MissionControl } from "./MissionControl.tsx";
-import { NewDiscussionDialog } from "./NewDiscussionDialog.tsx";
+import { NewDiscussionDialog, NewDiscussionForm } from "./NewDiscussionDialog.tsx";
 import { FIELD_CLASSES, NewPlanDialog } from "./NewPlanDialog.tsx";
 import { ConfirmDialog } from "./RunActionBar.tsx";
 import { RunControlRoom } from "./RunControlRoom.tsx";
@@ -36,6 +37,11 @@ function discussion(id: string, partial: Partial<Discussion> = {}): Discussion {
 
 const APP = discussion("d-app", { updatedAt: "2026-01-05" });
 const SITE = discussion("d-site", { repoPath: "/work/site", updatedAt: "2026-01-04" });
+const GENERAL = discussion("d-general", {
+  scope: "general",
+  repoPath: undefined,
+  updatedAt: "2026-01-03",
+});
 const LINKED = discussion("d-run", { scope: "run", runId: "run-origin" });
 
 type AnyProps = Record<string, unknown> & { children?: ReactNode };
@@ -169,6 +175,14 @@ describe("DiscussionListItem", () => {
     expect(html).not.toContain("Run discussion");
   });
 
+  test("badges a discussion without a repository as General", () => {
+    const general = render({ scope: "general", repoPath: undefined });
+    expect(general).toContain(">General</span>");
+    expect(general).not.toContain("widget-repo");
+    expect(render()).not.toContain(">General</span>");
+    expect(render()).toContain('title="/home/dev/widget-repo"');
+  });
+
   test("indicates the turn status and a run scope", () => {
     expect(render()).not.toContain('role="img"');
     expect(render({ status: "running" })).toMatch(/animate-spin"[^>]*aria-label="Running"/);
@@ -182,11 +196,15 @@ describe("DiscussionListItem", () => {
 describe("filterDiscussions", () => {
   test("filters by scope and repository", () => {
     const ids = (repoPath: string, includeRuns: boolean) =>
-      filterDiscussions([APP, SITE, LINKED], { repoPath, includeRuns }).map(({ id }) => id);
-    expect(ids("", false)).toEqual(["d-app", "d-site"]);
-    expect(ids("", true)).toEqual(["d-app", "d-site", "d-run"]);
+      filterDiscussions([APP, SITE, GENERAL, LINKED], { repoPath, includeRuns }).map(
+        ({ id }) => id,
+      );
+    expect(ids("", false)).toEqual(["d-app", "d-site", "d-general"]);
+    expect(ids("", true)).toEqual(["d-app", "d-site", "d-general", "d-run"]);
     expect(ids("/work/app", false)).toEqual(["d-app"]);
     expect(ids("/work/app", true)).toEqual(["d-app", "d-run"]);
+    expect(ids(NO_REPO_FILTER, false)).toEqual(["d-general"]);
+    expect(ids(NO_REPO_FILTER, true)).toEqual(["d-general"]);
   });
 });
 
@@ -196,8 +214,7 @@ describe("DiscussionsWorkspace", () => {
     const requests = stubFetch((url) => {
       if (url === "/api/repos") return { repos: [] };
       if (url === "/api/discussions/d-run") return LINKED;
-      const all = url === "/api/discussions";
-      return { discussions: all ? [APP, SITE, LINKED] : [APP, SITE] };
+      return { discussions: [APP, SITE, GENERAL, LINKED] };
     });
     const listeners: Array<(event: UiSseEvent) => void> = [];
     const subscribe = (listener: (event: UiSseEvent) => void) => {
@@ -217,22 +234,36 @@ describe("DiscussionsWorkspace", () => {
     (find(tree, type)!.onChange as (event: unknown) => void)({ target });
   };
 
-  test("lists repo discussions, filtered by repo, with run discussions on request", async () => {
+  test("lists general and repo discussions, with run discussions on request", async () => {
     const { requests, render } = setup();
     render();
     await settle();
-    expect(requests).toContainEqual(["GET", "/api/discussions?scope=repo"]);
-    expect(listed(render())).toEqual(["d-app", "d-site"]);
+    expect(requests).toContainEqual(["GET", "/api/discussions"]);
+    expect(listed(render())).toEqual(["d-app", "d-site", "d-general"]);
 
     change(render(), "select", { value: "/work/site" });
     expect(listed(render())).toEqual(["d-site"]);
 
     change(render(), "select", { value: "" });
     change(render(), "input", { checked: true });
+    expect(listed(render())).toEqual(["d-app", "d-site", "d-general", "d-run"]);
+  });
+
+  test("filters to repo-less discussions without offering them as a repository", async () => {
+    const { render } = setup();
     render();
     await settle();
-    expect(requests).toContainEqual(["GET", "/api/discussions"]);
-    expect(listed(render())).toEqual(["d-app", "d-site", "d-run"]);
+
+    change(render(), "select", { value: NO_REPO_FILTER });
+    const tree = render();
+    expect(listed(tree)).toEqual(["d-general"]);
+    expect(findAll(tree, "option").map((props) => props.value)).toEqual([
+      "",
+      NO_REPO_FILTER,
+      "/work/app",
+      "/work/site",
+    ]);
+    expect(find(tree, NewDiscussionDialog)!.recentRepos).toEqual(["/work/app", "/work/site"]);
   });
 
   test("merges live updates into the list and re-fetches on reconnect", async () => {
@@ -241,12 +272,12 @@ describe("DiscussionsWorkspace", () => {
     await settle();
     const updated = { ...SITE, status: "running" as const, updatedAt: "2026-01-09" };
     emit({ type: "discussion.updated", data: { discussionId: SITE.id, discussion: updated } });
-    expect(listed(render())).toEqual(["d-site", "d-app"]);
+    expect(listed(render())).toEqual(["d-site", "d-app", "d-general"]);
 
     const before = requests.length;
     emit({ type: "connected", data: { run_id: null, timestamp: "2026-01-10" } });
     render();
-    expect(requests.slice(before)).toEqual([["GET", "/api/discussions?scope=repo"]]);
+    expect(requests.slice(before)).toEqual([["GET", "/api/discussions"]]);
   });
 
   test("opens the thread named by the route, even one that the list omits", async () => {
@@ -258,7 +289,7 @@ describe("DiscussionsWorkspace", () => {
     expect(chat.discussion).toEqual(LINKED);
     const header = chat.headerSlot as React.ReactElement<AnyProps>;
     expect(header.type).toBe(DiscussionDetailHeader);
-    expect(listed(tree)).toEqual(["d-app", "d-site"]);
+    expect(listed(tree)).toEqual(["d-app", "d-site", "d-general"]);
     expect(findAll(tree, "a").map((props) => props.href)).toContain("#/discussions");
   });
 
@@ -267,6 +298,26 @@ describe("DiscussionsWorkspace", () => {
     const dialog = find(render(), NewDiscussionDialog)!;
     (dialog.onCreated as (created: Discussion) => void)(discussion("d-new"));
     expect(location.hash).toBe("#/discussions/d-new");
+  });
+});
+
+describe("NewDiscussionDialog", () => {
+  test("submits a general discussion when the repository is blank", async () => {
+    const requests = stubFetch(() => GENERAL);
+    const created: Discussion[] = [];
+    const dialog = mount(NewDiscussionDialog);
+    const render = () =>
+      dialog({ recentRepos: ["/work/recent"], onCreated: (next) => created.push(next) });
+    const form = () => find(render(), NewDiscussionForm)!;
+
+    (form().onRepoChange as (repo: string) => void)("  ");
+    (form().onPromptChange as (prompt: string) => void)("Naming ideas?");
+    await (form().onSubmit as (event: unknown) => unknown)({ preventDefault: () => {} });
+
+    expect(requests).toEqual([
+      ["POST", "/api/discussions", { scope: "general", initialMessage: "Naming ideas?" }],
+    ]);
+    expect(created.map(({ id }) => id)).toEqual(["d-general"]);
   });
 });
 
@@ -371,6 +422,20 @@ describe("DiscussionDetailHeader", () => {
     expect(location.hash).toBe("#/runs/run-new");
     (dialog().onOpenChange as (open: boolean) => void)(false);
     expect(dialog().open).toBe(false);
+  });
+
+  test("promotes a repo-less discussion without preselecting a repository", async () => {
+    stubFetch(() => ({ prompt: "Synthesized idea" }));
+    const { render, click } = setup({ scope: "general", repoPath: undefined });
+
+    await click("Promote to Plan");
+
+    expect(find(render(), NewPlanDialog)).toMatchObject({
+      open: true,
+      initialPrompt: "Synthesized idea",
+      initialRepo: undefined,
+      discussionId: "d7",
+    });
   });
 
   test.each<[string, Partial<Discussion>]>([

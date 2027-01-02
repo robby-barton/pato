@@ -13,7 +13,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { getErrorMessage, validatePlanRepo } from "@/lib/actions-utils";
+import { getErrorMessage } from "@/lib/actions-utils";
 import { createDiscussion, type DiscoveredRepo, fetchRepos } from "@/lib/api";
 import { fallbackRecentRepos, getDefaultSelectedRepo } from "@/lib/repo-picker-utils";
 import type { CreateDiscussionRequest, Discussion } from "@/lib/types";
@@ -23,9 +23,9 @@ export function buildDiscussionRequest(input: {
   title: string;
   prompt: string;
 }): CreateDiscussionRequest {
+  const repoPath = input.repo.trim();
   return {
-    scope: "repo",
-    repoPath: input.repo.trim(),
+    ...(repoPath ? { scope: "repo", repoPath } : { scope: "general" }),
     title: input.title.trim() || undefined,
     initialMessage: input.prompt.trim(),
   };
@@ -57,7 +57,6 @@ export function NewDiscussionForm({
   onSubmit: (event: React.FormEvent) => void;
 }) {
   const [promptTouched, setPromptTouched] = useState(false);
-  const repoError = validatePlanRepo(repo);
   const promptBlank = !prompt.trim();
   const showPromptError = promptTouched && promptBlank;
   return (
@@ -69,10 +68,13 @@ export function NewDiscussionForm({
             value={repo}
             loading={reposLoading}
             disabled={submitting}
-            invalid={repoError !== null}
+            label="Repository path (optional)"
+            placeholder="Search repositories, or leave blank"
             onChange={onRepoChange}
           />
-          {repoError !== null && <p className="text-xs text-destructive">{repoError}</p>}
+          <p className="text-xs text-muted-foreground">
+            Leave blank to start a general discussion without a repository.
+          </p>
         </div>
         <label className="block space-y-1">
           <span>Title (optional)</span>
@@ -112,7 +114,7 @@ export function NewDiscussionForm({
           <DialogClose asChild>
             <Button variant="outline">Cancel</Button>
           </DialogClose>
-          <Button type="submit" disabled={submitting || repoError !== null || promptBlank}>
+          <Button type="submit" disabled={submitting || promptBlank}>
             {submitting ? <Loader2 className="animate-spin" /> : <MessageSquarePlus />}
             Start discussion
           </Button>
@@ -172,7 +174,7 @@ export function NewDiscussionDialog({ recentRepos, onCreated }: NewDiscussionDia
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (validatePlanRepo(repo) || !prompt.trim()) return;
+    if (!prompt.trim()) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -211,7 +213,9 @@ export function NewDiscussionDialog({ recentRepos, onCreated }: NewDiscussionDia
       >
         <DialogHeader>
           <DialogTitle>New discussion</DialogTitle>
-          <DialogDescription>Brainstorm about a repository before planning.</DialogDescription>
+          <DialogDescription>
+            Brainstorm before planning, with or without a repository.
+          </DialogDescription>
         </DialogHeader>
         <NewDiscussionForm
           repos={fetchedRepos ?? fallbackRecentRepos(recentRepos)}

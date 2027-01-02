@@ -537,7 +537,7 @@ export interface PushTestResponse {
   pruned: number;
 }
 
-export type DiscussionScope = "repo" | "run";
+export type DiscussionScope = "general" | "repo" | "run";
 export type DiscussionStatus = "idle" | "running" | "error";
 export type DiscussionToolCallStatus = "running" | "done" | "error";
 
@@ -559,7 +559,7 @@ export interface Discussion {
   id: string;
   title: string;
   scope: DiscussionScope;
-  repoPath: string;
+  repoPath?: string;
   /** Always set when `scope` is `run`. */
   runId?: string;
   piSessionPath: string;
@@ -575,6 +575,7 @@ export interface DiscussionsListResponse {
   discussions: Discussion[];
 }
 
+/** `repoPath` and `runId` are omitted when `scope` is `general`. */
 export interface CreateDiscussionRequest {
   scope: DiscussionScope;
   /** Required when `scope` is `repo`. */

@@ -35,11 +35,10 @@ const repoHint = "Select or enter a repository path.";
 
 describe("NewDiscussionForm", () => {
   test.each([
-    ["the repo is empty", { repo: "" }],
-    ["the repo is whitespace", { repo: "   " }],
     ["the prompt is empty", { prompt: "" }],
     ["the prompt is whitespace", { prompt: " \n " }],
     ["a request is in flight", { submitting: true }],
+    ["the repo and prompt are empty", { repo: "", prompt: "" }],
   ])("disables submit while %s", (_case, props) => {
     expect(submitButton(render(props))).toContain('disabled=""');
   });
@@ -54,8 +53,23 @@ describe("NewDiscussionForm", () => {
     expect(html).not.toContain('role="alert"');
   });
 
-  test("hints that a repository is missing", () => {
-    expect(render({ repo: "" })).toContain(repoHint);
+  test.each([
+    ["empty", ""],
+    ["whitespace", "   "],
+  ])("allows submit without an error while the repo is %s", (_case, repo) => {
+    const html = render({ repo });
+
+    expect(submitButton(html)).toBeDefined();
+    expect(submitButton(html)).not.toContain('disabled=""');
+    expect(html).not.toContain(repoHint);
+    expect(html).not.toContain('aria-invalid="true"');
+  });
+
+  test("says that the repository is optional", () => {
+    const html = render({ repo: "" });
+
+    expect(html).toContain(">Repository path (optional)</label>");
+    expect(html).toContain("Leave blank to start a general discussion without a repository.");
   });
 
   test("sizes the repo input, title input, and prompt textarea for touch devices", () => {
@@ -88,6 +102,16 @@ describe("buildDiscussionRequest", () => {
       title: "Session caching",
       initialMessage: "How should we cache sessions?",
     });
+  });
+
+  test.each([
+    ["empty", ""],
+    ["whitespace", "  \t "],
+  ])("builds a general request without a repoPath while the repo is %s", (_case, repo) => {
+    const request = buildDiscussionRequest({ repo, title: " Naming ", prompt: " Ideas? " });
+
+    expect(request).toStrictEqual({ scope: "general", title: "Naming", initialMessage: "Ideas?" });
+    expect(request).not.toHaveProperty("repoPath");
   });
 
   test("leaves out a blank title", () => {

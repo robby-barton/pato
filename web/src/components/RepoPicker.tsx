@@ -14,6 +14,8 @@ interface RepoPickerProps {
   invalid?: boolean;
   defaultOpen?: boolean;
   initialQuery?: string;
+  label?: string;
+  placeholder?: string;
   onChange: (repoPath: string) => void;
 }
 
@@ -25,6 +27,8 @@ export function RepoPicker({
   invalid = false,
   defaultOpen = false,
   initialQuery,
+  label = "Repository path",
+  placeholder = "Search repositories or enter a path",
   onChange,
 }: RepoPickerProps) {
   const id = useId();
@@ -123,7 +127,7 @@ export function RepoPicker({
   return (
     <div className="space-y-1">
       <label htmlFor={id} className="block">
-        Repository path
+        {label}
       </label>
       <div className="relative">
         <input
@@ -139,7 +143,7 @@ export function RepoPicker({
           autoComplete="off"
           spellCheck={false}
           className={`${FIELD_CLASSES} h-8 pr-16 font-mono`}
-          placeholder="Search repositories or enter a path"
+          placeholder={placeholder}
           disabled={disabled}
           value={text}
           onChange={(event) => {

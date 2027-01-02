@@ -24,6 +24,9 @@ import { discussionsRouteHash, runRouteHash } from "@/lib/router";
 import type { Discussion } from "@/lib/types";
 import type { SubscribeEvents } from "@/lib/use-event-stream";
 
+/** The repository filter value that selects the discussions without a repository. */
+export const NO_REPO_FILTER = "__none__";
+
 /** An empty `repoPath` matches every repository. */
 export function filterDiscussions(
   discussions: readonly Discussion[],
@@ -31,8 +34,8 @@ export function filterDiscussions(
 ): Discussion[] {
   return discussions.filter(
     (discussion) =>
-      (includeRuns || discussion.scope === "repo") &&
-      (!repoPath || discussion.repoPath === repoPath),
+      (includeRuns || discussion.scope !== "run") &&
+      (!repoPath || (discussion.repoPath ?? NO_REPO_FILTER) === repoPath),
   );
 }
 
@@ -76,9 +79,13 @@ export function DiscussionListItem({
           )}
         </span>
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Badge variant="secondary" title={repoPath}>
-            {repoNameFromPath(repoPath)}
-          </Badge>
+          {repoPath ? (
+            <Badge variant="secondary" title={repoPath}>
+              {repoNameFromPath(repoPath)}
+            </Badge>
+          ) : (
+            <Badge variant="secondary">General</Badge>
+          )}
           {scope === "run" && (
             <Badge variant="outline" title={runId}>
               Run discussion
@@ -288,7 +295,7 @@ export function DiscussionsWorkspace({
   // biome-ignore lint/correctness/useExhaustiveDependencies: the two keys trigger a re-fetch.
   useEffect(() => {
     const controller = new AbortController();
-    fetchDiscussions({ scope: includeRuns ? undefined : "repo" }, controller.signal).then(
+    fetchDiscussions({}, controller.signal).then(
       (data) => {
         if (controller.signal.aborted) return;
         setDiscussions(data.discussions);
@@ -299,7 +306,7 @@ export function DiscussionsWorkspace({
       },
     );
     return () => controller.abort();
-  }, [includeRuns, refreshKey, liveKey]);
+  }, [refreshKey, liveKey]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `refreshKey` triggers a re-fetch.
   useEffect(() => {
@@ -330,9 +337,9 @@ export function DiscussionsWorkspace({
   const active = selected?.id === discussionId ? selected : null;
   const scoped = filterDiscussions(discussions ?? [], { repoPath: "", includeRuns });
   const visible = filterDiscussions(scoped, { repoPath: repoFilter, includeRuns });
-  const recentRepos = [...new Set(scoped.map((discussion) => discussion.repoPath))];
+  const recentRepos = [...new Set(scoped.flatMap((discussion) => discussion.repoPath ?? []))];
   const repoOptions = [...new Set([...repos.map((repo) => repo.path), ...recentRepos, repoFilter])]
-    .filter(Boolean)
+    .filter((path) => path && path !== NO_REPO_FILTER)
     .sort();
 
   const created = (discussion: Discussion) => {
@@ -363,6 +370,7 @@ export function DiscussionsWorkspace({
           onChange={(event) => setRepoFilter(event.target.value)}
         >
           <option value="">All repositories</option>
+          <option value={NO_REPO_FILTER}>General (no repository)</option>
           {repoOptions.map((path) => (
             <option key={path} value={path}>
               {repos.find((repo) => repo.path === path)?.displayPath ?? path}
