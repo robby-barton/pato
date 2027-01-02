@@ -70,6 +70,12 @@ import {
   type WorktreeInfo,
 } from "./git.ts";
 import { getE2eRepoKey } from "./logs-discovery.ts";
+import {
+  type ExecuteAutoPrResult,
+  executeAutoPr,
+  type PrCommandRunner,
+  type PrTarget,
+} from "./pr.ts";
 
 /**
  * Bounded FIFO async semaphore used for `agentSem` and `gateSem`.
@@ -230,6 +236,8 @@ export interface RunOrchestratorOptions {
   repoConfigs?: Record<string, PatoConfig>;
   /** Re-run only the final E2E gates of a run whose tasks are all merged. */
   e2eRetry?: { skipReview: boolean };
+  /** `git`/`gh` runner used by auto-PR (defaults to the real commands). */
+  prRunner?: PrCommandRunner;
 }
 
 export interface OrchestratorResult {
@@ -237,6 +245,8 @@ export interface OrchestratorResult {
   e2eResult?: GateRunResult;
   /** Per-repo E2E gate results keyed by repo alias for multi-repo runs. */
   e2eResultsByRepo?: Record<string, GateRunResult>;
+  /** Present when auto-PR ran to completion for at least one enabled repo. */
+  prResult?: ExecuteAutoPrResult;
 }
 
 const MAX_CROSS_REPO_DIFF_CHARS = 8_000;
@@ -261,6 +271,9 @@ function applyCliOverridesToConfig(
   }
   if (cliOverrides.autoApprove !== undefined) {
     engine.auto_approve = cliOverrides.autoApprove;
+  }
+  if (cliOverrides.autoPr !== undefined) {
+    engine.auto_pr = cliOverrides.autoPr;
   }
   if (cliOverrides.e2eAutoHeal !== undefined) {
     engine.e2e_auto_heal = cliOverrides.e2eAutoHeal;
@@ -351,7 +364,8 @@ function fitCrossRepoDiffToBudget(
 
 /**
  * Executes the Pato DAG orchestrator loop until every task is either `merged` or `blocked`,
- * runs `e2e_gates` if all tasks merged, updates final `state.json`, clears `pid`, and returns.
+ * runs `e2e_gates` if all tasks merged, opens PRs for completed runs with auto-PR enabled,
+ * updates final `state.json`, clears `pid`, and returns.
  */
 export async function runOrchestrator(
   options: RunOrchestratorOptions,
@@ -1505,6 +1519,80 @@ export async function runOrchestrator(
 
   state.status = finalStatus;
   state.stage = "done";
+
+  // --- Auto-PR ---
+  let prResult: ExecuteAutoPrResult | undefined;
+  const alreadyMerged =
+    state.merged_at !== null ||
+    state.merge_commit !== null ||
+    Object.keys(state.merge_commits ?? {}).length > 0;
+  if (finalStatus === "completed" && !alreadyMerged) {
+    const targets: PrTarget[] = [];
+    for (const alias of touchedRepoAliases) {
+      const repo = resolvedRepos[alias];
+      const autoPr =
+        options.cliOverrides?.autoPr ??
+        state.auto_pr ??
+        (repoConfigs.get(alias) ?? config).engine.auto_pr;
+      if (repo && autoPr) {
+        targets.push({ alias, repo });
+      }
+    }
+
+    if (targets.length > 0) {
+      // `pid` stays set while pushing, so the run still reads as owned by this process.
+      persistState();
+      // A PR failure never downgrades the run: `pato pr` and `pato merge` must stay usable.
+      try {
+        prResult = await executeAutoPr({
+          runId: tasksFile.run_id,
+          state,
+          statePath,
+          targets,
+          specContent: spec,
+          tasksFile,
+          runner: options.prRunner,
+        });
+        for (const { alias, reason } of prResult.skipped) {
+          log(`[auto-pr] Skipping repo "${alias}": ${reason}`);
+        }
+
+        const { result } = prResult;
+        if (result !== null) {
+          // Mirror what `executeAutoPr` wrote, so the final persist does not drop it.
+          if (result.outcomes.some((outcome) => outcome.url !== null)) {
+            state.pr_url = result.prUrl;
+            state.pr_urls = result.prUrls;
+            state.pr_created_at = result.prCreatedAt;
+            state.pr = result.pr;
+            state.prs = result.prs;
+          }
+          const failures: string[] = [];
+          for (const { alias, status, url, error, crossLinkError } of result.outcomes) {
+            if (status === "failed") {
+              failures.push(`Repo "${alias}": ${error}`);
+            } else {
+              log(`[auto-pr] PR ${status} for repo "${alias}": ${url}`);
+            }
+            if (crossLinkError !== null) {
+              failures.push(`Repo "${alias}": ${crossLinkError}`);
+            }
+          }
+          for (const failure of failures) {
+            log(`[auto-pr] ${failure}`);
+          }
+          if (result.hadFailures) {
+            state.error = truncateText(`Auto-PR failed:\n${failures.join("\n")}`);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[auto-pr] ${msg}`);
+        state.error = truncateText(`Auto-PR failed: ${msg}`);
+      }
+    }
+  }
+
   state.pid = null;
   persistState();
 
@@ -1512,5 +1600,6 @@ export async function runOrchestrator(
     state,
     e2eResult,
     ...(isMultiRepo ? { e2eResultsByRepo } : {}),
+    ...(prResult ? { prResult } : {}),
   };
 }

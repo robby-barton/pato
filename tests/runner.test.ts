@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { isPidAlive, runCli } from "../src/cli.ts";
 import {
   AdapterRegistry,
@@ -29,6 +29,7 @@ import { computeE2eGateFingerprint } from "../src/engine/e2e-baseline.ts";
 import { runGit } from "../src/engine/git.ts";
 import { getE2eRepoKey } from "../src/engine/logs-discovery.ts";
 import { runPlanner } from "../src/engine/planner.ts";
+import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import {
   createInitialState,
   type RunOrchestratorOptions,
@@ -4052,5 +4053,228 @@ describe("runOrchestrator final E2E coordinator", () => {
     expect((await runGit(["branch", "--list", merged.featureBranch], merged.repoRoot)).stdout).toBe(
       "",
     );
+  });
+});
+
+describe("runOrchestrator auto-PR", () => {
+  const runId = "20261227-120000-test";
+  const featureBranch = `feat/${runId}`;
+  const prUrl = "https://github.com/acme/repo/pull/7";
+
+  /** A run whose only task is already merged, with `origin` optionally set to a bare repo. */
+  async function initPrRun(options: { remote?: boolean; autoPr?: boolean } = {}) {
+    const repo = await initTempRepo();
+    await runGit(["branch", featureBranch, "main"], repo.repoRoot);
+    const bare = join(repo.base, "origin.git");
+    if (options.remote !== false) {
+      await runGit(["init", "--bare", bare], repo.base);
+      await runGit(["remote", "add", "origin", bare], repo.repoRoot);
+    }
+    const tasksFile: TasksFile = {
+      run_id: runId,
+      base_branch: "main",
+      feature_branch: featureBranch,
+      repo_root: repo.repoRoot,
+      tasks: [
+        {
+          id: "t1",
+          title: "Already merged",
+          depends_on: [],
+          files: [],
+          instructions: "Nothing left to do",
+          acceptance_criteria: ["done"],
+        },
+      ],
+    };
+    writeRunFiles(repo.runDir, tasksFile);
+    const state = createInitialState(tasksFile, "running", process.pid);
+    state.tasks.t1 = { ...state.tasks.t1!, status: "merged" };
+    if (options.autoPr !== undefined) {
+      state.auto_pr = options.autoPr;
+    }
+    const statePath = join(repo.runDir, "state.json");
+    writeStateAtomic(statePath, state);
+    return { ...repo, bare, statePath };
+  }
+
+  /**
+   * Real git, including the push to the bare remote. `gh` is faked, and with `github` the push
+   * URL of `origin` reads as a GitHub repo, since a bare directory is never one.
+   */
+  function createPrRunner(options: { github?: boolean; fail?: "auth" | "pr create" } = {}) {
+    const ghCalls: string[] = [];
+    const gitCalls: string[] = [];
+    const statesAtCreate: Array<ReturnType<typeof readStateFile>> = [];
+    let statePath = "";
+    const runner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        gitCalls.push(args.join(" "));
+        const res = await defaultPrCommandRunner.runGit(args, cwd);
+        const isPushUrl = args.join(" ") === "remote get-url --push origin";
+        if (options.github !== false && isPushUrl && res.exitCode === 0) {
+          return { ...res, stdout: `https://github.com/acme/${basename(cwd)}.git\n` };
+        }
+        return res;
+      },
+      async runGh(args) {
+        const command = args.slice(0, 2).join(" ");
+        ghCalls.push(command);
+        if (command === "auth status") {
+          return options.fail === "auth"
+            ? { exitCode: 1, stdout: "", stderr: "not logged in to github.com" }
+            : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (command === "pr create") {
+          statesAtCreate.push(readStateFile(statePath));
+          return options.fail === "pr create"
+            ? { exitCode: 1, stdout: "", stderr: "GraphQL: rate limited" }
+            : { exitCode: 0, stdout: `${prUrl}\n`, stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "no pull requests found" };
+      },
+    };
+    const watch = (path: string) => {
+      statePath = path;
+      return runner;
+    };
+    return { watch, ghCalls, gitCalls, statesAtCreate };
+  }
+
+  const autoPrConfig = (worktreeRoot: string, autoPr: boolean): PatoConfig => {
+    const config = makeTestConfig(worktreeRoot);
+    return { ...config, engine: { ...config.engine, auto_pr: autoPr } };
+  };
+
+  test("pushes and records the PR when enabled by config, state.auto_pr, or the CLI", async () => {
+    for (const source of ["config", "state", "cli"] as const) {
+      const run = await initPrRun({ autoPr: source === "state" ? true : undefined });
+      const pr = createPrRunner();
+
+      const { state, prResult } = await runOrchestrator({
+        runDir: run.runDir,
+        config: autoPrConfig(run.worktreeRoot, source === "config"),
+        cliOverrides: source === "cli" ? { autoPr: true } : undefined,
+        prRunner: pr.watch(run.statePath),
+      });
+
+      expect(prResult?.result?.outcomes.map((o) => o.status)).toEqual(["created"]);
+      // The run reads as completed but still owned while the PR is being opened.
+      expect(pr.statesAtCreate.map((s) => [s.status, s.stage, s.pid])).toEqual([
+        ["completed", "done", process.pid],
+      ]);
+      expect((await runGit(["branch", "--list", featureBranch], run.bare)).stdout).toContain(
+        featureBranch,
+      );
+      const persisted = readStateFile(run.statePath);
+      for (const recorded of [state, persisted]) {
+        expect(recorded.status).toBe("completed");
+        expect(recorded.error).toBeNull();
+        expect(recorded.pid).toBeNull();
+        expect(recorded.pr_url).toBe(prUrl);
+        expect(recorded.pr_urls).toEqual({ default: prUrl });
+        expect(recorded.pr_created_at).toEqual(expect.any(String));
+        expect(recorded.pr).toEqual({ url: prUrl, number: 7, state: "open" });
+        expect(recorded.prs).toEqual({ default: { url: prUrl, number: 7, state: "open" } });
+      }
+    }
+  });
+
+  test("the CLI override beats state.auto_pr, which beats config", async () => {
+    const cases = [
+      { cli: false, plan: true, config: true, opens: false },
+      { cli: true, plan: false, config: false, opens: true },
+      { cli: undefined, plan: false, config: true, opens: false },
+      { cli: undefined, plan: true, config: false, opens: true },
+    ];
+    for (const { cli, plan, config, opens } of cases) {
+      const run = await initPrRun({ autoPr: plan });
+      const pr = createPrRunner();
+
+      const { state } = await runOrchestrator({
+        runDir: run.runDir,
+        config: autoPrConfig(run.worktreeRoot, config),
+        cliOverrides: { autoPr: cli },
+        prRunner: pr.watch(run.statePath),
+      });
+
+      expect(state.status).toBe("completed");
+      expect(state.pr_url).toBe(opens ? prUrl : undefined);
+      expect(pr.ghCalls.includes("pr create")).toBe(opens);
+    }
+  });
+
+  test("skips a repo with no remote or a local path remote without recording an error", async () => {
+    for (const [remote, reason] of [
+      [false, 'git remote "origin" is not configured'],
+      [true, 'git remote "origin" is not a GitHub remote'],
+    ] as const) {
+      const run = await initPrRun({ remote });
+      const pr = createPrRunner({ github: false });
+      const logs: string[] = [];
+
+      const { state, prResult } = await runOrchestrator({
+        runDir: run.runDir,
+        config: autoPrConfig(run.worktreeRoot, true),
+        prRunner: pr.watch(run.statePath),
+        log: (message) => logs.push(message),
+      });
+
+      expect(state.status).toBe("completed");
+      expect(state.error).toBeNull();
+      expect(state.pr_url).toBeUndefined();
+      expect(prResult?.result).toBeNull();
+      expect(logs).toContain(`[auto-pr] Skipping repo "default": ${reason}`);
+      expect(pr.ghCalls).toEqual([]);
+    }
+  });
+
+  test("never attempts auto-PR for a partial_failure or already merged run", async () => {
+    for (const merged of [false, true]) {
+      const run = await initPrRun();
+      if (merged) {
+        const recorded = readStateFile(run.statePath);
+        writeStateAtomic(run.statePath, { ...recorded, merged_at: recorded.started_at });
+      }
+      const pr = createPrRunner();
+      const config = autoPrConfig(run.worktreeRoot, true);
+
+      const { state, prResult } = await runOrchestrator({
+        runDir: run.runDir,
+        config: {
+          ...config,
+          e2e_gates: merged ? [] : ["false"],
+          engine: { ...config.engine, e2e_auto_heal: false },
+        },
+        prRunner: pr.watch(run.statePath),
+      });
+
+      expect(state.status).toBe(merged ? "completed" : "partial_failure");
+      expect(prResult).toBeUndefined();
+      expect([...pr.gitCalls, ...pr.ghCalls]).toEqual([]);
+    }
+  });
+
+  test("keeps the run completed and records gh auth or PR creation failures", async () => {
+    for (const [fail, message] of [
+      ["auth", "not logged in to github.com"],
+      ["pr create", "GraphQL: rate limited"],
+    ] as const) {
+      const run = await initPrRun();
+      const pr = createPrRunner({ fail });
+
+      const { state } = await runOrchestrator({
+        runDir: run.runDir,
+        config: autoPrConfig(run.worktreeRoot, true),
+        prRunner: pr.watch(run.statePath),
+      });
+
+      const persisted = readStateFile(run.statePath);
+      expect(persisted.status).toBe("completed");
+      expect(persisted.pid).toBeNull();
+      expect(persisted.error).toStartWith("Auto-PR failed:");
+      expect(persisted.error).toContain(message);
+      expect(persisted.error).toBe(state.error);
+      expect(persisted.pr_url).toBeUndefined();
+    }
   });
 });

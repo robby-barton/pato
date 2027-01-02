@@ -20,6 +20,7 @@ import {
   type AgentRunResult,
 } from "../src/engine/adapters/index.ts";
 import { branchExists, getCurrentBranch, getHeadSha, runGit } from "../src/engine/git.ts";
+import { defaultPrCommandRunner, type PrCommandRunner } from "../src/engine/pr.ts";
 import {
   createInitialTaskState,
   type RunOrchestratorOptions,
@@ -150,6 +151,7 @@ function writeRepoGatesFile(
     gates?: Record<string, string[]>;
     e2e_gates?: string[];
     e2e_auto_heal?: boolean;
+    auto_pr?: boolean;
   },
 ): void {
   const lines: string[] = [];
@@ -175,8 +177,9 @@ function writeRepoGatesFile(
       lines.push(`  - ${JSON.stringify(command)}`);
     }
   }
-  if (config.e2e_auto_heal !== undefined) {
-    lines.push("engine:", `  e2e_auto_heal: ${config.e2e_auto_heal}`);
+  const engine = (["e2e_auto_heal", "auto_pr"] as const).filter((key) => config[key] !== undefined);
+  if (engine.length > 0) {
+    lines.push("engine:", ...engine.map((key) => `  ${key}: ${config[key]}`));
   }
   mkdirSync(join(repoRoot, ".pato"), { recursive: true });
   writeFileSync(join(repoRoot, ".pato", "gates.yaml"), `${lines.join("\n")}\n`, "utf-8");
@@ -1257,6 +1260,148 @@ describe("multi-repo final E2E auto-heal and retry", () => {
     // A changed gate configuration invalidates the recorded pass.
     await fixture.run({ api: [fixture.apiPassing, "true"], web: gates.web }, retry);
     expect(fixture.apiRuns()).toBe(3);
+  });
+});
+
+describe("multi-repo auto-PR", () => {
+  const urls = {
+    api: "https://github.com/acme/api/pull/11",
+    web: "https://github.com/acme/web/pull/22",
+  };
+
+  /**
+   * Two repos with merged tasks and a bare `origin` each. Real git runs (including pushes), `gh`
+   * is faked, and only the `github` aliases report a GitHub push URL.
+   */
+  async function createPrFixture(
+    runId: string,
+    options: { github: Array<"api" | "web">; autoPr: { api: boolean; web: boolean } },
+  ) {
+    const fixture = await createTwoRepoFeatureFixture(runId);
+    writeGlobalConfig(createTempDir("pato-multi-exec-pr-wt-"));
+    const state = readStateFile(fixture.statePath);
+    state.tasks = {
+      t1: { ...createInitialTaskState("api"), status: "merged" },
+      t2: { ...createInitialTaskState("web"), status: "merged" },
+    };
+    writeStateAtomic(fixture.statePath, state);
+
+    const paths = { api: fixture.apiRepo, web: fixture.webRepo };
+    for (const alias of ["api", "web"] as const) {
+      const bare = join(createTempDir("pato-multi-exec-pr-origin-"), `${alias}.git`);
+      expect((await runGit(["init", "--bare", bare], dirname(bare))).exitCode).toBe(0);
+      await runGit(["remote", "add", "origin", bare], paths[alias]);
+      writeRepoGatesFile(paths[alias], { auto_pr: options.autoPr[alias] });
+    }
+
+    const created: string[] = [];
+    let failCreateFor: string | null = null;
+    const aliasOf = (cwd: string) => (cwd === fixture.apiRepo ? "api" : "web");
+    const prRunner: PrCommandRunner = {
+      async runGit(args, cwd) {
+        const res = await defaultPrCommandRunner.runGit(args, cwd);
+        const isPushUrl = args.join(" ") === "remote get-url --push origin";
+        if (isPushUrl && options.github.includes(aliasOf(cwd))) {
+          return { ...res, stdout: `https://github.com/acme/${aliasOf(cwd)}.git\n` };
+        }
+        return res;
+      },
+      async runGh(args, cwd) {
+        const command = args.slice(0, 2).join(" ");
+        const alias = aliasOf(cwd);
+        if (command === "pr create") {
+          if (alias === failCreateFor) {
+            return { exitCode: 1, stdout: "", stderr: "GraphQL: rate limited" };
+          }
+          created.push(alias);
+          return { exitCode: 0, stdout: `${urls[alias]}\n`, stderr: "" };
+        }
+        if (command === "pr view") {
+          return { exitCode: 1, stdout: "", stderr: "no pull requests found" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    const logs: string[] = [];
+    const run = (overrides: Partial<RunOrchestratorOptions> = {}) =>
+      runOrchestrator({
+        runDir: dirname(fixture.statePath),
+        config: loadConfig({ repoRoot: fixture.apiRepo, globalConfigPath }),
+        prRunner,
+        log: (message) => logs.push(message),
+        ...overrides,
+      });
+    const failCreate = (alias: "api" | "web") => {
+      failCreateFor = alias;
+    };
+    return { ...fixture, run, created, logs, failCreate };
+  }
+
+  test("opens a PR only for the repo with a GitHub remote", async () => {
+    const fixture = await createPrFixture("20261228-092000-mixed", {
+      github: ["api"],
+      autoPr: { api: true, web: true },
+    });
+
+    const { state } = await fixture.run();
+
+    expect(fixture.created).toEqual(["api"]);
+    expect(fixture.logs).toContain(
+      '[auto-pr] Skipping repo "web": git remote "origin" is not a GitHub remote',
+    );
+    const persisted = readStateFile(fixture.statePath);
+    expect(persisted.status).toBe("completed");
+    expect(persisted.error).toBeNull();
+    expect(persisted.pr_urls).toEqual({ api: urls.api });
+    expect(persisted.prs).toEqual({ api: { url: urls.api, number: 11, state: "open" } });
+    expect(state.pr_urls).toEqual(persisted.pr_urls);
+  });
+
+  test("honors each repo's engine.auto_pr unless the plan or CLI overrides it", async () => {
+    const cases = [
+      { plan: undefined, cli: undefined, expected: ["web"] },
+      { plan: true, cli: undefined, expected: ["api", "web"] },
+      { plan: false, cli: undefined, expected: [] },
+      { plan: false, cli: true, expected: ["api", "web"] },
+      { plan: true, cli: false, expected: [] },
+    ];
+    for (const [index, { plan, cli, expected }] of cases.entries()) {
+      const fixture = await createPrFixture(`20261228-09300${index}-precedence`, {
+        github: ["api", "web"],
+        autoPr: { api: false, web: true },
+      });
+      if (plan !== undefined) {
+        writeStateAtomic(fixture.statePath, {
+          ...readStateFile(fixture.statePath),
+          auto_pr: plan,
+        });
+      }
+
+      const { state } = await fixture.run({ cliOverrides: { autoPr: cli } });
+
+      expect(state.status).toBe("completed");
+      expect(fixture.created).toEqual(expected);
+      expect(Object.keys(state.pr_urls ?? {})).toEqual(expected);
+    }
+  });
+
+  test("keeps successful PR URLs when another repo fails", async () => {
+    const fixture = await createPrFixture("20261228-094000-failure", {
+      github: ["api", "web"],
+      autoPr: { api: true, web: true },
+    });
+    fixture.failCreate("web");
+
+    await fixture.run();
+
+    const persisted = readStateFile(fixture.statePath);
+    expect(persisted.status).toBe("completed");
+    expect(persisted.pid).toBeNull();
+    expect(persisted.pr_urls).toEqual({ api: urls.api });
+    expect(persisted.pr_url).toBe(urls.api);
+    expect(persisted.error).toContain('Repo "web": gh pr create failed');
+    expect(persisted.error).not.toContain('Repo "api"');
   });
 });
 
